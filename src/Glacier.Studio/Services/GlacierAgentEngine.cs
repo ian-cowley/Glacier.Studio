@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -1352,7 +1354,96 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return (text.Trim(), "");
     }
 
-    private bool TryResolveWorkspacePath(string rawPath, bool allowEmptyAsRoot, out string fullPath, out string error)
+    private static readonly StringComparison WorkspacePathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
+    private static string NormalizeExtendedPrefix(string fullPath)
+    {
+        if (fullPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return @"\\" + fullPath.Substring(@"\\?\UNC\".Length);
+        }
+        if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return fullPath.Substring(@"\\?\".Length);
+        }
+        return fullPath;
+    }
+
+    internal static string ResolveCanonicalPath(string path)
+    {
+        string fullPath = NormalizeExtendedPrefix(Path.GetFullPath(path));
+        const int maxLinkHops = 64;
+        int hopCount = 0;
+
+        string? root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root))
+            return fullPath;
+
+        var remaining = new Queue<string>(
+            fullPath.Substring(root.Length)
+                .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries));
+
+        string current = root;
+        while (remaining.Count > 0)
+        {
+            string segment = remaining.Dequeue();
+            current = Path.Combine(current, segment);
+
+            FileAttributes attrs;
+            try
+            {
+                attrs = File.GetAttributes(current);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                while (remaining.Count > 0)
+                {
+                    current = Path.Combine(current, remaining.Dequeue());
+                }
+                return NormalizeExtendedPrefix(Path.GetFullPath(current));
+            }
+
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
+                    ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
+                    : new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+
+                if (target != null)
+                {
+                    hopCount++;
+                    if (hopCount > maxLinkHops)
+                    {
+                        throw new UnauthorizedAccessException($"Access denied: Symbolic link depth exceeded {maxLinkHops} hops for '{fullPath}'.");
+                    }
+
+                    string targetFull = NormalizeExtendedPrefix(Path.GetFullPath(target.FullName));
+                    string? targetRoot = Path.GetPathRoot(targetFull);
+                    if (string.IsNullOrEmpty(targetRoot))
+                    {
+                        throw new UnauthorizedAccessException($"Access denied: Invalid link target '{targetFull}' for '{fullPath}'.");
+                    }
+
+                    var nextQueue = new Queue<string>(
+                        targetFull.Substring(targetRoot.Length)
+                            .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries));
+                    while (remaining.Count > 0)
+                    {
+                        nextQueue.Enqueue(remaining.Dequeue());
+                    }
+
+                    current = targetRoot;
+                    remaining = nextQueue;
+                }
+            }
+        }
+
+        return NormalizeExtendedPrefix(Path.GetFullPath(current));
+    }
+
+    internal bool TryResolveWorkspacePath(string rawPath, bool allowEmptyAsRoot, out string fullPath, out string error)
     {
         fullPath = "";
         error = "";
@@ -1370,15 +1461,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
         try
         {
-            string normalizedWorkspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_workspaceRoot));
-            string candidate = Path.IsPathRooted(rawPath)
+            string normalizedWorkspace = Path.TrimEndingDirectorySeparator(ResolveCanonicalPath(_workspaceRoot));
+            string rawCandidate = Path.IsPathRooted(rawPath)
                 ? Path.GetFullPath(rawPath)
                 : Path.GetFullPath(Path.Combine(normalizedWorkspace, rawPath));
 
-            string normalizedCandidate = Path.TrimEndingDirectorySeparator(candidate);
+            string canonicalCandidate = Path.TrimEndingDirectorySeparator(ResolveCanonicalPath(rawCandidate));
             bool isWithinWorkspace =
-                normalizedCandidate.Equals(normalizedWorkspace, StringComparison.OrdinalIgnoreCase) ||
-                normalizedCandidate.StartsWith(normalizedWorkspace + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                canonicalCandidate.Equals(normalizedWorkspace, WorkspacePathComparison) ||
+                canonicalCandidate.StartsWith(normalizedWorkspace + Path.DirectorySeparatorChar, WorkspacePathComparison);
 
             if (!isWithinWorkspace)
             {
@@ -1386,7 +1477,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 return false;
             }
 
-            fullPath = candidate;
+            fullPath = canonicalCandidate;
             return true;
         }
         catch (Exception ex)
@@ -1414,6 +1505,10 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         cmd = rawCmdProp.GetString() ?? "";
                     }
                     if (string.IsNullOrWhiteSpace(cmd)) return (false, "Error: 'command' argument is required.");
+                    if (GlacierConsoleService.ContainsDisallowedAgentShellConstruct(cmd, out string cmdRejectReason))
+                    {
+                        return (false, $"Error: {cmdRejectReason}");
+                    }
                     
                     var (exitCode, output) = await _consoleService.ExecuteCommandAsync(cmd, "AGENT", ct);
                     memory.AddTrace($"Ran command '{cmd}' (Exit: {exitCode})");
@@ -1723,7 +1818,179 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return req;
     }
 
-    private async Task<string> FetchWebUrlContentAsync(string url, CancellationToken ct)
+    internal const int MaxWebResponseBytes = 2 * 1024 * 1024;
+    private const int MaxWebRedirects = 5;
+
+    private static readonly HttpMessageInvoker s_ssrfHardenedWebInvoker = CreateSsrfHardenedWebInvoker();
+
+    private static HttpMessageInvoker CreateSsrfHardenedWebInvoker()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectCallback = async (context, ct) =>
+            {
+                IPAddress[] addrs = await ValidateAndResolvePublicHostAsync(context.DnsEndPoint.Host, ct).ConfigureAwait(false);
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(addrs[0], context.DnsEndPoint.Port, ct).ConfigureAwait(false);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+        return new HttpMessageInvoker(handler, disposeHandler: true);
+    }
+
+    internal static bool IsBlockedIpAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(address) ||
+            address.Equals(IPAddress.Any) ||
+            address.Equals(IPAddress.IPv6Any) ||
+            address.Equals(IPAddress.None) ||
+            address.Equals(IPAddress.IPv6Loopback))
+        {
+            return true;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> b = stackalloc byte[4];
+            if (!address.TryWriteBytes(b, out _))
+                return true;
+
+            byte b0 = b[0], b1 = b[1];
+            if (b0 == 0) return true;                                  // 0.0.0.0/8
+            if (b0 == 10) return true;                                 // 10.0.0.0/8
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;       // 100.64.0.0/10 (CGNAT)
+            if (b0 == 127) return true;                                // 127.0.0.0/8
+            if (b0 == 169 && b1 == 254) return true;                   // 169.254.0.0/16 (link-local / metadata)
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;        // 172.16.0.0/12
+            if (b0 == 192 && b1 == 168) return true;                   // 192.168.0.0/16
+            if (b0 >= 224) return true;                                // 224.0.0.0/4 multicast + reserved
+            return false;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast || address.IsIPv6Teredo)
+                return true;
+
+            Span<byte> b = stackalloc byte[16];
+            if (!address.TryWriteBytes(b, out _))
+                return true;
+
+            // fc00::/7 Unique Local Addresses (ULA)
+            if ((b[0] & 0xFE) == 0xFC)
+                return true;
+
+            // :: unspecified
+            bool allZero = true;
+            for (int i = 0; i < 16; i++)
+            {
+                if (b[i] != 0) { allZero = false; break; }
+            }
+            return allZero;
+        }
+
+        return true;
+    }
+
+    internal static async Task<IPAddress[]> ValidateAndResolvePublicHostAsync(string host, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            throw new InvalidOperationException("Blocked empty host.");
+
+        if (IPAddress.TryParse(host, out IPAddress? literalIp))
+        {
+            if (IsBlockedIpAddress(literalIp))
+                throw new InvalidOperationException($"SSRF guard blocked non-public IP address '{literalIp}'.");
+            return [literalIp];
+        }
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"SSRF guard blocked local host '{host}'.");
+        }
+
+        IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+        if (addresses.Length == 0)
+            throw new InvalidOperationException($"DNS resolution returned no addresses for '{host}'.");
+
+        foreach (IPAddress addr in addresses)
+        {
+            if (IsBlockedIpAddress(addr))
+                throw new InvalidOperationException($"SSRF guard blocked non-public resolved IP '{addr}' for host '{host}'.");
+        }
+
+        return addresses;
+    }
+
+    internal static Uri ValidateWebFetchUri(string url)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri))
+            throw new InvalidOperationException("Invalid URL.");
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"SSRF guard blocked disallowed URI scheme '{uri.Scheme}'.");
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new InvalidOperationException("SSRF guard blocked URI containing embedded userinfo credentials.");
+
+        return uri;
+    }
+
+    private static async Task<string> ReadResponseTextCappedAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        if (resp.Content.Headers.ContentLength is long cl && cl > MaxWebResponseBytes)
+            throw new InvalidOperationException($"Response Content-Length ({cl} bytes) exceeds 2 MiB safety cap.");
+
+        await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[16384];
+        long total = 0;
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read <= 0)
+                break;
+
+            total += read;
+            if (total > MaxWebResponseBytes)
+                throw new InvalidOperationException($"Response body exceeded {MaxWebResponseBytes} byte safety cap.");
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private Task<string> FetchWebUrlContentAsync(string url, CancellationToken ct)
+        => FetchWebUrlCoreAsync(url, s_ssrfHardenedWebInvoker, skipDnsCheckForTestInvoker: false, ct);
+
+    internal static async Task<string> FetchWebUrlCoreAsync(
+        string url,
+        HttpMessageInvoker invoker,
+        bool skipDnsCheckForTestInvoker,
+        CancellationToken ct)
     {
         try
         {
@@ -1737,39 +2004,86 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 targetUrl = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
             }
 
-            var req = CreateBrowserLikeHttpRequest(targetUrl);
-            var resp = await _httpClient.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode)
+            Uri currentUri = ValidateWebFetchUri(targetUrl);
+            if (!skipDnsCheckForTestInvoker)
             {
-                return $"HTTP Error {(int)resp.StatusCode}: {resp.ReasonPhrase}";
+                await ValidateAndResolvePublicHostAsync(currentUri.IdnHost, ct).ConfigureAwait(false);
             }
 
-            string raw = await resp.Content.ReadAsStringAsync(ct);
-
-            // If a consent barrier was returned anyway (e.g. EU/UK IP), fall back to Google News RSS feed
-            if ((raw.Contains("Before you continue to Google", StringComparison.OrdinalIgnoreCase) ||
-                 raw.Contains("consent.google.com", StringComparison.OrdinalIgnoreCase)) &&
-                !targetUrl.Contains("/rss", StringComparison.OrdinalIgnoreCase))
+            HttpResponseMessage? resp = null;
+            try
             {
-                var fallbackReq = CreateBrowserLikeHttpRequest("https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en");
-                var fallbackResp = await _httpClient.SendAsync(fallbackReq, ct);
-                if (fallbackResp.IsSuccessStatusCode)
+                for (int hop = 0; hop <= MaxWebRedirects; hop++)
                 {
-                    string rssXml = await fallbackResp.Content.ReadAsStringAsync(ct);
-                    return ParseRssFeed(rssXml, maxItems: 12);
+                    using var req = CreateBrowserLikeHttpRequest(currentUri.AbsoluteUri);
+                    resp = await invoker.SendAsync(req, ct).ConfigureAwait(false);
+
+                    int status = (int)resp.StatusCode;
+                    if (status is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null)
+                    {
+                        Uri nextUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(currentUri, resp.Headers.Location);
+                        resp.Dispose();
+                        resp = null;
+
+                        if (hop == MaxWebRedirects)
+                            return "Error: Maximum redirect limit exceeded.";
+
+                        currentUri = ValidateWebFetchUri(nextUri.AbsoluteUri);
+                        if (!skipDnsCheckForTestInvoker)
+                        {
+                            await ValidateAndResolvePublicHostAsync(currentUri.IdnHost, ct).ConfigureAwait(false);
+                        }
+                        continue;
+                    }
+                    break;
                 }
-            }
 
-            // If RSS / XML feed (e.g. Google News RSS, blog feeds)
-            if (raw.Contains("<rss", StringComparison.OrdinalIgnoreCase) || 
-                raw.Contains("<feed", StringComparison.OrdinalIgnoreCase) || 
-                targetUrl.EndsWith(".rss", StringComparison.OrdinalIgnoreCase) || 
-                targetUrl.Contains("/rss", StringComparison.OrdinalIgnoreCase))
+                if (resp == null)
+                    return "Error: No HTTP response received.";
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return $"HTTP Error {(int)resp.StatusCode}: {resp.ReasonPhrase}";
+                }
+
+                string raw = await ReadResponseTextCappedAsync(resp, ct).ConfigureAwait(false);
+
+                // If a consent barrier was returned anyway (e.g. EU/UK IP), fall back to Google News RSS feed
+                if ((raw.Contains("Before you continue to Google", StringComparison.OrdinalIgnoreCase) ||
+                     raw.Contains("consent.google.com", StringComparison.OrdinalIgnoreCase)) &&
+                    !currentUri.AbsoluteUri.Contains("/rss", StringComparison.OrdinalIgnoreCase))
+                {
+                    Uri fallbackUri = ValidateWebFetchUri("https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en");
+                    if (!skipDnsCheckForTestInvoker)
+                    {
+                        await ValidateAndResolvePublicHostAsync(fallbackUri.IdnHost, ct).ConfigureAwait(false);
+                    }
+                    using var fallbackReq = CreateBrowserLikeHttpRequest(fallbackUri.AbsoluteUri);
+                    using var fallbackResp = await invoker.SendAsync(fallbackReq, ct).ConfigureAwait(false);
+                    if (fallbackResp.IsSuccessStatusCode)
+                    {
+                        string rssXml = await ReadResponseTextCappedAsync(fallbackResp, ct).ConfigureAwait(false);
+                        return ParseRssFeed(rssXml, maxItems: 12);
+                    }
+                }
+
+                // If RSS / XML feed (e.g. Google News RSS, blog feeds)
+                if (raw.Contains("<rss", StringComparison.OrdinalIgnoreCase) ||
+                    raw.Contains("<feed", StringComparison.OrdinalIgnoreCase) ||
+                    currentUri.AbsoluteUri.EndsWith(".rss", StringComparison.OrdinalIgnoreCase) ||
+                    currentUri.AbsoluteUri.Contains("/rss", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ParseRssFeed(raw, maxItems: 12);
+                }
+
+                return CleanHtmlToMarkdown(raw, maxChars: 6000);
+            }
+            finally
             {
-                return ParseRssFeed(raw, maxItems: 12);
+                resp?.Dispose();
             }
-
-            return CleanHtmlToMarkdown(raw, maxChars: 6000);
         }
         catch (Exception ex)
         {

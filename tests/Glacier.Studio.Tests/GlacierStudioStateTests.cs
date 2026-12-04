@@ -290,8 +290,22 @@ public class GlacierStudioStateTests
             Assert.Equal(dummySecret, StudioSecretProtector.DecryptAesGcm(aesCipher, keyFile));
 
             byte[] raw = Convert.FromBase64String(aesCipher);
+            Assert.Equal((byte)'G', raw[0]);
+            Assert.Equal((byte)'S', raw[1]);
+            Assert.Equal((byte)'T', raw[2]);
+            Assert.Equal(0x03, raw[3]);
+
+            // Tampering header magic byte (0x03 -> 0x02) must fail AAD check
+            byte[] headerTampered = (byte[])raw.Clone();
+            headerTampered[3] = 0x02;
+            Assert.Equal("", StudioSecretProtector.DecryptAesGcm(Convert.ToBase64String(headerTampered), keyFile));
+
             raw[^1] ^= 0xFF;
             Assert.Equal("", StudioSecretProtector.DecryptAesGcm(Convert.ToBase64String(raw), keyFile));
+
+            // Corrupt keyfile length != 32 must throw CryptographicException
+            File.WriteAllBytes(keyFile, new byte[12]);
+            Assert.Throws<System.Security.Cryptography.CryptographicException>(() => StudioSecretProtector.GetOrCreateLocalAesKey(keyFile));
         }
         finally
         {

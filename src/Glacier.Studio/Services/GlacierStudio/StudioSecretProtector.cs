@@ -47,7 +47,8 @@ public static partial class StudioSecretProtector
     private static partial IntPtr LocalFree(IntPtr hMem);
 
     private const int CRYPTPROTECT_UI_FORBIDDEN = 0x01;
-    private static readonly byte[] MagicHeaderV2 = [0x47, 0x53, 0x54, 0x02]; // "GST" + v2 (AES-GCM)
+    private static readonly byte[] MagicHeaderV2 = [0x47, 0x53, 0x54, 0x02]; // "GST" + v2 (AES-GCM, legacy empty AAD)
+    private static readonly byte[] MagicHeaderV3 = [0x47, 0x53, 0x54, 0x03]; // "GST" + v3 (AES-GCM, header AAD bound)
     private static readonly object KeyFileLock = new();
 
     public static string Encrypt(string plainText, string? keyFilePath = null)
@@ -87,10 +88,7 @@ public static partial class StudioSecretProtector
             finally
             {
                 CryptographicOperations.ZeroMemory(plainBytes);
-                if (dataIn.pbData != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(dataIn.pbData);
-                }
+                ZeroAndFreeHGlobal(dataIn.pbData, dataIn.cbData);
                 if (dataOut.pbData != IntPtr.Zero)
                 {
                     LocalFree(dataOut.pbData);
@@ -157,18 +155,36 @@ public static partial class StudioSecretProtector
                 {
                     CryptographicOperations.ZeroMemory(plainBytes);
                 }
-                if (dataIn.pbData != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(dataIn.pbData);
-                }
-                if (dataOut.pbData != IntPtr.Zero)
-                {
-                    LocalFree(dataOut.pbData);
-                }
+                ZeroAndFreeHGlobal(dataIn.pbData, dataIn.cbData);
+                ZeroAndLocalFree(dataOut.pbData, dataOut.cbData);
             }
         }
 
         return "";
+    }
+
+    private static unsafe void ZeroAndFreeHGlobal(IntPtr ptr, int length)
+    {
+        if (ptr != IntPtr.Zero)
+        {
+            if (length > 0)
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>((void*)ptr, length));
+            }
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    private static unsafe void ZeroAndLocalFree(IntPtr ptr, int length)
+    {
+        if (ptr != IntPtr.Zero)
+        {
+            if (length > 0)
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>((void*)ptr, length));
+            }
+            LocalFree(ptr);
+        }
     }
 
     internal static string EncryptAesGcm(string plainText, string? keyFilePath = null)
@@ -190,14 +206,14 @@ public static partial class StudioSecretProtector
 
             using (var aesGcm = new AesGcm(key, 16))
             {
-                aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag);
+                aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag, MagicHeaderV3);
             }
 
-            byte[] output = new byte[MagicHeaderV2.Length + nonce.Length + tag.Length + cipherBytes.Length];
-            Buffer.BlockCopy(MagicHeaderV2, 0, output, 0, MagicHeaderV2.Length);
-            Buffer.BlockCopy(nonce, 0, output, MagicHeaderV2.Length, nonce.Length);
-            Buffer.BlockCopy(tag, 0, output, MagicHeaderV2.Length + nonce.Length, tag.Length);
-            Buffer.BlockCopy(cipherBytes, 0, output, MagicHeaderV2.Length + nonce.Length + tag.Length, cipherBytes.Length);
+            byte[] output = new byte[MagicHeaderV3.Length + nonce.Length + tag.Length + cipherBytes.Length];
+            Buffer.BlockCopy(MagicHeaderV3, 0, output, 0, MagicHeaderV3.Length);
+            Buffer.BlockCopy(nonce, 0, output, MagicHeaderV3.Length, nonce.Length);
+            Buffer.BlockCopy(tag, 0, output, MagicHeaderV3.Length + nonce.Length, tag.Length);
+            Buffer.BlockCopy(cipherBytes, 0, output, MagicHeaderV3.Length + nonce.Length + tag.Length, cipherBytes.Length);
             return Convert.ToBase64String(output);
         }
         catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
@@ -229,12 +245,12 @@ public static partial class StudioSecretProtector
         }
     }
 
+    private static bool HasMagicPrefix(ReadOnlySpan<byte> data, ReadOnlySpan<byte> magic) =>
+        data.Length >= magic.Length + 12 + 16 &&
+        data.Slice(0, magic.Length).SequenceEqual(magic);
+
     private static bool HasAesGcmHeader(ReadOnlySpan<byte> data) =>
-        data.Length >= MagicHeaderV2.Length + 12 + 16 &&
-        data[0] == MagicHeaderV2[0] &&
-        data[1] == MagicHeaderV2[1] &&
-        data[2] == MagicHeaderV2[2] &&
-        data[3] == MagicHeaderV2[3];
+        HasMagicPrefix(data, MagicHeaderV3) || HasMagicPrefix(data, MagicHeaderV2);
 
     private static string DecryptAesGcmBytes(byte[] cipherBytes, string? keyFilePath)
     {
@@ -242,8 +258,13 @@ public static partial class StudioSecretProtector
         byte[]? plainBytes = null;
         try
         {
+            bool isV3 = HasMagicPrefix(cipherBytes, MagicHeaderV3);
+            if (!isV3 && !HasMagicPrefix(cipherBytes, MagicHeaderV2))
+                return "";
+
             key = GetOrCreateLocalAesKey(keyFilePath);
-            int nonceOffset = MagicHeaderV2.Length;
+            int headerLen = MagicHeaderV3.Length;
+            int nonceOffset = headerLen;
             int tagOffset = nonceOffset + 12;
             int payloadOffset = tagOffset + 16;
             int payloadLen = cipherBytes.Length - payloadOffset;
@@ -255,7 +276,8 @@ public static partial class StudioSecretProtector
                     cipherBytes.AsSpan(nonceOffset, 12),
                     cipherBytes.AsSpan(payloadOffset, payloadLen),
                     cipherBytes.AsSpan(tagOffset, 16),
-                    plainBytes);
+                    plainBytes,
+                    isV3 ? MagicHeaderV3 : ReadOnlySpan<byte>.Empty);
             }
             return Encoding.UTF8.GetString(plainBytes);
         }
@@ -291,7 +313,7 @@ public static partial class StudioSecretProtector
         return Path.Combine(appData, "GlacierStudio", "provider-keys.enc.json");
     }
 
-    private static byte[] GetOrCreateLocalAesKey(string? explicitKeyPath)
+    internal static byte[] GetOrCreateLocalAesKey(string? explicitKeyPath)
     {
         string keyPath = string.IsNullOrWhiteSpace(explicitKeyPath)
             ? GetDefaultLocalKeyPath()
@@ -308,24 +330,54 @@ public static partial class StudioSecretProtector
                     return existing;
                 }
                 CryptographicOperations.ZeroMemory(existing);
+                throw new CryptographicException($"Local key file '{keyPath}' is corrupted ({existing.Length} bytes; expected 32).");
             }
 
             Directory.CreateDirectory(keyDir);
             byte[] newKey = new byte[32];
             RandomNumberGenerator.Fill(newKey);
             string tempPath = Path.Combine(keyDir, $"local.key.{Guid.NewGuid():N}.tmp");
+            bool cleanupTemp = true;
             try
             {
-                File.WriteAllBytes(tempPath, newKey);
+                var streamOpts = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None
+                };
                 if (!OperatingSystem.IsWindows())
                 {
-                    File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    streamOpts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 }
-                File.Move(tempPath, keyPath, overwrite: true);
+
+                using (var fs = new FileStream(tempPath, streamOpts))
+                {
+                    fs.Write(newKey);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                try
+                {
+                    File.Move(tempPath, keyPath, overwrite: false);
+                    cleanupTemp = false;
+                    return newKey;
+                }
+                catch (IOException) when (File.Exists(keyPath))
+                {
+                    CryptographicOperations.ZeroMemory(newKey);
+                    byte[] winner = File.ReadAllBytes(keyPath);
+                    if (winner.Length == 32)
+                    {
+                        return winner;
+                    }
+                    CryptographicOperations.ZeroMemory(winner);
+                    throw new CryptographicException($"Local key file '{keyPath}' is corrupted ({winner.Length} bytes; expected 32).");
+                }
             }
-            catch
+            finally
             {
-                if (File.Exists(tempPath))
+                if (cleanupTemp && File.Exists(tempPath))
                 {
                     try
                     {
@@ -336,9 +388,7 @@ public static partial class StudioSecretProtector
                         Trace.TraceWarning($"[StudioSecretProtector] Failed deleting temp key file '{tempPath}': {ex.Message}");
                     }
                 }
-                throw;
             }
-            return newKey;
         }
     }
 }

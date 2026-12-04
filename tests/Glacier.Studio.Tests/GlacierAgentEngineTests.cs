@@ -348,4 +348,66 @@ public class GlacierAgentEngineTests
             return response;
         }
     }
+
+    [Theory]
+    [InlineData("echo hi && whoami")]
+    [InlineData("echo hi; whoami")]
+    [InlineData("iex (New-Object Net.WebClient)")]
+    [InlineData("pwsh -enc AAAA")]
+    [InlineData("cmd.exe /c dir")]
+    public async Task ConsoleService_AgentSource_BlocksShellMetacharactersAndNestedShells(string dangerousCmd)
+    {
+        var console = new GlacierConsoleService();
+        var (exitCode, output) = await console.ExecuteCommandAsync(dangerousCmd, source: "AGENT");
+        Assert.NotEqual(0, exitCode);
+        Assert.Contains("rejected", output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("10.0.0.1", true)]
+    [InlineData("172.16.0.1", true)]
+    [InlineData("192.168.1.10", true)]
+    [InlineData("169.254.169.254", true)]
+    [InlineData("100.64.0.1", true)]
+    [InlineData("::1", true)]
+    [InlineData("::ffff:127.0.0.1", true)]
+    [InlineData("::ffff:169.254.169.254", true)]
+    [InlineData("fc00::1", true)]
+    [InlineData("fe80::1", true)]
+    [InlineData("93.184.216.34", false)]
+    public void AgentEngine_SsrfIpBlocking_ClassifiesPrivateAndPublicIpsCorrectly(string ipStr, bool expectedBlocked)
+    {
+        IPAddress ip = IPAddress.Parse(ipStr);
+        Assert.Equal(expectedBlocked, GlacierAgentEngine.IsBlockedIpAddress(ip));
+    }
+
+    [Fact]
+    public async Task AgentEngine_FetchWebUrl_BlocksUnsafeSchemesUserinfoAndOversizedBodies()
+    {
+        Assert.Throws<InvalidOperationException>(() => GlacierAgentEngine.ValidateWebFetchUri("file:///C:/Windows/win.ini"));
+        Assert.Throws<InvalidOperationException>(() => GlacierAgentEngine.ValidateWebFetchUri("https://user:pass@example.com/"));
+
+        using var bigInvoker = new HttpMessageInvoker(new OversizedResponseHandler());
+        string result = await GlacierAgentEngine.FetchWebUrlCoreAsync(
+            "https://93.184.216.34/huge",
+            bigInvoker,
+            skipDnsCheckForTestInvoker: true,
+            CancellationToken.None);
+
+        Assert.Contains("exceed", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class OversizedResponseHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            byte[] oversized = new byte[GlacierAgentEngine.MaxWebResponseBytes + 1024];
+            var resp = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(oversized)
+            };
+            return Task.FromResult(resp);
+        }
+    }
 }

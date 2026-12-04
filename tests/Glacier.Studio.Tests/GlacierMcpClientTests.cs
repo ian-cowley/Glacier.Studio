@@ -472,4 +472,21 @@ public class GlacierMcpClientTests
             base.Dispose(disposing);
         }
     }
+
+    [Fact]
+    public void GlacierMcpClient_ScrubSensitiveEnvironmentVariables_RemovesSecrets()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("dotnet");
+        psi.Environment["GEMINI_API_KEY"] = "test-secret";
+        psi.Environment["OPENAI_API_KEY"] = "test-secret";
+        psi.Environment["AUTH_TOKEN"] = "test-secret";
+        psi.Environment["SAFE_PATH_VAR"] = "kept";
+
+        GlacierMcpClient.ScrubSensitiveEnvironmentVariables(psi);
+
+        Assert.False(psi.Environment.ContainsKey("GEMINI_API_KEY"));
+        Assert.False(psi.Environment.ContainsKey("OPENAI_API_KEY"));
+        Assert.False(psi.Environment.ContainsKey("AUTH_TOKEN"));
+        Assert.Equal("kept", psi.Environment["SAFE_PATH_VAR"]);
+    }
 }

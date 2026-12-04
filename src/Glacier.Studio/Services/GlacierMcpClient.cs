@@ -38,6 +38,31 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     private bool _isInitialized = false;
     private bool _isDisposed = false;
 
+    private static readonly string[] SensitiveEnvTokens =
+    [
+        "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSPHRASE"
+    ];
+
+    internal static void ScrubSensitiveEnvironmentVariables(ProcessStartInfo psi)
+    {
+        var toRemove = new List<string>();
+        foreach (string key in psi.Environment.Keys)
+        {
+            foreach (string token in SensitiveEnvTokens)
+            {
+                if (key.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    toRemove.Add(key);
+                    break;
+                }
+            }
+        }
+        foreach (string key in toRemove)
+        {
+            psi.Environment.Remove(key);
+        }
+    }
+
     public string ServerName => _serverName;
     public bool IsRunning
     {
@@ -122,9 +147,11 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
             psi.ArgumentList.Add(arg);
         }
 
+        ScrubSensitiveEnvironmentVariables(psi);
+
         foreach (var (key, value) in _env)
         {
-            psi.EnvironmentVariables[key] = value;
+            psi.Environment[key] = value;
         }
 
         _process = new Process { StartInfo = psi };

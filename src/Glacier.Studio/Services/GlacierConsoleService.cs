@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -10,6 +11,63 @@ namespace Glacier.Studio.Services;
 
 public class GlacierConsoleService
 {
+    private static readonly string[] DisallowedAgentShellConstructs =
+    [
+        "$(", "`", "Invoke-Expression", "Invoke-Command", "Start-Process", "&", "||", ";", "|", ">", "<", "\r", "\n", "\0"
+    ];
+
+    private static readonly Regex DisallowedAgentCmdletRegex = new(
+        @"\b(iex|icm|saps|Start-Job|sajb|Invoke-Item|ii|New-Service|Register-ScheduledTask)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DisallowedAgentEncodedFlagRegex = new(
+        @"(?:^|\s)--?(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?)?)?)?)?)?)?)(?=\s|$|:|=)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DisallowedAgentNestedShellRegex = new(
+        @"(?:^|[\s""'/\\])(powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?|sh|bash|zsh|wsl(?:\.exe)?)(?=$|[\s""'])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static bool ContainsDisallowedAgentShellConstruct(string command, out string reason)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            reason = "Command cannot be empty.";
+            return true;
+        }
+
+        foreach (string token in DisallowedAgentShellConstructs)
+        {
+            if (command.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"Command rejected: disallowed shell metacharacter or substitution '{token}' detected.";
+                return true;
+            }
+        }
+
+        Match cmdletMatch = DisallowedAgentCmdletRegex.Match(command);
+        if (cmdletMatch.Success)
+        {
+            reason = $"Command rejected: disallowed '{cmdletMatch.Value}' invocation detected.";
+            return true;
+        }
+
+        if (DisallowedAgentEncodedFlagRegex.IsMatch(command))
+        {
+            reason = "Command rejected: disallowed encoded command flag detected.";
+            return true;
+        }
+
+        Match shellMatch = DisallowedAgentNestedShellRegex.Match(command);
+        if (shellMatch.Success)
+        {
+            reason = $"Command rejected: nested shell invocation '{shellMatch.Groups[1].Value}' detected.";
+            return true;
+        }
+
+        reason = "";
+        return false;
+    }
     private readonly List<ConsoleLogEntry> _logs = new();
     private readonly object _lock = new();
     private readonly string _workspaceRoot;
@@ -163,6 +221,13 @@ public class GlacierConsoleService
         string source = "USER", 
         CancellationToken cancellationToken = default)
     {
+        bool isAgentSource = string.Equals(source, "AGENT", StringComparison.OrdinalIgnoreCase);
+        if (isAgentSource && ContainsDisallowedAgentShellConstruct(command, out string rejectReason))
+        {
+            AddLog("SYSTEM", $"Blocked unsafe AGENT command: {rejectReason}", isError: true);
+            return (1, $"Error: {rejectReason}");
+        }
+
         AddLog(source, $"$ {command}", false, command);
 
         string trimmed = command.Trim();
@@ -226,6 +291,11 @@ public class GlacierConsoleService
             foreach (string arg in shellArgs)
             {
                 psi.ArgumentList.Add(arg);
+            }
+
+            if (isAgentSource)
+            {
+                GlacierMcpClient.ScrubSensitiveEnvironmentVariables(psi);
             }
 
             using var process = new Process { StartInfo = psi };

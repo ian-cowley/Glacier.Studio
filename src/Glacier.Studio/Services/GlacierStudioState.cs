@@ -331,7 +331,7 @@ public class GlacierStudioState
         }
 
         string json = JsonSerializer.Serialize(payload, StudioJsonContext.Indented.StudioEncryptedSecretsPayload);
-        AtomicWriteAllText(_secretsPath, json);
+        AtomicWriteAllText(_secretsPath, json, restrictPermissions: true);
     }
 
     public string LoadProviderApiKey(ModelServerProvider provider, string? keyFilePath = null)
@@ -363,14 +363,31 @@ public class GlacierStudioState
         }
     }
 
-    private static void AtomicWriteAllText(string path, string content)
+    private static void AtomicWriteAllText(string path, string content, bool restrictPermissions = false)
     {
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(tempPath, content, Encoding.UTF8);
+            var streamOpts = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None
+            };
+            if (restrictPermissions && !OperatingSystem.IsWindows())
+            {
+                streamOpts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            using (var fs = new FileStream(tempPath, streamOpts))
+            using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(content);
+                writer.Flush();
+                fs.Flush(flushToDisk: true);
+            }
             File.Move(tempPath, path, overwrite: true);
         }
         catch
