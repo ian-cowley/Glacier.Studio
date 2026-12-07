@@ -7,8 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.4.0</Version>
-    <PackageReleaseNotes>v1.4.0: Pro UI overhaul with modular Blazor architecture, 6-tab Settings modal, single-screen System cockpit, configurable remote node profiles, Command Palette (Ctrl+K), inline tool approval gate, non-blocking async/security hardening, and live WebView2 E2E coverage.</PackageReleaseNotes>
+    <Version>1.4.1</Version>
+    <PackageReleaseNotes>v1.4.1: Aligned Glacier.Cluster 1.4.3, Glacier.Inference 1.12.0, Glacier.Rag 1.4.6, and Glacier.Serve 1.9.5 dependencies.</PackageReleaseNotes>
     <ApplicationTitle>Glacier Agent Studio (Antigravity 2)</ApplicationTitle>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
