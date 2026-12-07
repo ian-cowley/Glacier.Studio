@@ -39,6 +39,7 @@ public sealed class WorkspaceRagOptions
     public int ChunkOverlap { get; init; } = 64;
     public int MaxWorkspaceFilesToIndex { get; init; } = 250;
     public int MaxChunksPerFile { get; init; } = 32;
+    public int MaxFileBytes { get; init; } = 512 * 1024;
 }
 
 public sealed record SemanticWorkspaceHit(
@@ -71,6 +72,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         ".cs", ".razor", ".csproj", ".slnx", ".md", ".json", ".yml", ".yaml"
     ];
 
+    private static readonly HashSet<string> s_ignoredDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bin", "obj", ".git", ".vs", ".glacier", "node_modules", "packages",
+        "TestResults", "dist", "build", "artifacts", "BenchmarkDotNet.Artifacts"
+    };
+
     private GraphStore _graph;
     private string _workspaceRoot;
     private readonly WorkspaceRagOptions _options;
@@ -81,9 +88,13 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     private readonly HashSet<string> _deepIndexedProjects = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly object _BootstrapLock = new();
+    private readonly object _graphLock = new();
     private readonly object _indexLock = new();
     private readonly SemaphoreSlim _semanticGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource _workspaceCts = new();
+    private Task? _bootstrapTask;
+    private int _indexingCount;
 
     private readonly FastHashEmbeddingModel _hashModel;
     private InMemoryVectorStorage _hashStorage;
@@ -114,10 +125,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         @"<ProjectReference\s+Include=""([^""]+)""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public GraphStore Store => _graph;
-    public int NodeCount => _graph.NodeCount;
-    public int EdgeCount => _graph.EdgeCount;
-    public string WorkspaceRoot => _workspaceRoot;
+    public GraphStore Store { get { lock (_graphLock) return _graph; } }
+    public int NodeCount { get { lock (_graphLock) return _graph.NodeCount; } }
+    public int EdgeCount { get { lock (_graphLock) return _graph.EdgeCount; } }
+    public string WorkspaceRoot { get { lock (_BootstrapLock) return _workspaceRoot; } }
+    public bool IsIndexing => Volatile.Read(ref _indexingCount) > 0;
+    public event Action? OnIndexingStateChanged;
 
     public bool IsUsingNpuEmbeddings => Volatile.Read(ref _activeOpenAiModel) != null && !Volatile.Read(ref _npuDemoted);
     public string? ActiveEmbeddingEndpoint => IsUsingNpuEmbeddings ? Volatile.Read(ref _activeOpenAiModel)?.BaseUrl : null;
@@ -168,6 +181,8 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             throw new ArgumentOutOfRangeException(nameof(ragOptions), "MaxChunkLength must be positive.");
         if (ragOptions.ChunkOverlap < 0 || ragOptions.ChunkOverlap >= ragOptions.MaxChunkLength)
             throw new ArgumentOutOfRangeException(nameof(ragOptions), "ChunkOverlap must be >= 0 and < MaxChunkLength.");
+        if (ragOptions.MaxFileBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(ragOptions), "MaxFileBytes must be positive.");
 
         _options = ragOptions;
         _workspaceRoot = !string.IsNullOrEmpty(workspaceRoot) && Directory.Exists(workspaceRoot)
@@ -194,7 +209,56 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             _customIndex = new VectorIndex(_customStorage);
         }
 
-        EnsureBootstrapped();
+        StartBackgroundBootstrap();
+    }
+
+    private void BeginIndexingScope()
+    {
+        if (Interlocked.Increment(ref _indexingCount) == 1)
+        {
+            try { OnIndexingStateChanged?.Invoke(); } catch { }
+        }
+    }
+
+    private void EndIndexingScope()
+    {
+        if (Interlocked.Decrement(ref _indexingCount) == 0)
+        {
+            try { OnIndexingStateChanged?.Invoke(); } catch { }
+        }
+    }
+
+    private CancellationToken GetWorkspaceCancellationToken()
+    {
+        lock (_BootstrapLock)
+        {
+            return _workspaceCts.Token;
+        }
+    }
+
+    private void StartBackgroundBootstrap()
+    {
+        lock (_BootstrapLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            CancellationToken wsToken = _workspaceCts.Token;
+            long gen = Interlocked.Read(ref _workspaceGeneration);
+            _bootstrapTask = Task.Run(() =>
+            {
+                try
+                {
+                    if (wsToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                        return;
+                    EnsureBootstrapped(wsToken, gen);
+                }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"[GlacierWorkspaceGraphService] Background bootstrap error: {ex.Message}");
+                }
+            });
+        }
     }
 
     public void SetWorkspaceRoot(string newWorkspaceRoot)
@@ -203,18 +267,25 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             return;
 
         string normalized = Path.GetFullPath(newWorkspaceRoot);
-        if (string.Equals(_workspaceRoot, normalized, StringComparison.OrdinalIgnoreCase))
-            return;
+        CancellationTokenSource? oldCts = null;
 
         lock (_BootstrapLock)
         {
+            if (string.Equals(_workspaceRoot, normalized, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            oldCts = _workspaceCts;
+            _workspaceCts = new CancellationTokenSource();
             _workspaceRoot = normalized;
             _indexedFiles.Clear();
             _indexedFileHashes.Clear();
             _deepIndexedProjects.Clear();
             _chunksById.Clear();
             _fileChunkIds.Clear();
-            _graph = new GraphStore(initialNodeCapacity: 32_768, initialEdgeCapacity: 131_072);
+            lock (_graphLock)
+            {
+                _graph = new GraphStore(initialNodeCapacity: 32_768, initialEdgeCapacity: 131_072);
+            }
             _isBootstrapped = false;
 
             lock (_indexLock)
@@ -239,24 +310,87 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                 }
             }
         }
-        EnsureBootstrapped();
+
+        if (oldCts != null)
+        {
+            try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
+            oldCts.Dispose();
+        }
+
+        StartBackgroundBootstrap();
     }
 
-    public void EnsureBootstrapped()
+    public void EnsureBootstrapped() => EnsureBootstrapped(CancellationToken.None, Interlocked.Read(ref _workspaceGeneration));
+
+    private void EnsureBootstrapped(CancellationToken ct, long expectedGeneration)
     {
         if (_isBootstrapped) return;
+        string rootSnapshot;
         lock (_BootstrapLock)
         {
-            if (_isBootstrapped) return;
-            try
+            if (_isBootstrapped || ct.IsCancellationRequested || Interlocked.Read(ref _workspaceGeneration) != expectedGeneration)
+                return;
+            rootSnapshot = _workspaceRoot;
+        }
+
+        BeginIndexingScope();
+        try
+        {
+            var localGraph = new GraphStore(initialNodeCapacity: 4096, initialEdgeCapacity: 16384);
+            BootstrapWorkspaceTopology(localGraph, rootSnapshot, ct);
+
+            lock (_BootstrapLock)
             {
-                BootstrapWorkspaceTopology();
+                if (!ct.IsCancellationRequested && Interlocked.Read(ref _workspaceGeneration) == expectedGeneration && !_isBootstrapped)
+                {
+                    lock (_graphLock)
+                    {
+                        if (_graph.NodeCount == 0)
+                        {
+                            _graph = localGraph;
+                        }
+                        else
+                        {
+                            BootstrapWorkspaceTopology(_graph, rootSnapshot, ct);
+                        }
+                    }
+                    _isBootstrapped = true;
+                }
             }
-            catch
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[GlacierWorkspaceGraphService] Bootstrap warning: {ex.Message}");
+            lock (_BootstrapLock)
             {
-                // Ignore non-fatal I/O errors during initial workspace topology scan
+                if (Interlocked.Read(ref _workspaceGeneration) == expectedGeneration)
+                {
+                    _isBootstrapped = true;
+                }
             }
-            _isBootstrapped = true;
+        }
+        finally
+        {
+            EndIndexingScope();
+        }
+    }
+
+    private async Task EnsureBootstrappedAsync(CancellationToken ct)
+    {
+        if (_isBootstrapped) return;
+        Task? pending;
+        lock (_BootstrapLock)
+        {
+            pending = _bootstrapTask;
+        }
+        if (pending != null)
+        {
+            await pending.WaitAsync(ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await Task.Run(() => EnsureBootstrapped(ct, Interlocked.Read(ref _workspaceGeneration)), ct).ConfigureAwait(false);
         }
     }
 
@@ -454,103 +588,135 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
     public async Task<int> IngestFileContentAsync(string filePath, string content, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        IngestFileContentCore(filePath, content, out string relPath, out string contentHash);
-        if (string.IsNullOrWhiteSpace(content))
-            return 0;
-
-        var records = UpsertChunksForFile(relPath, content, contentHash);
-        if (records.Count == 0)
-            return 0;
-
-        IndexChunksIntoHash(records);
-
-        if (_customModel != null)
+        EnterActiveOp();
+        try
         {
-            IndexChunksIntoCustom(_customModel, records);
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            long generation = Interlocked.Read(ref _workspaceGeneration);
 
-        var openAi = Volatile.Read(ref _activeOpenAiModel);
-        if (openAi != null && !Volatile.Read(ref _npuDemoted))
+            IngestFileContentCore(filePath, content, out string relPath, out string contentHash);
+            if (string.IsNullOrWhiteSpace(content))
+                return 0;
+
+            if (Interlocked.Read(ref _workspaceGeneration) != generation)
+                return 0;
+
+            var records = UpsertChunksForFile(relPath, content, contentHash, generation);
+            if (records.Count == 0)
+                return 0;
+
+            IndexChunksIntoHash(records);
+
+            if (_customModel != null)
+            {
+                IndexChunksIntoCustom(_customModel, records);
+            }
+
+            var openAi = Volatile.Read(ref _activeOpenAiModel);
+            if (openAi != null && !Volatile.Read(ref _npuDemoted))
+            {
+                await TryEmbedChunksIntoOpenAiAsync(openAi, records, cancellationToken).ConfigureAwait(false);
+            }
+
+            return records.Count;
+        }
+        finally
         {
-            await TryEmbedChunksIntoOpenAiAsync(openAi, records, cancellationToken).ConfigureAwait(false);
+            ExitActiveOp();
         }
-
-        return records.Count;
     }
 
     public async Task<int> IndexWorkspaceSemanticAsync(string? scopePath = null, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        EnsureBootstrapped();
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (_options.EnableNpuEmbeddings)
-        {
-            await InitializeEmbeddingsAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false);
-        }
-
-        string rootDir = ResolveScopeDirectory(scopePath);
-        if (!Directory.Exists(rootDir))
-            return 0;
-
-        int indexedFilesCount = 0;
-        var openAi = Volatile.Read(ref _activeOpenAiModel);
-
+        EnterActiveOp();
+        BeginIndexingScope();
         try
         {
-            foreach (var file in EnumerateWorkspaceFiles(rootDir).Take(_options.MaxWorkspaceFilesToIndex))
+            cancellationToken.ThrowIfCancellationRequested();
+            CancellationToken wsToken = GetWorkspaceCancellationToken();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token, wsToken);
+            CancellationToken ct = linkedCts.Token;
+
+            int indexedFilesCount = 0;
+
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                string relPath = NormalizeRelativePath(file);
-                string content = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(content)) continue;
+                await EnsureBootstrappedAsync(ct).ConfigureAwait(false);
 
-                string contentHash = ComputeContentHash(content);
-                bool alreadySameContent = _indexedFileHashes.TryGetValue(relPath, out var prevHash)
-                    && string.Equals(prevHash, contentHash, StringComparison.Ordinal);
-
-                if (!alreadySameContent)
+                if (_options.EnableNpuEmbeddings)
                 {
-                    await IngestFileContentAsync(file, content, cancellationToken).ConfigureAwait(false);
-                    indexedFilesCount++;
+                    await InitializeEmbeddingsAsync(forceRefresh: false, ct).ConfigureAwait(false);
                 }
-                else if (openAi != null && !Volatile.Read(ref _npuDemoted) &&
-                         _fileChunkIds.TryGetValue(relPath, out var chunkIds))
+
+                long generation = Interlocked.Read(ref _workspaceGeneration);
+                string rootDir = ResolveScopeDirectory(scopePath);
+                if (!Directory.Exists(rootDir))
+                    return 0;
+
+                var openAi = Volatile.Read(ref _activeOpenAiModel);
+                foreach (var file in EnumerateWorkspaceFiles(rootDir, ct).Take(_options.MaxWorkspaceFilesToIndex))
                 {
-                    var pendingRecords = new List<WorkspaceChunkRecord>();
-                    lock (_indexLock)
+                    ct.ThrowIfCancellationRequested();
+                    if (Interlocked.Read(ref _workspaceGeneration) != generation)
+                        break;
+
+                    string? content = await TryReadSafeTextFileAsync(file, ct).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(content)) continue;
+
+                    string relPath = NormalizeRelativePath(file);
+                    string contentHash = ComputeContentHash(content);
+                    bool alreadySameContent = _indexedFileHashes.TryGetValue(relPath, out var prevHash)
+                        && string.Equals(prevHash, contentHash, StringComparison.Ordinal);
+
+                    if (!alreadySameContent)
                     {
-                        foreach (var cid in chunkIds)
+                        await IngestFileContentAsync(file, content, ct).ConfigureAwait(false);
+                        indexedFilesCount++;
+                    }
+                    else if (openAi != null && !Volatile.Read(ref _npuDemoted) &&
+                             _fileChunkIds.TryGetValue(relPath, out var chunkIds))
+                    {
+                        var pendingRecords = new List<WorkspaceChunkRecord>();
+                        lock (_indexLock)
                         {
-                            if (_chunksById.TryGetValue(cid, out var rec) &&
-                                !_openAiIndexedKeys.Contains(BuildChunkVersionKey(rec)))
+                            foreach (var cid in chunkIds)
                             {
-                                pendingRecords.Add(rec);
+                                if (_chunksById.TryGetValue(cid, out var rec) &&
+                                    !_openAiIndexedKeys.Contains(BuildChunkVersionKey(rec)))
+                                {
+                                    pendingRecords.Add(rec);
+                                }
                             }
                         }
-                    }
 
-                    if (pendingRecords.Count > 0)
-                    {
-                        await TryEmbedChunksIntoOpenAiAsync(openAi, pendingRecords, cancellationToken).ConfigureAwait(false);
-                        indexedFilesCount++;
+                        if (pendingRecords.Count > 0)
+                        {
+                            await TryEmbedChunksIntoOpenAiAsync(openAi, pendingRecords, ct).ConfigureAwait(false);
+                            indexedFilesCount++;
+                        }
                     }
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Ignore non-fatal workspace enumeration I/O issues
-        }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                // Workspace switched or service disposed mid-index
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning($"[GlacierWorkspaceGraphService] Non-fatal indexing error: {ex.Message}");
+            }
 
-        return indexedFilesCount;
+            return indexedFilesCount;
+        }
+        finally
+        {
+            EndIndexingScope();
+            ExitActiveOp();
+        }
     }
 
     public async Task<IReadOnlyList<SemanticWorkspaceHit>> SearchSemanticAsync(
@@ -559,162 +725,173 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         string? scopePath = null,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        EnsureBootstrapped();
-        if (string.IsNullOrWhiteSpace(query) || topK <= 0)
-            return Array.Empty<SemanticWorkspaceHit>();
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (_options.EnableNpuEmbeddings &&
-            ((!_hasAttemptedAutoInit && Volatile.Read(ref _activeOpenAiModel) == null) || ShouldRetryAfterDemotion()))
+        EnterActiveOp();
+        try
         {
-            await InitializeEmbeddingsAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false);
-        }
+            if (string.IsNullOrWhiteSpace(query) || topK <= 0)
+                return Array.Empty<SemanticWorkspaceHit>();
 
-        if (_chunksById.IsEmpty)
-        {
-            await IndexWorkspaceSemanticAsync(scopePath, cancellationToken).ConfigureAwait(false);
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            CancellationToken wsToken = GetWorkspaceCancellationToken();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token, wsToken);
+            CancellationToken ct = linkedCts.Token;
 
-        if (_chunksById.IsEmpty)
-            return Array.Empty<SemanticWorkspaceHit>();
+            await EnsureBootstrappedAsync(ct).ConfigureAwait(false);
 
-        string? normalizedScope = NormalizeScopePrefix(scopePath);
-        int candidateLimit = Math.Max(topK * 4, 24);
-
-        var openAi = Volatile.Read(ref _activeOpenAiModel);
-        if (openAi != null && !Volatile.Read(ref _npuDemoted))
-        {
-            try
+            if (_options.EnableNpuEmbeddings &&
+                ((!_hasAttemptedAutoInit && Volatile.Read(ref _activeOpenAiModel) == null) || ShouldRetryAfterDemotion()))
             {
-                await EnsureAllChunksEmbeddedForOpenAiAsync(openAi, cancellationToken).ConfigureAwait(false);
+                await InitializeEmbeddingsAsync(forceRefresh: false, ct).ConfigureAwait(false);
+            }
 
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(_options.EmbeddingTimeout);
-                float[] queryVec = await openAi.GenerateEmbeddingAsync(query, timeoutCts.Token).ConfigureAwait(false);
+            if (_chunksById.IsEmpty)
+            {
+                await IndexWorkspaceSemanticAsync(scopePath, ct).ConfigureAwait(false);
+            }
 
-                SearchResult[] rawHits;
-                int openAiIndexCount = 0;
-                lock (_indexLock)
+            if (_chunksById.IsEmpty)
+                return Array.Empty<SemanticWorkspaceHit>();
+
+            string? normalizedScope = NormalizeScopePrefix(scopePath);
+            int candidateLimit = Math.Max(topK * 4, 24);
+
+            var openAi = Volatile.Read(ref _activeOpenAiModel);
+            if (openAi != null && !Volatile.Read(ref _npuDemoted))
+            {
+                try
                 {
-                    if (_openAiIndex != null && queryVec.Length == _openAiIndex.Dimensions)
-                    {
-                        openAiIndexCount = _openAiIndex.Count;
-                        rawHits = _openAiIndex.Search(queryVec, candidateLimit);
-                    }
-                    else
-                    {
-                        rawHits = Array.Empty<SearchResult>();
-                    }
-                }
+                    await EnsureAllChunksEmbeddedForOpenAiAsync(openAi, ct).ConfigureAwait(false);
 
-                if (rawHits.Length > 0)
-                {
-                    var ranked = RankSemanticHits(query, rawHits, topK, normalizedScope);
-                    if (ranked.Count < topK && openAiIndexCount > candidateLimit)
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeoutCts.CancelAfter(_options.EmbeddingTimeout);
+                    float[] queryVec = await openAi.GenerateEmbeddingAsync(query, timeoutCts.Token).ConfigureAwait(false);
+
+                    SearchResult[] rawHits;
+                    int openAiIndexCount = 0;
+                    lock (_indexLock)
                     {
-                        SearchResult[] expandedHits;
-                        lock (_indexLock)
+                        if (_openAiIndex != null && queryVec.Length == _openAiIndex.Dimensions)
                         {
-                            expandedHits = _openAiIndex != null && queryVec.Length == _openAiIndex.Dimensions && _openAiIndex.Count > 0
-                                ? _openAiIndex.Search(queryVec, _openAiIndex.Count)
-                                : Array.Empty<SearchResult>();
+                            openAiIndexCount = _openAiIndex.Count;
+                            rawHits = _openAiIndex.Search(queryVec, candidateLimit);
                         }
-                        if (expandedHits.Length > rawHits.Length)
+                        else
                         {
-                            ranked = RankSemanticHits(query, expandedHits, topK, normalizedScope);
+                            rawHits = Array.Empty<SearchResult>();
                         }
                     }
-                    return ranked;
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (IsRecoverableEmbeddingException(ex))
-            {
-                lock (_indexLock)
-                {
-                    _npuDemoted = true;
-                    _demotedAtTimestamp = Stopwatch.GetTimestamp();
-                }
-            }
-        }
 
-        if (_customModel != null)
-        {
-            try
-            {
-                float[] customVec = new float[_customModel.Dimensions];
-                _customModel.GenerateEmbedding(query.AsSpan(), customVec);
-                SearchResult[] customHits;
-                int customIndexCount = 0;
-                lock (_indexLock)
-                {
-                    if (_customIndex != null && customVec.Length == _customIndex.Dimensions)
+                    if (rawHits.Length > 0)
                     {
-                        customIndexCount = _customIndex.Count;
-                        customHits = _customIndex.Search(customVec, candidateLimit);
-                    }
-                    else
-                    {
-                        customHits = Array.Empty<SearchResult>();
-                    }
-                }
-                if (customHits.Length > 0)
-                {
-                    var ranked = RankSemanticHits(query, customHits, topK, normalizedScope);
-                    if (ranked.Count < topK && customIndexCount > candidateLimit)
-                    {
-                        SearchResult[] expandedHits;
-                        lock (_indexLock)
+                        var ranked = RankSemanticHits(query, rawHits, topK, normalizedScope);
+                        if (ranked.Count < topK && openAiIndexCount > candidateLimit)
                         {
-                            expandedHits = _customIndex != null && customVec.Length == _customIndex.Dimensions && _customIndex.Count > 0
-                                ? _customIndex.Search(customVec, _customIndex.Count)
-                                : Array.Empty<SearchResult>();
+                            SearchResult[] expandedHits;
+                            lock (_indexLock)
+                            {
+                                expandedHits = _openAiIndex != null && queryVec.Length == _openAiIndex.Dimensions && _openAiIndex.Count > 0
+                                    ? _openAiIndex.Search(queryVec, _openAiIndex.Count)
+                                    : Array.Empty<SearchResult>();
+                            }
+                            if (expandedHits.Length > rawHits.Length)
+                            {
+                                ranked = RankSemanticHits(query, expandedHits, topK, normalizedScope);
+                            }
                         }
-                        if (expandedHits.Length > customHits.Length)
-                        {
-                            ranked = RankSemanticHits(query, expandedHits, topK, normalizedScope);
-                        }
+                        return ranked;
                     }
-                    return ranked;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (IsRecoverableEmbeddingException(ex))
+                {
+                    lock (_indexLock)
+                    {
+                        _npuDemoted = true;
+                        _demotedAtTimestamp = Stopwatch.GetTimestamp();
+                    }
                 }
             }
-            catch (Exception ex) when (IsRecoverableEmbeddingException(ex))
+
+            if (_customModel != null)
             {
-                // Fall back to FastHashEmbeddingModel
+                try
+                {
+                    float[] customVec = new float[_customModel.Dimensions];
+                    _customModel.GenerateEmbedding(query.AsSpan(), customVec);
+                    SearchResult[] customHits;
+                    int customIndexCount = 0;
+                    lock (_indexLock)
+                    {
+                        if (_customIndex != null && customVec.Length == _customIndex.Dimensions)
+                        {
+                            customIndexCount = _customIndex.Count;
+                            customHits = _customIndex.Search(customVec, candidateLimit);
+                        }
+                        else
+                        {
+                            customHits = Array.Empty<SearchResult>();
+                        }
+                    }
+                    if (customHits.Length > 0)
+                    {
+                        var ranked = RankSemanticHits(query, customHits, topK, normalizedScope);
+                        if (ranked.Count < topK && customIndexCount > candidateLimit)
+                        {
+                            SearchResult[] expandedHits;
+                            lock (_indexLock)
+                            {
+                                expandedHits = _customIndex != null && customVec.Length == _customIndex.Dimensions && _customIndex.Count > 0
+                                    ? _customIndex.Search(customVec, _customIndex.Count)
+                                    : Array.Empty<SearchResult>();
+                            }
+                            if (expandedHits.Length > customHits.Length)
+                            {
+                                ranked = RankSemanticHits(query, expandedHits, topK, normalizedScope);
+                            }
+                        }
+                        return ranked;
+                    }
+                }
+                catch (Exception ex) when (IsRecoverableEmbeddingException(ex))
+                {
+                    // Fall back to FastHashEmbeddingModel
+                }
             }
-        }
 
-        float[] hashVec = new float[_hashModel.Dimensions];
-        _hashModel.GenerateEmbedding(query.AsSpan(), hashVec);
-        SearchResult[] hashHits;
-        int hashIndexCount;
-        lock (_indexLock)
-        {
-            hashIndexCount = _hashIndex.Count;
-            hashHits = _hashIndex.Search(hashVec, candidateLimit);
-        }
-
-        var hashRanked = RankSemanticHits(query, hashHits, topK, normalizedScope);
-        if (hashRanked.Count < topK && hashIndexCount > candidateLimit)
-        {
-            SearchResult[] expandedHashHits;
+            float[] hashVec = new float[_hashModel.Dimensions];
+            _hashModel.GenerateEmbedding(query.AsSpan(), hashVec);
+            SearchResult[] hashHits;
+            int hashIndexCount;
             lock (_indexLock)
             {
-                expandedHashHits = _hashIndex.Count > 0
-                    ? _hashIndex.Search(hashVec, _hashIndex.Count)
-                    : Array.Empty<SearchResult>();
+                hashIndexCount = _hashIndex.Count;
+                hashHits = _hashIndex.Search(hashVec, candidateLimit);
             }
-            if (expandedHashHits.Length > hashHits.Length)
+
+            var hashRanked = RankSemanticHits(query, hashHits, topK, normalizedScope);
+            if (hashRanked.Count < topK && hashIndexCount > candidateLimit)
             {
-                hashRanked = RankSemanticHits(query, expandedHashHits, topK, normalizedScope);
+                SearchResult[] expandedHashHits;
+                lock (_indexLock)
+                {
+                    expandedHashHits = _hashIndex.Count > 0
+                        ? _hashIndex.Search(hashVec, _hashIndex.Count)
+                        : Array.Empty<SearchResult>();
+                }
+                if (expandedHashHits.Length > hashHits.Length)
+                {
+                    hashRanked = RankSemanticHits(query, expandedHashHits, topK, normalizedScope);
+                }
             }
+            return hashRanked;
         }
-        return hashRanked;
+        finally
+        {
+            ExitActiveOp();
+        }
     }
 
     public async Task<string> SearchWorkspaceAsync(
@@ -723,156 +900,218 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         int maxMatches = 25,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        EnsureBootstrapped();
-        if (string.IsNullOrWhiteSpace(query)) return "Error: 'query' parameter is required.";
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var sw = Stopwatch.StartNew();
-        string rootDir = ResolveScopeDirectory(scopePath);
-        var lexicalResults = RunLexicalWorkspaceScan(query, rootDir, maxMatches, out var matchedFiles);
-
-        // Ingest lexically matched files into semantic indices too
-        foreach (var (filePath, content) in matchedFiles)
+        EnterActiveOp();
+        try
         {
-            await IngestFileContentAsync(filePath, content, cancellationToken).ConfigureAwait(false);
-        }
+            if (string.IsNullOrWhiteSpace(query)) return "Error: 'query' parameter is required.";
+            cancellationToken.ThrowIfCancellationRequested();
 
-        var semanticHits = await SearchSemanticAsync(
-            query,
-            topK: Math.Clamp(maxMatches, 4, 8),
-            scopePath: scopePath,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            CancellationToken wsToken = GetWorkspaceCancellationToken();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token, wsToken);
+            CancellationToken ct = linkedCts.Token;
 
-        sw.Stop();
-        var combined = new List<string>(lexicalResults);
-        var seenSemanticPaths = new HashSet<string>(
-            matchedFiles.Select(m => NormalizeRelativePath(m.FilePath)),
-            StringComparer.OrdinalIgnoreCase);
+            await EnsureBootstrappedAsync(ct).ConfigureAwait(false);
 
-        foreach (var hit in semanticHits)
-        {
-            if (combined.Count >= maxMatches + 8) break;
-            if (seenSemanticPaths.Add($"{hit.RelativePath}:{hit.StartLine}-{hit.EndLine}"))
+            var sw = Stopwatch.StartNew();
+            string rootDir = ResolveScopeDirectory(scopePath);
+            var lexicalResults = await Task.Run(() => RunLexicalWorkspaceScan(query, rootDir, maxMatches, out var mf, ct) is var res ? (res, mf) : default, ct).ConfigureAwait(false);
+
+            // Ingest lexically matched files into semantic indices too
+            foreach (var (filePath, content) in lexicalResults.mf)
             {
-                combined.Add($"[SEMANTIC MATCH (sim: {hit.SimilarityScore:F2})] {hit.RelativePath}:L{hit.StartLine}-{hit.EndLine}: {hit.Preview}");
+                await IngestFileContentAsync(filePath, content, ct).ConfigureAwait(false);
             }
-        }
 
-        if (combined.Count == 0)
-        {
-            return $"No matches found for '{query}' in '{NormalizeRelativePath(rootDir)}' ({sw.Elapsed.TotalMilliseconds:F1}ms, {EmbeddingModeLabel}).\n" +
-                   QueryNeighborhoodSummary(query, maxEdges: 10);
-        }
+            var semanticHits = await SearchSemanticAsync(
+                query,
+                topK: Math.Clamp(maxMatches, 4, 8),
+                scopePath: scopePath,
+                cancellationToken: ct).ConfigureAwait(false);
 
-        var sb = new StringBuilder();
-        sb.AppendLine($"Found {combined.Count} match(es) for '{query}' in {sw.Elapsed.TotalMilliseconds:F1}ms [{EmbeddingModeLabel}]:");
-        foreach (var r in combined)
-        {
-            sb.AppendLine($"- {r}");
+            sw.Stop();
+            var combined = new List<string>(lexicalResults.res);
+            var seenSemanticPaths = new HashSet<string>(
+                lexicalResults.mf.Select(m => NormalizeRelativePath(m.FilePath)),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var hit in semanticHits)
+            {
+                if (combined.Count >= maxMatches + 8) break;
+                if (seenSemanticPaths.Add($"{hit.RelativePath}:{hit.StartLine}-{hit.EndLine}"))
+                {
+                    combined.Add($"[SEMANTIC MATCH (sim: {hit.SimilarityScore:F2})] {hit.RelativePath}:L{hit.StartLine}-{hit.EndLine}: {hit.Preview}");
+                }
+            }
+
+            if (combined.Count == 0)
+            {
+                return $"No matches found for '{query}' in '{NormalizeRelativePath(rootDir)}' ({sw.Elapsed.TotalMilliseconds:F1}ms, {EmbeddingModeLabel}).\n" +
+                       QueryNeighborhoodSummary(query, maxEdges: 10);
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Found {combined.Count} match(es) for '{query}' in {sw.Elapsed.TotalMilliseconds:F1}ms [{EmbeddingModeLabel}]:");
+            foreach (var r in combined)
+            {
+                sb.AppendLine($"- {r}");
+            }
+            return sb.ToString().Trim();
         }
-        return sb.ToString().Trim();
+        finally
+        {
+            ExitActiveOp();
+        }
     }
+
+    public Task<string> QueryNeighborhoodSummaryAsync(string query, CancellationToken ct)
+        => QueryNeighborhoodSummaryAsync(query, maxEdges: 28, cancellationToken: ct);
 
     public async Task<string> QueryNeighborhoodSummaryAsync(
         string targetQuery,
         int maxEdges = 28,
         CancellationToken cancellationToken = default)
     {
-        string summary = QueryNeighborhoodSummary(targetQuery, maxEdges);
-        if (string.IsNullOrWhiteSpace(targetQuery)) return summary;
-
-        var hits = await SearchSemanticAsync(targetQuery, topK: 4, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (hits.Count == 0) return summary;
-
-        var sb = new StringBuilder(summary);
-        sb.AppendLine();
-        sb.AppendLine();
-        sb.AppendLine($"### Semantic Workspace Hits [{EmbeddingModeLabel}]");
-        foreach (var hit in hits)
+        EnterActiveOp();
+        try
         {
-            sb.AppendLine($"- `{hit.RelativePath}:L{hit.StartLine}-{hit.EndLine}` (sim `{hit.SimilarityScore:F2}`, hybrid `{hit.HybridScore:F2}`): {hit.Preview}");
+            cancellationToken.ThrowIfCancellationRequested();
+            await EnsureBootstrappedAsync(cancellationToken).ConfigureAwait(false);
+            await EnsureProjectDeepIndexedAsync(targetQuery, cancellationToken).ConfigureAwait(false);
+
+            string summary = QueryNeighborhoodSummary(targetQuery, maxEdges);
+            if (string.IsNullOrWhiteSpace(targetQuery)) return summary;
+
+            var hits = await SearchSemanticAsync(targetQuery, topK: 4, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (hits.Count == 0) return summary;
+
+            var sb = new StringBuilder(summary);
+            sb.AppendLine();
+            sb.AppendLine();
+            sb.AppendLine($"### Semantic Workspace Hits [{EmbeddingModeLabel}]");
+            foreach (var hit in hits)
+            {
+                sb.AppendLine($"- `{hit.RelativePath}:L{hit.StartLine}-{hit.EndLine}` (sim `{hit.SimilarityScore:F2}`, hybrid `{hit.HybridScore:F2}`): {hit.Preview}");
+            }
+            return sb.ToString().Trim();
         }
-        return sb.ToString().Trim();
+        finally
+        {
+            ExitActiveOp();
+        }
     }
 
-    private void BootstrapWorkspaceTopology()
+    private void BootstrapWorkspaceTopology(GraphStore graph, string workspaceRoot, CancellationToken ct)
     {
-        if (!Directory.Exists(_workspaceRoot)) return;
+        if (!Directory.Exists(workspaceRoot)) return;
 
-        _graph.AddNode("Workspace", $"root:{_workspaceRoot}");
-
-        foreach (var dir in Directory.GetDirectories(_workspaceRoot))
+        lock (_graphLock)
         {
+            graph.AddNode("Workspace", $"root:{workspaceRoot}");
+        }
+
+        string[] topDirs;
+        try
+        {
+            topDirs = Directory.GetDirectories(workspaceRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        foreach (var dir in topDirs)
+        {
+            ct.ThrowIfCancellationRequested();
             string dirName = Path.GetFileName(dir);
-            if (string.IsNullOrEmpty(dirName) || dirName.StartsWith(".") ||
-                dirName.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                dirName.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                dirName.Equals("BenchmarkDotNet.Artifacts", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(dirName) || dirName.StartsWith(".") || s_ignoredDirectoryNames.Contains(dirName))
             {
                 continue;
             }
 
-            _graph.AddNode(dirName, "kind:project_dir");
-            _graph.AddEdge("Workspace", dirName, "HAS_PROJECT");
-
-            foreach (var mdFile in Directory.GetFiles(dir, "*.md", SearchOption.TopDirectoryOnly))
+            lock (_graphLock)
             {
-                string relMd = NormalizeRelativePath(mdFile);
-                _graph.AddNode(relMd, "kind:documentation");
-                _graph.AddEdge(dirName, relMd, "HAS_DOCUMENTATION");
+                graph.AddNode(dirName, "kind:project_dir");
+                graph.AddEdge("Workspace", dirName, "HAS_PROJECT");
+            }
+
+            try
+            {
+                foreach (var mdFile in Directory.EnumerateFiles(dir, "*.md", SearchOption.TopDirectoryOnly))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string relMd = NormalizeRelativePath(mdFile);
+                    lock (_graphLock)
+                    {
+                        graph.AddNode(relMd, "kind:documentation");
+                        graph.AddEdge(dirName, relMd, "HAS_DOCUMENTATION");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Ignore inaccessible docs
             }
 
             string srcSubDir = Path.Combine(dir, "src");
             var searchRoot = Directory.Exists(srcSubDir) ? srcSubDir : dir;
             try
             {
-                foreach (var csproj in Directory.GetFiles(searchRoot, "*.csproj", SearchOption.AllDirectories))
+                foreach (var csproj in EnumerateFilesPruned(searchRoot, f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase), 64, ct))
                 {
-                    if (IsBuildArtifactPath(csproj))
-                        continue;
-
+                    ct.ThrowIfCancellationRequested();
                     string relCsproj = NormalizeRelativePath(csproj);
                     string projName = Path.GetFileNameWithoutExtension(csproj);
-                    _graph.AddNode(projName, $"kind:assembly|manifest:{relCsproj}");
-                    _graph.AddEdge(dirName, projName, "DEFINES_ASSEMBLY");
-                    _graph.AddEdge(projName, relCsproj, "HAS_MANIFEST");
+                    string? xml = TryReadSafeTextFile(csproj);
 
-                    string xml = File.ReadAllText(csproj);
-                    foreach (Match m in ProjectRefRegex.Matches(xml))
+                    lock (_graphLock)
                     {
-                        string refPath = m.Groups[1].Value;
-                        string refProjName = Path.GetFileNameWithoutExtension(refPath.Replace('\\', '/'));
-                        if (!string.IsNullOrEmpty(refProjName))
+                        graph.AddNode(projName, $"kind:assembly|manifest:{relCsproj}");
+                        graph.AddEdge(dirName, projName, "DEFINES_ASSEMBLY");
+                        graph.AddEdge(projName, relCsproj, "HAS_MANIFEST");
+
+                        if (!string.IsNullOrEmpty(xml))
                         {
-                            _graph.AddNode(refProjName, "kind:assembly");
-                            _graph.AddEdge(projName, refProjName, "DEPENDS_ON");
+                            foreach (Match m in ProjectRefRegex.Matches(xml))
+                            {
+                                string refPath = m.Groups[1].Value;
+                                string refProjName = Path.GetFileNameWithoutExtension(refPath.Replace('\\', '/'));
+                                if (!string.IsNullOrEmpty(refProjName))
+                                {
+                                    graph.AddNode(refProjName, "kind:assembly");
+                                    graph.AddEdge(projName, refProjName, "DEPENDS_ON");
+                                }
+                            }
                         }
                     }
 
                     string? csprojDir = Path.GetDirectoryName(csproj);
                     if (!string.IsNullOrEmpty(csprojDir) && Directory.Exists(csprojDir))
                     {
-                        foreach (var csFile in Directory.GetFiles(csprojDir, "*.cs", SearchOption.AllDirectories).Take(80))
+                        foreach (var csFile in EnumerateFilesPruned(csprojDir, f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase), 80, ct))
                         {
-                            if (IsBuildArtifactPath(csFile))
-                                continue;
-
+                            ct.ThrowIfCancellationRequested();
                             string relCs = NormalizeRelativePath(csFile);
                             string fileStem = Path.GetFileNameWithoutExtension(csFile);
-                            _graph.AddNode(relCs, $"kind:source_file|stem:{fileStem}");
-                            _graph.AddEdge(projName, relCs, "CONTAINS_SOURCE");
-
-                            if (!fileStem.Contains('.'))
+                            lock (_graphLock)
                             {
-                                _graph.AddNode(fileStem, $"kind:symbol|file:{relCs}");
-                                _graph.AddEdge(fileStem, relCs, "DEFINED_IN");
+                                graph.AddNode(relCs, $"kind:source_file|stem:{fileStem}");
+                                graph.AddEdge(projName, relCs, "CONTAINS_SOURCE");
+
+                                if (!fileStem.Contains('.'))
+                                {
+                                    graph.AddNode(fileStem, $"kind:symbol|file:{relCs}");
+                                    graph.AddEdge(fileStem, relCs, "DEFINED_IN");
+                                }
                             }
                         }
                     }
                 }
             }
-            catch
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Continue scanning remaining directories
             }
@@ -886,20 +1125,23 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     {
         EnsureBootstrapped();
         string normDir = string.IsNullOrWhiteSpace(dirPath) ? "Workspace" : NormalizeRelativePath(dirPath);
-        _graph.AddNode(normDir, "kind:directory");
-
-        foreach (var sub in subdirectories)
+        lock (_graphLock)
         {
-            string childDir = normDir == "Workspace" ? sub : $"{normDir}/{sub}";
-            _graph.AddNode(childDir, "kind:directory");
-            _graph.AddEdge(normDir, childDir, "CONTAINS_DIR");
-        }
+            _graph.AddNode(normDir, "kind:directory");
 
-        foreach (var file in files)
-        {
-            string childFile = normDir == "Workspace" ? file : $"{normDir}/{file}";
-            _graph.AddNode(childFile, "kind:file");
-            _graph.AddEdge(normDir, childFile, "CONTAINS_FILE");
+            foreach (var sub in subdirectories)
+            {
+                string childDir = normDir == "Workspace" ? sub : $"{normDir}/{sub}";
+                _graph.AddNode(childDir, "kind:directory");
+                _graph.AddEdge(normDir, childDir, "CONTAINS_DIR");
+            }
+
+            foreach (var file in files)
+            {
+                string childFile = normDir == "Workspace" ? file : $"{normDir}/{file}";
+                _graph.AddNode(childFile, "kind:file");
+                _graph.AddEdge(normDir, childFile, "CONTAINS_FILE");
+            }
         }
     }
 
@@ -909,11 +1151,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     /// </summary>
     public List<string> IngestFileContent(string filePath, string content)
     {
+        long generation = Interlocked.Read(ref _workspaceGeneration);
         var discoveredSymbols = IngestFileContentCore(filePath, content, out string relPath, out string contentHash);
         if (string.IsNullOrWhiteSpace(content))
             return discoveredSymbols;
 
-        var records = UpsertChunksForFile(relPath, content, contentHash);
+        var records = UpsertChunksForFile(relPath, content, contentHash, generation);
         if (records.Count > 0)
         {
             IndexChunksIntoHash(records);
@@ -928,7 +1171,6 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
     private List<string> IngestFileContentCore(string filePath, string content, out string relPath, out string contentHash)
     {
-        EnsureBootstrapped();
         var discoveredSymbols = new List<string>();
         relPath = NormalizeRelativePath(filePath);
         contentHash = string.IsNullOrWhiteSpace(content) ? "" : ComputeContentHash(content);
@@ -943,58 +1185,63 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             if (content[i] == '\n') lineCount++;
         }
 
-        _graph.AddNode(relPath, $"kind:file|lines:{lineCount}|indexed:true");
-
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
-        if (ext == ".cs" || ext == ".razor")
+        ExtractedCSharpSymbols? symbols = (ext == ".cs" || ext == ".razor")
+            ? CSharpSymbolExtractor.Extract(content.AsSpan())
+            : null;
+
+        lock (_graphLock)
         {
-            ExtractedCSharpSymbols symbols = CSharpSymbolExtractor.Extract(content.AsSpan());
+            _graph.AddNode(relPath, $"kind:file|lines:{lineCount}|indexed:true");
 
-            foreach (string ns in symbols.Namespaces)
+            if (symbols != null)
             {
-                _graph.AddNode(ns, "kind:namespace");
-                _graph.AddEdge(relPath, ns, "IN_NAMESPACE");
-            }
-
-            foreach (var typeDecl in symbols.Types)
-            {
-                string meta = $"kind:{typeDecl.Kind}|file:{relPath}|line:{typeDecl.LineNumber}";
-                if (typeDecl.MemberSummaries.Count > 0)
+                foreach (string ns in symbols.Namespaces)
                 {
-                    meta += $"|members:{string.Join("; ", typeDecl.MemberSummaries.Take(10))}";
-                }
-                else if (!string.IsNullOrEmpty(typeDecl.RecordParameters))
-                {
-                    meta += $"|params:{typeDecl.RecordParameters}";
+                    _graph.AddNode(ns, "kind:namespace");
+                    _graph.AddEdge(relPath, ns, "IN_NAMESPACE");
                 }
 
-                _graph.AddNode(typeDecl.Name, meta);
-                _graph.AddEdge(relPath, typeDecl.Name, $"DECLARES_{typeDecl.Kind.ToUpperInvariant()}");
-                _graph.AddEdge(typeDecl.Name, relPath, "DEFINED_IN");
-                discoveredSymbols.Add($"{typeDecl.Kind} {typeDecl.Name} (L{typeDecl.LineNumber})");
-
-                foreach (string baseName in typeDecl.BaseTypes)
+                foreach (var typeDecl in symbols.Types)
                 {
-                    if (!string.IsNullOrEmpty(baseName) && char.IsLetter(baseName[0]))
+                    string meta = $"kind:{typeDecl.Kind}|file:{relPath}|line:{typeDecl.LineNumber}";
+                    if (typeDecl.MemberSummaries.Count > 0)
                     {
-                        _graph.AddNode(baseName, "kind:type_or_interface");
-                        _graph.AddEdge(typeDecl.Name, baseName, "INHERITS_OR_IMPLEMENTS");
+                        meta += $"|members:{string.Join("; ", typeDecl.MemberSummaries.Take(10))}";
+                    }
+                    else if (!string.IsNullOrEmpty(typeDecl.RecordParameters))
+                    {
+                        meta += $"|params:{typeDecl.RecordParameters}";
+                    }
+
+                    _graph.AddNode(typeDecl.Name, meta);
+                    _graph.AddEdge(relPath, typeDecl.Name, $"DECLARES_{typeDecl.Kind.ToUpperInvariant()}");
+                    _graph.AddEdge(typeDecl.Name, relPath, "DEFINED_IN");
+                    discoveredSymbols.Add($"{typeDecl.Kind} {typeDecl.Name} (L{typeDecl.LineNumber})");
+
+                    foreach (string baseName in typeDecl.BaseTypes)
+                    {
+                        if (!string.IsNullOrEmpty(baseName) && char.IsLetter(baseName[0]))
+                        {
+                            _graph.AddNode(baseName, "kind:type_or_interface");
+                            _graph.AddEdge(typeDecl.Name, baseName, "INHERITS_OR_IMPLEMENTS");
+                        }
                     }
                 }
-            }
 
-            int methodCount = 0;
-            foreach (var methodDecl in symbols.Methods)
-            {
-                string qualifiedMethod = $"{Path.GetFileNameWithoutExtension(relPath)}.{methodDecl.Name}";
-                _graph.AddNode(qualifiedMethod, $"kind:method|file:{relPath}|line:{methodDecl.LineNumber}");
-                _graph.AddEdge(relPath, qualifiedMethod, "DECLARES_METHOD");
-
-                if (methodCount < 12)
+                int methodCount = 0;
+                foreach (var methodDecl in symbols.Methods)
                 {
-                    discoveredSymbols.Add($"method {methodDecl.Name}() (L{methodDecl.LineNumber})");
+                    string qualifiedMethod = $"{Path.GetFileNameWithoutExtension(relPath)}.{methodDecl.Name}";
+                    _graph.AddNode(qualifiedMethod, $"kind:method|file:{relPath}|line:{methodDecl.LineNumber}");
+                    _graph.AddEdge(relPath, qualifiedMethod, "DECLARES_METHOD");
+
+                    if (methodCount < 12)
+                    {
+                        discoveredSymbols.Add($"method {methodDecl.Name}() (L{methodDecl.LineNumber})");
+                    }
+                    methodCount++;
                 }
-                methodCount++;
             }
         }
 
@@ -1002,7 +1249,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     }
 
     /// <summary>
-    /// On-demand deep AST indexing of all C# source files in a target project directory.
+    /// On-demand deep AST indexing of C# source files in a target project directory.
     /// </summary>
     public void EnsureProjectDeepIndexed(string targetQuery)
     {
@@ -1012,12 +1259,14 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         string clean = targetQuery.Trim().Replace('\\', '/').Split('/')[0];
         if (string.IsNullOrEmpty(clean)) return;
 
+        string rootSnapshot;
         lock (_BootstrapLock)
         {
             if (!_deepIndexedProjects.Add(clean)) return;
+            rootSnapshot = _workspaceRoot;
         }
 
-        string projDir = Path.Combine(_workspaceRoot, clean);
+        string projDir = Path.Combine(rootSnapshot, clean);
         if (!Directory.Exists(projDir)) return;
 
         string srcDir = Path.Combine(projDir, "src");
@@ -1025,127 +1274,168 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
         try
         {
-            foreach (var csFile in Directory.EnumerateFiles(scanRoot, "*.cs", SearchOption.AllDirectories).Take(80))
+            foreach (var csFile in EnumerateFilesPruned(scanRoot, f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase), 80, CancellationToken.None))
             {
-                if (csFile.Contains("\\obj\\", StringComparison.OrdinalIgnoreCase) ||
-                    csFile.Contains("\\bin\\", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                string content = File.ReadAllText(csFile);
-                IngestFileContent(csFile, content);
+                string? content = TryReadSafeTextFile(csFile);
+                if (!string.IsNullOrWhiteSpace(content))
+                {
+                    IngestFileContent(csFile, content);
+                }
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Ignore non-fatal file read errors during deep scan
         }
     }
 
+    private Task EnsureProjectDeepIndexedAsync(string targetQuery, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(targetQuery) || string.Equals(targetQuery, "Workspace", StringComparison.OrdinalIgnoreCase))
+            return Task.CompletedTask;
+
+        return Task.Run(() => EnsureProjectDeepIndexed(targetQuery), ct);
+    }
+
+    private void TriggerBackgroundDeepIndex(string targetQuery)
+    {
+        if (string.IsNullOrWhiteSpace(targetQuery) || string.Equals(targetQuery, "Workspace", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        string clean = targetQuery.Trim().Replace('\\', '/').Split('/')[0];
+        if (string.IsNullOrEmpty(clean)) return;
+
+        lock (_BootstrapLock)
+        {
+            if (_deepIndexedProjects.Contains(clean) || Volatile.Read(ref _disposed) != 0)
+                return;
+        }
+
+        CancellationToken wsToken = GetWorkspaceCancellationToken();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (!wsToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                {
+                    EnsureProjectDeepIndexed(targetQuery);
+                }
+            }
+            catch { }
+        });
+    }
+
     /// <summary>
     /// Synchronous, non-blocking neighborhood summary for Blazor UI rendering.
+    /// Never blocks the UI thread with recursive directory walks.
     /// </summary>
     public string QueryNeighborhoodSummary(string targetQuery, int maxEdges = 28)
     {
-        EnsureBootstrapped();
         if (string.IsNullOrWhiteSpace(targetQuery)) return "";
 
-        EnsureProjectDeepIndexed(targetQuery);
+        TriggerBackgroundDeepIndex(targetQuery);
 
-        var candidateNodes = FindMatchingNodes(targetQuery, maxCandidates: 6);
-        if (candidateNodes.Count == 0)
+        lock (_graphLock)
         {
-            return $"[Knowledge Graph: No indexed nodes yet matching '{targetQuery}'. Total Graph: {_graph.NodeCount} nodes, {_graph.EdgeCount} edges]";
-        }
-
-        var sb = new StringBuilder();
-        sb.AppendLine($"### Knowledge Graph Context for `{targetQuery}` ({_graph.NodeCount} nodes, {_graph.EdgeCount} edges)");
-
-        int emittedEdges = 0;
-        foreach (var nodeId in candidateNodes)
-        {
-            string meta = _graph.GetNodeMetadata(nodeId);
-            sb.AppendLine(!string.IsNullOrEmpty(meta)
-                ? $"- **Node `{nodeId}`** (`{meta}`)"
-                : $"- **Node `{nodeId}`**");
-
-            var edgesByRel = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            var enumerator = _graph.GetOutwardEdges(nodeId);
-            while (enumerator.MoveNext())
+            var candidateNodes = FindMatchingNodesLocked(targetQuery, maxCandidates: 6);
+            if (candidateNodes.Count == 0)
             {
-                string rel = _graph.GetRelationType(enumerator.CurrentRelationId);
-                string target = _graph.GetExternalId(enumerator.CurrentTargetNodeId);
-                if (!edgesByRel.TryGetValue(rel, out var list))
+                return $"[Knowledge Graph: No indexed nodes yet matching '{targetQuery}'. Total Graph: {_graph.NodeCount} nodes, {_graph.EdgeCount} edges]";
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"### Knowledge Graph Context for `{targetQuery}` ({_graph.NodeCount} nodes, {_graph.EdgeCount} edges)");
+
+            int emittedEdges = 0;
+            foreach (var nodeId in candidateNodes)
+            {
+                string meta = _graph.GetNodeMetadata(nodeId);
+                sb.AppendLine(!string.IsNullOrEmpty(meta)
+                    ? $"- **Node `{nodeId}`** (`{meta}`)"
+                    : $"- **Node `{nodeId}`**");
+
+                var edgesByRel = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var enumerator = _graph.GetOutwardEdges(nodeId);
+                while (enumerator.MoveNext())
                 {
-                    list = new List<string>();
-                    edgesByRel[rel] = list;
+                    string rel = _graph.GetRelationType(enumerator.CurrentRelationId);
+                    string target = _graph.GetExternalId(enumerator.CurrentTargetNodeId);
+                    if (!edgesByRel.TryGetValue(rel, out var list))
+                    {
+                        list = new List<string>();
+                        edgesByRel[rel] = list;
+                    }
+                    if (list.Count < 14 && !list.Contains(target))
+                    {
+                        list.Add(target);
+                    }
+                    enumerator.Advance();
                 }
-                if (list.Count < 14 && !list.Contains(target))
+
+                foreach (var kvp in edgesByRel)
                 {
-                    list.Add(target);
+                    if (emittedEdges >= maxEdges) break;
+                    sb.AppendLine($"  - `{kvp.Key}` → {string.Join(", ", kvp.Value.Select(v => $"`{v}`"))}");
+                    emittedEdges++;
                 }
-                enumerator.Advance();
             }
 
-            foreach (var kvp in edgesByRel)
+            string projPrefix = targetQuery.Trim().Replace('\\', '/').Split('/')[0] + "/src/";
+            var projectTypeFacts = new List<string>();
+            int totalNodes = _graph.NodeCount;
+            for (int i = 1; i <= totalNodes && projectTypeFacts.Count < 20; i++)
             {
-                if (emittedEdges >= maxEdges) break;
-                sb.AppendLine($"  - `{kvp.Key}` → {string.Join(", ", kvp.Value.Select(v => $"`{v}`"))}");
-                emittedEdges++;
+                string extId = _graph.GetExternalId(i);
+                string meta = _graph.GetNodeMetadata(extId);
+                if (string.IsNullOrEmpty(meta) || !meta.Contains(projPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (meta.StartsWith("kind:enum|", StringComparison.OrdinalIgnoreCase) ||
+                    meta.StartsWith("kind:interface|", StringComparison.OrdinalIgnoreCase) ||
+                    meta.StartsWith("kind:struct|", StringComparison.OrdinalIgnoreCase) ||
+                    meta.StartsWith("kind:class|", StringComparison.OrdinalIgnoreCase) ||
+                    meta.StartsWith("kind:record|", StringComparison.OrdinalIgnoreCase))
+                {
+                    projectTypeFacts.Add($"  - `{extId}` ({meta})");
+                }
             }
-        }
 
-        string projPrefix = targetQuery.Trim().Replace('\\', '/').Split('/')[0] + "/src/";
-        var projectTypeFacts = new List<string>();
-        int totalNodes = _graph.NodeCount;
-        for (int i = 1; i <= totalNodes && projectTypeFacts.Count < 20; i++)
-        {
-            string extId = _graph.GetExternalId(i);
-            string meta = _graph.GetNodeMetadata(extId);
-            if (string.IsNullOrEmpty(meta) || !meta.Contains(projPrefix, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (meta.StartsWith("kind:enum|", StringComparison.OrdinalIgnoreCase) ||
-                meta.StartsWith("kind:interface|", StringComparison.OrdinalIgnoreCase) ||
-                meta.StartsWith("kind:struct|", StringComparison.OrdinalIgnoreCase) ||
-                meta.StartsWith("kind:class|", StringComparison.OrdinalIgnoreCase) ||
-                meta.StartsWith("kind:record|", StringComparison.OrdinalIgnoreCase))
+            if (projectTypeFacts.Count > 0)
             {
-                projectTypeFacts.Add($"  - `{extId}` ({meta})");
+                sb.AppendLine($"- **Verified C# AST Symbols in `{targetQuery}`**:");
+                foreach (var fact in projectTypeFacts)
+                {
+                    sb.AppendLine(fact);
+                }
             }
-        }
 
-        if (projectTypeFacts.Count > 0)
-        {
-            sb.AppendLine($"- **Verified C# AST Symbols in `{targetQuery}`**:");
-            foreach (var fact in projectTypeFacts)
-            {
-                sb.AppendLine(fact);
-            }
+            return sb.ToString().Trim();
         }
-
-        return sb.ToString().Trim();
     }
 
     public string? TryResolveFilePath(string queryName)
     {
-        EnsureBootstrapped();
         if (string.IsNullOrWhiteSpace(queryName)) return null;
 
+        string rootSnapshot = WorkspaceRoot;
         string clean = queryName.Trim().Replace('\\', '/');
-        string fullCandidate = Path.IsPathRooted(clean) ? clean : Path.Combine(_workspaceRoot, clean);
+        string fullCandidate = Path.IsPathRooted(clean) ? clean : Path.Combine(rootSnapshot, clean);
         if (File.Exists(fullCandidate)) return fullCandidate;
 
-        var enumerator = _graph.GetOutwardEdges(clean);
-        while (enumerator.MoveNext())
+        lock (_graphLock)
         {
-            string rel = _graph.GetRelationType(enumerator.CurrentRelationId);
-            if (rel == "DEFINED_IN")
+            var enumerator = _graph.GetOutwardEdges(clean);
+            while (enumerator.MoveNext())
             {
-                string targetRel = _graph.GetExternalId(enumerator.CurrentTargetNodeId);
-                string resolved = Path.Combine(_workspaceRoot, targetRel);
-                if (File.Exists(resolved)) return resolved;
+                string rel = _graph.GetRelationType(enumerator.CurrentRelationId);
+                if (rel == "DEFINED_IN")
+                {
+                    string targetRel = _graph.GetExternalId(enumerator.CurrentTargetNodeId);
+                    string resolved = Path.Combine(rootSnapshot, targetRel);
+                    if (File.Exists(resolved)) return resolved;
+                }
+                enumerator.Advance();
             }
-            enumerator.Advance();
         }
 
         string fileNameOnly = Path.GetFileName(clean);
@@ -1153,9 +1443,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         {
             try
             {
-                string searchPattern = fileNameOnly.Contains('.') ? fileNameOnly : $"{fileNameOnly}.cs";
-                var found = Directory.EnumerateFiles(_workspaceRoot, searchPattern, SearchOption.AllDirectories)
-                    .FirstOrDefault(f => !IsBuildArtifactPath(f));
+                string targetFileName = fileNameOnly.Contains('.') ? fileNameOnly : $"{fileNameOnly}.cs";
+                string? found = EnumerateFilesPruned(
+                    rootSnapshot,
+                    f => string.Equals(Path.GetFileName(f), targetFileName, StringComparison.OrdinalIgnoreCase),
+                    1,
+                    CancellationToken.None).FirstOrDefault();
                 if (!string.IsNullOrEmpty(found)) return found;
             }
             catch (Exception ex)
@@ -1183,7 +1476,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
         var sw = Stopwatch.StartNew();
         string rootDir = ResolveScopeDirectory(scopePath);
-        var results = RunLexicalWorkspaceScan(query, rootDir, maxMatches, out var matchedFiles);
+        var results = RunLexicalWorkspaceScan(query, rootDir, maxMatches, out var matchedFiles, CancellationToken.None);
 
         foreach (var (filePath, content) in matchedFiles)
         {
@@ -1231,7 +1524,8 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         string query,
         string rootDir,
         int maxMatches,
-        out List<(string FilePath, string Content)> matchedFiles)
+        out List<(string FilePath, string Content)> matchedFiles,
+        CancellationToken ct = default)
     {
         var results = new List<string>();
         matchedFiles = new List<(string FilePath, string Content)>();
@@ -1248,10 +1542,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             }
         }
 
+        int scanCap = Math.Max(_options.MaxWorkspaceFilesToIndex * 2, 500);
         try
         {
-            foreach (var file in EnumerateWorkspaceFiles(rootDir))
+            foreach (var file in EnumerateWorkspaceFiles(rootDir, ct).Take(scanCap))
             {
+                ct.ThrowIfCancellationRequested();
                 if (results.Count >= maxMatches) break;
 
                 string relPath = NormalizeRelativePath(file);
@@ -1260,7 +1556,9 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                     results.Add($"[FILE MATCH] {relPath}");
                 }
 
-                string content = File.ReadAllText(file);
+                string? content = TryReadSafeTextFile(file);
+                if (string.IsNullOrEmpty(content)) continue;
+
                 string effectiveSearchTerm = query;
                 int idx = content.IndexOf(query, StringComparison.OrdinalIgnoreCase);
 
@@ -1317,6 +1615,10 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             results.Add($"Search warning: {ex.Message}");
@@ -1325,46 +1627,139 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         return results;
     }
 
-    private IEnumerable<string> EnumerateWorkspaceFiles(string rootDir)
+    private IEnumerable<string> EnumerateWorkspaceFiles(string rootDir, CancellationToken ct = default)
     {
-        if (!Directory.Exists(rootDir)) yield break;
-
         var allowedExts = new HashSet<string>(s_allowedWorkspaceExtensions, StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(rootDir, "*.*", SearchOption.AllDirectories))
+        return EnumerateFilesPruned(rootDir, f => allowedExts.Contains(Path.GetExtension(f)), int.MaxValue, ct);
+    }
+
+    private static IEnumerable<string> EnumerateFilesPruned(
+        string rootDir,
+        Func<string, bool> filePredicate,
+        int maxFiles,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(rootDir) || maxFiles <= 0) yield break;
+
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(rootDir);
+        int yielded = 0;
+
+        while (pendingDirs.Count > 0)
         {
-            if (file.Contains("\\bin\\", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("/bin/", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("\\obj\\", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("/obj/", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("\\.git\\", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("/.git/", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("\\.glacier\\", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("/.glacier/", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("\\.vs\\", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("/.vs/", StringComparison.OrdinalIgnoreCase) ||
-                file.Contains("\\BenchmarkDotNet.Artifacts\\", StringComparison.OrdinalIgnoreCase))
+            ct.ThrowIfCancellationRequested();
+            string currentDir = pendingDirs.Pop();
+
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.EnumerateFiles(currentDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {
                 continue;
             }
 
-            if (allowedExts.Contains(Path.GetExtension(file)))
+            foreach (string file in files)
             {
+                ct.ThrowIfCancellationRequested();
+                if (!filePredicate(file)) continue;
                 yield return file;
+                yielded++;
+                if (yielded >= maxFiles) yield break;
             }
+
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(currentDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                continue;
+            }
+
+            foreach (string subDir in subDirs)
+            {
+                ct.ThrowIfCancellationRequested();
+                string dirName = Path.GetFileName(subDir);
+                if (string.IsNullOrEmpty(dirName) || dirName.StartsWith('.') || s_ignoredDirectoryNames.Contains(dirName))
+                    continue;
+
+                try
+                {
+                    var attrs = File.GetAttributes(subDir);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                pendingDirs.Push(subDir);
+            }
+        }
+    }
+
+    private string? TryReadSafeTextFile(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length == 0 || info.Length > _options.MaxFileBytes)
+                return null;
+
+            byte[] bytes = File.ReadAllBytes(filePath);
+            int checkLen = Math.Min(bytes.Length, 4096);
+            if (bytes.AsSpan(0, checkLen).IndexOf((byte)0) >= 0)
+                return null;
+
+            return Encoding.UTF8.GetString(bytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<string?> TryReadSafeTextFileAsync(string filePath, CancellationToken ct)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length == 0 || info.Length > _options.MaxFileBytes)
+                return null;
+
+            byte[] bytes = await File.ReadAllBytesAsync(filePath, ct).ConfigureAwait(false);
+            int checkLen = Math.Min(bytes.Length, 4096);
+            if (bytes.AsSpan(0, checkLen).IndexOf((byte)0) >= 0)
+                return null;
+
+            return Encoding.UTF8.GetString(bytes);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
     private string ResolveScopeDirectory(string? scopePath)
     {
+        string root = WorkspaceRoot;
         if (!string.IsNullOrWhiteSpace(scopePath))
         {
             string candidateDir = Path.IsPathRooted(scopePath)
                 ? scopePath
-                : Path.Combine(_workspaceRoot, scopePath);
+                : Path.Combine(root, scopePath);
             if (Directory.Exists(candidateDir))
                 return candidateDir;
         }
-        return _workspaceRoot;
+        return root;
     }
 
     private string? NormalizeScopePrefix(string? scopePath)
@@ -1375,7 +1770,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         return string.IsNullOrWhiteSpace(rel) || rel == "." ? null : rel;
     }
 
-    private List<WorkspaceChunkRecord> UpsertChunksForFile(string relPath, string content, string contentHash)
+    private List<WorkspaceChunkRecord> UpsertChunksForFile(string relPath, string content, string contentHash, long expectedGeneration)
     {
         var rawChunks = DocumentChunker.ChunkText(relPath, content, _options.MaxChunkLength, _options.ChunkOverlap);
         var records = new List<WorkspaceChunkRecord>(Math.Min(rawChunks.Count, _options.MaxChunksPerFile));
@@ -1395,22 +1790,32 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
             records.Add(record);
             newChunkIds.Add(record.ChunkId);
-            _chunksById[record.ChunkId] = record;
         }
 
-        if (_fileChunkIds.TryGetValue(relPath, out var oldChunkIds))
+        lock (_indexLock)
         {
-            var currentSet = new HashSet<string>(newChunkIds, StringComparer.Ordinal);
-            foreach (var oldId in oldChunkIds)
+            if (Interlocked.Read(ref _workspaceGeneration) != expectedGeneration)
+                return new List<WorkspaceChunkRecord>();
+
+            foreach (var record in records)
             {
-                if (!currentSet.Contains(oldId))
+                _chunksById[record.ChunkId] = record;
+            }
+
+            if (_fileChunkIds.TryGetValue(relPath, out var oldChunkIds))
+            {
+                var currentSet = new HashSet<string>(newChunkIds, StringComparer.Ordinal);
+                foreach (var oldId in oldChunkIds)
                 {
-                    _chunksById.TryRemove(oldId, out _);
+                    if (!currentSet.Contains(oldId))
+                    {
+                        _chunksById.TryRemove(oldId, out _);
+                    }
                 }
             }
-        }
 
-        _fileChunkIds[relPath] = newChunkIds;
+            _fileChunkIds[relPath] = newChunkIds;
+        }
         return records;
     }
 
@@ -1549,14 +1954,17 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         var graphConnectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var graphSearch = new GraphSearch(_graph);
-            foreach (var term in queryTerms.Take(4))
+            lock (_graphLock)
             {
-                foreach (var match in FindMatchingNodes(term, 3))
+                var graphSearch = new GraphSearch(_graph);
+                foreach (var term in queryTerms.Take(4))
                 {
-                    foreach (var neighbor in graphSearch.FindNeighborhood(match, 1))
+                    foreach (var match in FindMatchingNodesLocked(term, 3))
                     {
-                        graphConnectedFiles.Add(neighbor);
+                        foreach (var neighbor in graphSearch.FindNeighborhood(match, 1))
+                        {
+                            graphConnectedFiles.Add(neighbor);
+                        }
                     }
                 }
             }
@@ -1727,7 +2135,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         return flat.Length > 160 ? flat[..160] + "..." : flat;
     }
 
-    private List<string> FindMatchingNodes(string query, int maxCandidates)
+    private List<string> FindMatchingNodesLocked(string query, int maxCandidates)
     {
         var matches = new List<string>();
         string clean = query.Trim().Replace('\\', '/');
@@ -1763,10 +2171,15 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         if (string.IsNullOrWhiteSpace(path)) return "";
         try
         {
-            string full = Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(_workspaceRoot, path));
-            if (full.StartsWith(_workspaceRoot, StringComparison.OrdinalIgnoreCase))
+            string rootFull = Path.GetFullPath(WorkspaceRoot);
+            string rootPrefix = rootFull.EndsWith(Path.DirectorySeparatorChar)
+                ? rootFull
+                : rootFull + Path.DirectorySeparatorChar;
+            string full = Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(rootFull, path));
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(full, rootFull, cmp) || full.StartsWith(rootPrefix, cmp))
             {
-                return Path.GetRelativePath(_workspaceRoot, full).Replace('\\', '/');
+                return Path.GetRelativePath(rootFull, full).Replace('\\', '/');
             }
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
@@ -1818,6 +2231,11 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             return;
 
         try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+        lock (_BootstrapLock)
+        {
+            try { _workspaceCts.Cancel(); } catch (ObjectDisposedException) { }
+            try { _workspaceCts.Dispose(); } catch (ObjectDisposedException) { }
+        }
 
         lock (_indexLock)
         {

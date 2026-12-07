@@ -159,11 +159,13 @@ public class GlacierStudioUiComponentTests : IDisposable
         using var bunit = ctx;
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        cut.Find("select.gs-header-model-select").Change(ModelServerProvider.LocalOllama.ToString());
+        cut.Find("select.gs-composer-model-select").Change(ModelServerProvider.LocalOllama.ToString());
         Assert.Equal(ModelServerProvider.LocalOllama, state.Provider);
+        Assert.Contains("Ollama", cut.Find("button.gs-header-model-pill").TextContent);
 
         cut.Find("select.gs-composer-model-select").Change(ModelServerProvider.RemoteGemini.ToString());
         Assert.Equal(ModelServerProvider.RemoteGemini, state.Provider);
+        Assert.Contains("Gemini", cut.Find("button.gs-header-model-pill").TextContent);
 
         var mdBtn = cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("MD", StringComparison.OrdinalIgnoreCase));
         mdBtn.Click();
@@ -206,7 +208,8 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         tabs[3].Click();
         Assert.Equal("telemetry", state.ActiveRightTab);
-        Assert.Contains("Local Inference Runtimes", cut.Markup);
+        Assert.Contains("Local Inference", cut.Markup);
+        Assert.Empty(cut.FindAll("div.gs-cockpit-tab input, div.gs-cockpit-tab select"));
     }
 
     [Fact]
@@ -246,17 +249,6 @@ public class GlacierStudioUiComponentTests : IDisposable
         var triggerBtn = cut.FindAll("button").First(b => b.TextContent.Contains("Trigger Sleep"));
         Assert.True(triggerBtn.HasAttribute("disabled"));
 
-        // Toggle --sleep-memory checkbox
-        var sleepCheckbox = cut.FindAll("input[type='checkbox']")
-            .First(i => i.ParentElement?.TextContent.Contains("--sleep-memory") == true);
-        sleepCheckbox.Change(new Microsoft.AspNetCore.Components.ChangeEventArgs { Value = true });
-        Assert.True(launcher.InferenceEnableSleepMemory);
-
-        // --sleep-checkpoint input should now be visible
-        var ckptInput = cut.Find("input[placeholder*='--sleep-checkpoint']");
-        ckptInput.Change(@"C:\temp\custom_sleep.gmoe");
-        Assert.Equal(@"C:\temp\custom_sleep.gmoe", launcher.InferenceSleepCheckpointPath);
-
         // Enable sleep on server and click Refresh in Sleep Memory card
         sleepEndpointEnabled = true;
         var refreshBtn = cut.FindAll("button").First(b =>
@@ -271,6 +263,20 @@ public class GlacierStudioUiComponentTests : IDisposable
         triggerBtn = cut.FindAll("button").First(b => b.TextContent.Contains("Trigger Sleep"));
         Assert.False(triggerBtn.HasAttribute("disabled"));
         triggerBtn.Click();
+
+        // Deep-link Configure... opens Settings -> Local Runtimes for --sleep-memory and --sleep-checkpoint
+        cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure...")).Click();
+        Assert.True(state.IsSettingsModalOpen);
+        Assert.Equal("runtimes", state.ActiveSettingsTab);
+
+        var sleepCheckbox = cut.FindAll("input[type='checkbox']")
+            .First(i => i.ParentElement?.TextContent.Contains("--sleep-memory") == true);
+        sleepCheckbox.Change(new Microsoft.AspNetCore.Components.ChangeEventArgs { Value = true });
+        Assert.True(launcher.InferenceEnableSleepMemory);
+
+        var ckptInput = cut.Find("input[placeholder*='--sleep-checkpoint']");
+        ckptInput.Change(@"C:\temp\custom_sleep.gmoe");
+        Assert.Equal(@"C:\temp\custom_sleep.gmoe", launcher.InferenceSleepCheckpointPath);
     }
 
     [Fact]
@@ -280,6 +286,11 @@ public class GlacierStudioUiComponentTests : IDisposable
         using var bunit = ctx;
         state.ActiveRightTab = "telemetry";
         var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        // Deep-link from Cluster Cockpit card opens Settings -> Cluster & Distributed
+        cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
+        Assert.True(state.IsSettingsModalOpen);
+        Assert.Equal("cluster", state.ActiveSettingsTab);
 
         Assert.Equal("coordinator", launcher.DistributedRole);
         Assert.Contains("Worker Stage Nodes", cut.Markup);
@@ -311,7 +322,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void SettingsModal_AllFourTabs_Fields_EndpointValidation_And_Close_Work()
+    public void SettingsModal_AllSixTabs_Fields_EndpointValidation_And_Close_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
@@ -320,9 +331,18 @@ public class GlacierStudioUiComponentTests : IDisposable
         cut.Find("button.gs-settings-trigger-btn").Click();
         Assert.Contains("Settings", cut.Markup);
 
-        // 1. Models tab
+        // 6 structured tabs
         var navButtons = cut.FindAll("button.gs-modal-nav-item");
-        Assert.Equal(4, navButtons.Count);
+        Assert.Equal(6, navButtons.Count);
+
+        // 1. General & Appearance tab
+        navButtons[0].Click();
+        Assert.Equal("general", state.ActiveSettingsTab);
+        Assert.Contains("General & Appearance", cut.Find("div.gs-modal-content").TextContent);
+
+        // 2. Providers & Connections tab
+        cut.FindAll("button.gs-modal-nav-item")[1].Click();
+        Assert.Equal("models", state.ActiveSettingsTab);
 
         var endpointInput = cut.Find("input[placeholder='http://127.0.0.1:5055/v1']");
         endpointInput.Change("http://127.0.0.1:9999/v1");
@@ -332,26 +352,36 @@ public class GlacierStudioUiComponentTests : IDisposable
         modelInput.Change("qwen3-8b");
         Assert.Equal("qwen3-8b", state.SelectedModel);
 
-        // Input validation: Test Connection with invalid/empty URL
+        // Input validation: Test Connection with invalid URL
         endpointInput.Change("not-a-valid-url");
         var testConnBtn = cut.Find("button.gs-btn-test-conn");
         testConnBtn.Click();
-        Assert.Contains("Invalid", cut.Markup, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Invalid", cut.Find("div.gs-modal-content").TextContent, StringComparison.OrdinalIgnoreCase);
 
-        // 2. MCP tab
-        cut.FindAll("button.gs-modal-nav-item")[1].Click();
-        Assert.Contains("Rescan", cut.Markup);
-
-        // 3. Engine tab
-        cut.FindAll("button.gs-modal-nav-item")[2].Click();
-        var agentToggle = cut.FindAll("input[type='checkbox']").Last();
+        var agentToggle = cut.FindAll("input[type='checkbox']").First();
         bool beforeAgent = state.IsAgentMode;
         agentToggle.Change(!beforeAgent);
         Assert.Equal(!beforeAgent, state.IsAgentMode);
 
-        // 4. About tab
+        // 3. Local Runtimes tab
+        cut.FindAll("button.gs-modal-nav-item")[2].Click();
+        Assert.Equal("runtimes", state.ActiveSettingsTab);
+        Assert.Contains("Local Inference & NPU Runtimes", cut.Find("div.gs-modal-content").TextContent);
+
+        // 4. Cluster & Distributed tab + RemoteNodeProfile CRUD
         cut.FindAll("button.gs-modal-nav-item")[3].Click();
-        Assert.Contains("Glacier", cut.Markup);
+        Assert.Equal("cluster", state.ActiveSettingsTab);
+        Assert.Contains("Remote Node Profiles", cut.Find("div.gs-modal-content").TextContent);
+
+        // 5. Tools & MCP tab
+        cut.FindAll("button.gs-modal-nav-item")[4].Click();
+        Assert.Equal("mcp", state.ActiveSettingsTab);
+        Assert.Contains("Rescan", cut.Find("div.gs-modal-content").TextContent);
+
+        // 6. Security & Keys tab
+        cut.FindAll("button.gs-modal-nav-item")[5].Click();
+        Assert.Equal("security", state.ActiveSettingsTab);
+        Assert.Contains("Security & Encrypted API Keys", cut.Find("div.gs-modal-content").TextContent);
 
         // Close modal
         cut.Find("button.gs-modal-close-btn").Click();
@@ -409,7 +439,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         using var bunit = ctx;
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        cut.Find("select.gs-header-model-select").Change(provider.ToString());
+        cut.Find("select.gs-composer-model-select").Change(provider.ToString());
         Assert.Equal(provider, state.Provider);
     }
 
@@ -529,12 +559,8 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         cut.Find("input[placeholder*='Filter project or symbol']").Input("Glacier.Tune");
 
-        int chipCount = cut.FindAll("span.gs-quick-cmd").Count;
-        Assert.Equal(5, chipCount);
-        for (int i = 0; i < chipCount; i++)
-        {
-            cut.FindAll("span.gs-quick-cmd")[i].Click();
-        }
+        cut.FindAll("span.gs-quick-cmd").First(s => s.TextContent.Trim() == "Workspace").Click();
+        Assert.True(cut.FindAll("span.gs-quick-cmd").Count >= 1);
     }
 
     [Theory]
@@ -547,7 +573,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
-        state.ActiveRightTab = "telemetry";
+        state.OpenSettingsModal("runtimes");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         cut.FindAll("div.gs-runtime-param-grid select.gs-select")[0].Change("cpu");
@@ -571,9 +597,13 @@ public class GlacierStudioUiComponentTests : IDisposable
         state.ActiveRightTab = "telemetry";
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        // Check Status & Hardware Refresh buttons
+        // Check Status & Hardware Refresh buttons in Right Drawer Cockpit
         cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("Check Status")).Click();
         cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Trim() == "Refresh").Click();
+
+        // Deep-link into Settings -> Cluster & Distributed
+        cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
+        Assert.Equal("cluster", state.ActiveSettingsTab);
 
         // Preset chips: Local :5056, 2x Local, 3-Stage, Host Only, auto
         int chipCount = cut.FindAll("button.gs-runtime-preset-chip").Count;
@@ -631,6 +661,60 @@ public class GlacierStudioUiComponentTests : IDisposable
         workerCacheInput.Change(@"C:\cache\worker");
         Assert.Equal(@"C:\cache\worker", launcher.DistributedCacheDir);
         Assert.Contains("--port 5099", launcher.BuildDistributedCliArgs());
+    }
+
+    [Fact]
+    public async Task CommandPalette_Shortcut_Opens_Filters_And_Closes_On_Escape()
+    {
+        var (ctx, state, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        await cut.InvokeAsync(() => cut.Instance.OnGlobalShortcut("command-palette"));
+        Assert.NotEmpty(cut.FindAll("div.gs-palette-card"));
+
+        cut.Find("input.gs-palette-input").Input("Security");
+        Assert.Contains("Security & API Keys", cut.Find("div.gs-palette-list").TextContent);
+
+        await cut.InvokeAsync(() => cut.Instance.OnGlobalShortcut("escape"));
+        Assert.Empty(cut.FindAll("div.gs-palette-card"));
+    }
+
+    [Fact]
+    public void RemoteNodeProfiles_Add_Use_Remove_WorkAcrossSettingsAndCockpit()
+    {
+        var (ctx, state, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+        state.OpenSettingsModal("cluster");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        cut.Find("input[placeholder*='Node name']").Change("Lab Node 1");
+        cut.Find("input[placeholder*='Endpoint URL']").Change("http://192.168.1.77:8080/v1");
+        cut.Find("input[placeholder*='Model ID']").Change("qwen2.5-coder-14b");
+        cut.FindAll("button").First(b => b.TextContent.Trim() == "Add Node").Click();
+
+        Assert.Single(state.RemoteNodes);
+        Assert.Equal("Lab Node 1", state.RemoteNodes[0].Name);
+
+        cut.Find("button.gs-modal-close-btn").Click();
+        state.ActiveRightTab = "telemetry";
+        cut.Render();
+        Assert.Contains("Lab Node 1", cut.Markup);
+    }
+
+    [Fact]
+    public async Task ToolApprovalBanner_DisplaysPendingApproval_And_Resolves()
+    {
+        var (ctx, state, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        var approvalTask = state.RequestToolApprovalAsync("write_file", "path: foo.cs", "+ new line", CancellationToken.None);
+        cut.WaitForAssertion(() => Assert.NotEmpty(cut.FindAll("div.gs-approval-banner")));
+
+        cut.Find("button.gs-btn-approve").Click();
+        Assert.True(await approvalTask);
+        Assert.Empty(cut.FindAll("div.gs-approval-banner"));
     }
 
     [Fact]

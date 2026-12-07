@@ -1,6 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Photino.Blazor;
 using Glacier.Studio.Services;
@@ -9,34 +12,44 @@ namespace Glacier.Studio;
 
 public class Program
 {
+    private static int _servicesDisposed;
+
     [STAThread]
     public static void Main(string[] args)
     {
-        // 1. Ensure wwwroot exists in the application base directory
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-        string targetWwwroot = Path.Combine(baseDir, "wwwroot");
+        IServiceProvider? rootServices = null;
 
-        if (!Directory.Exists(targetWwwroot))
+        AppDomain.CurrentDomain.UnhandledException += (_, error) =>
         {
-            Directory.CreateDirectory(targetWwwroot);
-        }
-        string targetIndex = Path.Combine(targetWwwroot, "index.html");
+            WriteCrashLogSafe(baseDir, "studio_unhandled.log", error.ExceptionObject?.ToString() ?? "Unknown unhandled exception");
+        };
 
-        // Always sync wwwroot from source location during development if present
-        string sourceWwwroot = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "wwwroot"));
-        if (Directory.Exists(sourceWwwroot))
+        TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
         {
-            foreach (var file in Directory.GetFiles(sourceWwwroot, "*.*", SearchOption.AllDirectories))
+            Trace.TraceWarning($"[Glacier.Studio] UnobservedTaskException: {eventArgs.Exception}");
+            WriteCrashLogSafe(baseDir, "studio_unobserved.log", eventArgs.Exception.ToString());
+            eventArgs.SetObserved();
+        };
+
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => DisposeServicesOnce(rootServices);
+
+        try
+        {
+            // 1. Ensure wwwroot exists in the application base directory
+            string targetWwwroot = Path.Combine(baseDir, "wwwroot");
+            if (!Directory.Exists(targetWwwroot))
             {
-                string relative = Path.GetRelativePath(sourceWwwroot, file);
-                string dest = Path.Combine(targetWwwroot, relative);
-                string? destDir = Path.GetDirectoryName(dest);
-                if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
-                    Directory.CreateDirectory(destDir);
-                File.Copy(file, dest, overwrite: true);
+                Directory.CreateDirectory(targetWwwroot);
             }
-        }
-        else if (!File.Exists(targetIndex))
+            string targetIndex = Path.Combine(targetWwwroot, "index.html");
+
+#if DEBUG
+            // Sync modified wwwroot assets from source location during Debug development
+            SyncDebugWwwroot(baseDir, targetWwwroot);
+#endif
+
+            if (!File.Exists(targetIndex))
             {
                 // Fallback default index.html
                 File.WriteAllText(targetIndex, @"<!DOCTYPE html>
@@ -54,69 +67,161 @@ public class Program
 </body>
 </html>");
             }
-        // 2. Build Photino Blazor Native Desktop App
-        var appBuilder = PhotinoBlazorAppBuilder.CreateDefault(args);
 
-        // Core HTTP Services (configured for long-running SSE streams)
-        appBuilder.Services.AddHttpClient("GlacierAgent", client =>
-        {
-            client.Timeout = TimeSpan.FromMinutes(10);
-        });
+            // 2. Build Photino Blazor Native Desktop App
+            var appBuilder = PhotinoBlazorAppBuilder.CreateDefault(args);
 
-        // Glacier Studio Production Services
-        appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
-        appBuilder.Services.AddSingleton<IGlacierFolderPicker>(sp => sp.GetRequiredService<GlacierFolderPickerService>());
-        appBuilder.Services.AddSingleton<GlacierConsoleService>();
-        appBuilder.Services.AddSingleton<GlacierMcpManager>();
-        appBuilder.Services.AddSingleton<GlacierStudioState>();
-        appBuilder.Services.AddSingleton<GlacierDocTreePreviewService>();
-        appBuilder.Services.AddSingleton<GlacierWorkspaceGraphService>();
-        appBuilder.Services.AddSingleton<GlacierRuntimeLauncherService>();
-        appBuilder.Services.AddSingleton<GlacierAgentEngine>(sp =>
-            new GlacierAgentEngine(
-                sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierAgent"),
-                sp.GetRequiredService<GlacierStudioState>(),
-                sp.GetRequiredService<GlacierConsoleService>(),
-                sp.GetRequiredService<GlacierDocTreePreviewService>(),
-                sp.GetRequiredService<GlacierMcpManager>(),
-                sp.GetRequiredService<GlacierWorkspaceGraphService>(),
-                sp.GetRequiredService<GlacierRuntimeLauncherService>()));
-
-        // Root Component
-        appBuilder.RootComponents.Add<App>("#app");
-
-        var app = appBuilder.Build();
-
-        app.Services.GetRequiredService<GlacierFolderPickerService>()
-            .SetNativePicker(initial =>
-                app.MainWindow.ShowOpenFolder(
-                    title: "Select Project Folder",
-                    defaultPath: !string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial) ? initial : null,
-                    multiSelect: false) is { Length: > 0 } folders
-                    ? folders[0]
-                    : null);
-
-        // Native OS Desktop Window Configuration (Antigravity 2 Style)
-        app.MainWindow
-            .SetTitle("Glacier Agent Studio — Antigravity 2")
-            .SetUseOsDefaultSize(false)
-            .SetSize(1480, 940)
-            .SetMinSize(1080, 720)
-            .Center();
-
-        try
-        {
-            AppDomain.CurrentDomain.UnhandledException += (sender, error) =>
+            // Core HTTP Services (configured for long-running SSE streams)
+            appBuilder.Services.AddHttpClient("GlacierAgent", client =>
             {
-                File.WriteAllText(Path.Combine(baseDir, "studio_unhandled.log"), error.ExceptionObject?.ToString());
-            };
+                client.Timeout = TimeSpan.FromMinutes(10);
+            });
+
+            // Glacier Studio Production Services
+            appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
+            appBuilder.Services.AddSingleton<IGlacierFolderPicker>(sp => sp.GetRequiredService<GlacierFolderPickerService>());
+            appBuilder.Services.AddSingleton<GlacierConsoleService>();
+            appBuilder.Services.AddSingleton<GlacierMcpManager>();
+            appBuilder.Services.AddSingleton<GlacierStudioState>();
+            appBuilder.Services.AddSingleton<GlacierDocTreePreviewService>();
+            appBuilder.Services.AddSingleton<GlacierWorkspaceGraphService>();
+            appBuilder.Services.AddSingleton<GlacierRuntimeLauncherService>();
+            appBuilder.Services.AddSingleton<GlacierAgentEngine>(sp =>
+                new GlacierAgentEngine(
+                    sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierAgent"),
+                    sp.GetRequiredService<GlacierStudioState>(),
+                    sp.GetRequiredService<GlacierConsoleService>(),
+                    sp.GetRequiredService<GlacierDocTreePreviewService>(),
+                    sp.GetRequiredService<GlacierMcpManager>(),
+                    sp.GetRequiredService<GlacierWorkspaceGraphService>(),
+                    sp.GetRequiredService<GlacierRuntimeLauncherService>()));
+
+            // Root Component
+            appBuilder.RootComponents.Add<App>("#app");
+
+            var app = appBuilder.Build();
+            rootServices = app.Services;
+
+            app.Services.GetRequiredService<GlacierFolderPickerService>()
+                .SetNativePicker(initial =>
+                    app.MainWindow.ShowOpenFolder(
+                        title: "Select Project Folder",
+                        defaultPath: !string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial) ? initial : null,
+                        multiSelect: false) is { Length: > 0 } folders
+                        ? folders[0]
+                        : null);
+
+            // Native OS Desktop Window Configuration (Antigravity 2 Style)
+            app.MainWindow
+                .SetTitle("Glacier Agent Studio — Antigravity 2")
+                .SetUseOsDefaultSize(false)
+                .SetSize(1480, 940)
+                .SetMinSize(1080, 720)
+                .Center()
+                .RegisterWindowClosingHandler((_, _) =>
+                {
+                    DisposeServicesOnce(rootServices);
+                    return false;
+                });
 
             app.Run();
         }
         catch (Exception ex)
         {
-            File.WriteAllText(Path.Combine(baseDir, "studio_crash.log"), ex.ToString());
+            WriteCrashLogSafe(baseDir, "studio_crash.log", ex.ToString());
             throw;
+        }
+        finally
+        {
+            DisposeServicesOnce(rootServices);
+        }
+    }
+
+    private static void DisposeServicesOnce(IServiceProvider? services)
+    {
+        if (services == null || Interlocked.Exchange(ref _servicesDisposed, 1) != 0)
+            return;
+
+        try
+        {
+            if (services is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[Glacier.Studio] Service disposal warning: {ex.Message}");
+        }
+    }
+
+    private static void SyncDebugWwwroot(string baseDir, string targetWwwroot)
+    {
+        try
+        {
+            string sourceWwwroot = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "wwwroot"));
+            if (!Directory.Exists(sourceWwwroot))
+                return;
+
+            foreach (var file in Directory.GetFiles(sourceWwwroot, "*.*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    string relative = Path.GetRelativePath(sourceWwwroot, file);
+                    string dest = Path.Combine(targetWwwroot, relative);
+                    var srcInfo = new FileInfo(file);
+                    var destInfo = new FileInfo(dest);
+                    if (destInfo.Exists &&
+                        srcInfo.Length == destInfo.Length &&
+                        srcInfo.LastWriteTimeUtc <= destInfo.LastWriteTimeUtc)
+                    {
+                        continue;
+                    }
+
+                    string? destDir = Path.GetDirectoryName(dest);
+                    if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
+                    {
+                        Directory.CreateDirectory(destDir);
+                    }
+                    File.Copy(file, dest, overwrite: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Trace.TraceWarning($"[Glacier.Studio] Skipped wwwroot sync for '{file}': {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning($"[Glacier.Studio] wwwroot sync failed: {ex.Message}");
+        }
+    }
+
+    private static void WriteCrashLogSafe(string baseDir, string fileName, string details)
+    {
+        string entry = $"[{DateTime.UtcNow:O}]{Environment.NewLine}{details}{Environment.NewLine}{new string('-', 60)}{Environment.NewLine}";
+        try
+        {
+            string localLogs = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "GlacierStudio",
+                "logs");
+            Directory.CreateDirectory(localLogs);
+            File.AppendAllText(Path.Combine(localLogs, fileName), entry);
+            return;
+        }
+        catch
+        {
+            // Fall back to baseDir if LocalAppData is unavailable
+        }
+
+        try
+        {
+            File.AppendAllText(Path.Combine(baseDir, fileName), entry);
+        }
+        catch
+        {
+            // Never throw from crash logging
         }
     }
 }

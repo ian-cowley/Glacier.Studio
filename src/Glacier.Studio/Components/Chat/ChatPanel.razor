@@ -1,0 +1,194 @@
+@using System.IO
+@using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
+@inject GlacierStudioState StudioState
+@inject GlacierConsoleService ConsoleService
+@inject GlacierRuntimeLauncherService RuntimeLauncher
+@inject IJSRuntime JS
+
+<main class="gs-chat-panel">
+    <header class="gs-chat-header">
+        <div class="gs-chat-header-left">
+            @if (IsSidebarCollapsed)
+            {
+                <button type="button"
+                        class="gs-header-icon-btn"
+                        @onclick="OnToggleSidebar"
+                        title="Show Sidebar (Ctrl+B)"
+                        aria-label="Show Sidebar">
+                    ▸
+                </button>
+            }
+            <span class="gs-chat-header-title" title="@StudioState.ActiveSession.Title">@StudioState.ActiveSession.Title</span>
+            <span class="gs-status-badge @StudioState.ExecutionStatus.ToString().ToLowerInvariant()">
+                @StudioState.StatusText
+            </span>
+            <button type="button"
+                    class="gs-header-model-pill"
+                    @onclick='() => OnOpenSettings.InvokeAsync("models")'
+                    title="Active model: @StudioState.GetModelDisplayName() (click to configure)">
+                <span class="gs-status-dot @StudioUiHelpers.GetActiveProviderDotClass(StudioState, RuntimeLauncher)"></span>
+                <span class="text-truncate">@StudioState.GetModelDisplayName()</span>
+            </button>
+        </div>
+
+        <div class="d-flex align-items-center gap-1 flex-shrink-0">
+            <button type="button"
+                    class="gs-header-icon-btn"
+                    @onclick="OnOpenCommandPalette"
+                    aria-label="Command Palette"
+                    title="Command Palette (Ctrl+K)">
+                <span class="gs-kbd-hint" style="border:none; background:transparent; padding:0; color:inherit;">Ctrl+K</span>
+            </button>
+            <button type="button" class="gs-btn-export" style="padding: 4px 8px;" @onclick='() => ExportSession("md")' title="Export thread to Markdown (.md)">
+                Export .md
+            </button>
+            <button type="button" class="gs-btn-export" style="padding: 4px 8px;" @onclick='() => ExportSession("json")' title="Export thread to JSON (.json)">
+                Export .json
+            </button>
+            <button type="button"
+                    class="gs-btn-export"
+                    style="padding: 4px 8px;"
+                    @onclick="OnToggleRightPanel"
+                    title="@(IsRightPanelVisible ? "Hide Inspector Panel" : "Show Inspector Panel")">
+                @(IsRightPanelVisible ? "Hide Panel" : "Show Panel")
+            </button>
+        </div>
+    </header>
+
+    @if (!string.IsNullOrEmpty(_exportNotification))
+    {
+        <div class="gs-export-banner" role="status">
+            <span>@_exportNotification</span>
+            <button type="button" class="gs-banner-close" @onclick='() => _exportNotification = ""' aria-label="Dismiss notification">✕</button>
+        </div>
+    }
+
+    <div class="gs-chat-messages" id="messagesContainer">
+        @{
+            var displayTurns = StudioUiHelpers.GetGroupedDisplayTurns(StudioState.ActiveSession.Messages, StudioState);
+        }
+        @for (int tIdx = 0; tIdx < displayTurns.Count; tIdx++)
+        {
+            var turn = displayTurns[tIdx];
+            bool isLastTurn = tIdx == displayTurns.Count - 1;
+            <MessageTurnCard Turn="turn"
+                             IsLastTurn="isLastTurn"
+                             CopiedMessageId="@_copiedMessageId"
+                             ActiveTurnElapsedText="@ActiveTurnElapsedText"
+                             OnReusePrompt="HandleReusePrompt"
+                             OnCopyText="HandleCopyAsync"
+                             OnRegenerateTurn="OnRegenerateTurn"
+                             OnEditAndReplay="OnEditAndReplay" />
+        }
+    </div>
+
+    <ToolApprovalBanner StateTick="@StateTick" />
+
+    <ChatComposer @ref="_composer"
+                  StateTick="@StateTick"
+                  OnSendPrompt="OnSendPrompt"
+                  OnQuickCommand="OnQuickCommand"
+                  OnCancelExecution="OnCancelExecution"
+                  OnOpenSettings="OnOpenSettings"
+                  OnOpenRightTab="OnOpenRightTab" />
+</main>
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public bool IsSidebarCollapsed { get; set; }
+    [Parameter] public bool IsRightPanelVisible { get; set; }
+    [Parameter] public string ActiveTurnElapsedText { get; set; } = "⏱ 0.0s";
+    [Parameter] public EventCallback OnToggleSidebar { get; set; }
+    [Parameter] public EventCallback OnToggleRightPanel { get; set; }
+    [Parameter] public EventCallback OnOpenCommandPalette { get; set; }
+    [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
+    [Parameter] public EventCallback<string> OnOpenRightTab { get; set; }
+    [Parameter] public EventCallback<string> OnSendPrompt { get; set; }
+    [Parameter] public EventCallback<string> OnQuickCommand { get; set; }
+    [Parameter] public EventCallback OnCancelExecution { get; set; }
+    [Parameter] public EventCallback OnRegenerateTurn { get; set; }
+    [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
+
+    private ChatComposer? _composer;
+    private string _exportNotification = "";
+    private string? _copiedMessageId;
+    private int _lastMessageCount;
+
+    public void RefreshSlashCommands() => _composer?.RefreshSlashCommands();
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        int count = StudioState.ActiveSession.Messages.Count;
+        if (count != _lastMessageCount)
+        {
+            _lastMessageCount = count;
+            try
+            {
+                bool nearBottom = await JS.InvokeAsync<bool>("glacierStudio.isScrolledNearBottom", "messagesContainer", 120);
+                if (nearBottom)
+                {
+                    await JS.InvokeVoidAsync("glacierStudio.scrollToBottom", "messagesContainer", false);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private void HandleReusePrompt(string content)
+    {
+        _composer?.SetInput(content);
+    }
+
+    private void ExportSession(string format)
+    {
+        try
+        {
+            string path = StudioState.ExportActiveSessionToDisk(format);
+            ConsoleService.AddLog("SYSTEM", $"Exported active session to: {path}");
+            _exportNotification = $"Session exported successfully to '{Path.GetFileName(path)}'";
+            _ = AutoClearExportBannerAsync(_exportNotification);
+        }
+        catch (Exception ex)
+        {
+            ConsoleService.AddLog("SYSTEM", $"Export failed: {ex.Message}", isError: true);
+            _exportNotification = $"Export failed: {ex.Message}";
+        }
+    }
+
+    private async Task AutoClearExportBannerAsync(string message)
+    {
+        await Task.Delay(5000);
+        if (_exportNotification == message)
+        {
+            _exportNotification = "";
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task HandleCopyAsync((string Text, string Id) args)
+    {
+        if (string.IsNullOrEmpty(args.Text)) return;
+        bool copied = false;
+        try
+        {
+            copied = await JS.InvokeAsync<bool>("glacierStudio.copyText", args.Text);
+        }
+        catch { }
+
+        if (!copied)
+        {
+            ConsoleService.AddLog("SYSTEM", "Clipboard copy failed.", isError: true);
+            return;
+        }
+
+        _copiedMessageId = args.Id;
+        StateHasChanged();
+        await Task.Delay(2000);
+        if (_copiedMessageId == args.Id)
+        {
+            _copiedMessageId = null;
+            StateHasChanged();
+        }
+    }
+}

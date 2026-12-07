@@ -1,0 +1,140 @@
+@using System.Text.RegularExpressions
+@using Glacier.Studio.Services
+@inject GlacierDocTreePreviewService DocPreviewService
+@inject IJSRuntime JS
+
+<div class="gs-doc-header">
+    <div style="min-width: 0; flex: 1;">
+        <div class="gs-doc-title text-truncate" title="@DocPreviewService.ActiveDocument.FilePath">@DocPreviewService.ActiveDocument.Title</div>
+        <div class="gs-doc-meta">
+            <span>@DocPreviewService.ActiveDocument.WordCount words</span>
+            <span>~@DocPreviewService.ActiveDocument.EstimatedTokens tokens</span>
+        </div>
+    </div>
+    <div class="d-flex align-items-center gap-2 flex-shrink-0">
+        <button type="button"
+                class="gs-toggle-btn @(IsDocOutlineVisible ? "active" : "")"
+                @onclick="() => IsDocOutlineVisible = !IsDocOutlineVisible"
+                title="Toggle Document Outline">
+            Outline
+        </button>
+        <div class="gs-view-toggle">
+            <button type="button"
+                    class="gs-toggle-btn @(IsDocFormattedView ? "active" : "")"
+                    @onclick="() => IsDocFormattedView = true"
+                    title="Formatted Preview">Preview</button>
+            <button type="button"
+                    class="gs-toggle-btn @(!IsDocFormattedView ? "active" : "")"
+                    @onclick="() => IsDocFormattedView = false"
+                    title="Raw Markdown">Raw</button>
+        </div>
+
+        <select class="gs-select" style="width: 130px;" @onchange="OnWorkspaceFilePickedAsync" aria-label="Open workspace file">
+            <option value="">Open file...</option>
+            @foreach (var file in DocPreviewService.GetWorkspaceAvailableFiles())
+            {
+                <option value="@file">@file</option>
+            }
+        </select>
+    </div>
+</div>
+
+<div class="gs-doc-layout">
+    @if (IsDocOutlineVisible)
+    {
+        <div class="gs-doc-outline">
+            <div class="gs-outline-header">
+                <span>Outline</span>
+                <span class="gs-outline-badge">@DocPreviewService.ActiveDocument.Outline.Count</span>
+            </div>
+            @if (DocPreviewService.ActiveDocument.Outline.Count == 0)
+            {
+                <div style="font-size: 0.72rem; color: var(--text-muted); padding: 6px;">No headings</div>
+            }
+            @foreach (var item in DocPreviewService.ActiveDocument.Outline)
+            {
+                <div class="gs-outline-item l@(item.Level) @(item.LineNumber == SelectedOutlineLine ? "selected" : "")"
+                     role="button"
+                     tabindex="0"
+                     @onclick="() => NavigateToHeadingAsync(item.LineNumber)"
+                     @onkeydown="(e) => HandleOutlineKeyDownAsync(e, item.LineNumber)">
+                    <span class="gs-outline-line-badge">L@(item.LineNumber)</span>
+                    <span class="gs-outline-text" title="@item.Title">@item.Title</span>
+                </div>
+            }
+        </div>
+    }
+
+    <div class="gs-doc-viewer-container" id="docViewerContainer">
+        @if (IsDocFormattedView)
+        {
+            <div class="gs-doc-viewer formatted">
+                @((MarkupString)ResolveFormattedHtmlWithWorkspaceImages(DocPreviewService.ActiveDocument.FormattedHtml))
+            </div>
+        }
+        else
+        {
+            <pre class="gs-doc-viewer raw"><code>@DocPreviewService.ActiveDocument.RawContent</code></pre>
+        }
+    </div>
+</div>
+
+@code {
+    private static readonly Regex ImgTagRegex = new(
+        @"<img\s+([^>]*?)src=""([^""]+)""([^>]*)/?>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AltAttrRegex = new(
+        @"alt=""([^""]*)""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private bool IsDocFormattedView { get; set; } = true;
+    private bool IsDocOutlineVisible { get; set; } = true;
+    private int SelectedOutlineLine { get; set; } = 1;
+
+    private async Task OnWorkspaceFilePickedAsync(ChangeEventArgs e)
+    {
+        string? picked = e.Value?.ToString();
+        if (!string.IsNullOrWhiteSpace(picked))
+        {
+            await DocPreviewService.LoadFileAsync(picked);
+        }
+    }
+
+    private async Task NavigateToHeadingAsync(int lineNumber)
+    {
+        SelectedOutlineLine = lineNumber;
+        try
+        {
+            await JS.InvokeVoidAsync("glacierStudio.scrollToHeading", lineNumber);
+        }
+        catch { }
+    }
+
+    private Task HandleOutlineKeyDownAsync(KeyboardEventArgs e, int lineNumber)
+        => e.Key is "Enter" or " " ? NavigateToHeadingAsync(lineNumber) : Task.CompletedTask;
+
+    private string ResolveFormattedHtmlWithWorkspaceImages(string html)
+    {
+        if (string.IsNullOrEmpty(html)) return "";
+
+        return ImgTagRegex.Replace(html, match =>
+        {
+            string src = System.Net.WebUtility.HtmlDecode(match.Groups[2].Value);
+            if (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                src.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                return match.Value;
+            }
+
+            if (DocPreviewService.TryResolveWorkspaceImageDataUri(src, out string dataUri))
+            {
+                return $"<img {match.Groups[1].Value}src=\"{dataUri}\"{match.Groups[3].Value} />";
+            }
+
+            var altMatch = AltAttrRegex.Match(match.Value);
+            string alt = altMatch.Success ? altMatch.Groups[1].Value : src;
+            return $"<span class=\"gs-md-img-missing\">🖼 {alt}</span>";
+        });
+    }
+}

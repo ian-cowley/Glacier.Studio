@@ -1,0 +1,295 @@
+@using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
+@inject GlacierStudioState StudioState
+
+@if (Turn.Role == "user")
+{
+    var userMsg = Turn.Messages[0];
+    <div class="gs-message-card user">
+        <div class="gs-message-content-wrapper">
+            @if (_isEditing)
+            {
+                <div class="gs-msg-edit-box">
+                    <textarea class="gs-msg-edit-textarea"
+                              @bind="_editDraft"
+                              @bind:event="oninput"
+                              aria-label="Edit prompt"></textarea>
+                    <div class="d-flex justify-content-end gap-2">
+                        <button type="button" class="gs-msg-footer-copy-btn" @onclick="CancelEdit">Cancel</button>
+                        <button type="button" class="gs-btn-send" style="height:24px; padding:2px 10px;" @onclick="() => CommitEditAsync(userMsg)">Save &amp; Replay</button>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <div class="gs-message-bubble">
+                    @((MarkupString)GlacierMarkdownRenderer.Render(userMsg.Content))
+                </div>
+                <div class="gs-msg-footer" style="justify-content: flex-end;">
+                    <span class="gs-msg-footer-timestamp">@userMsg.Timestamp.ToString("HH:mm")</span>
+                    @if (!StudioState.IsExecutingTurn)
+                    {
+                        <button type="button"
+                                class="gs-msg-footer-copy-btn"
+                                @onclick="() => StartEdit(userMsg)"
+                                title="Edit prompt and replay turn">
+                            Edit
+                        </button>
+                    }
+                    <button type="button"
+                            class="gs-msg-footer-copy-btn"
+                            @onclick="() => OnReusePrompt.InvokeAsync(userMsg.Content)"
+                            title="Load prompt into composer">
+                        Reuse
+                    </button>
+                    <button type="button"
+                            class="gs-msg-footer-copy-btn @(CopiedMessageId == userMsg.Id ? "copied" : "")"
+                            @onclick="() => OnCopyText.InvokeAsync((userMsg.Content, userMsg.Id))"
+                            title="Copy prompt">
+                        @(CopiedMessageId == userMsg.Id ? "Copied" : "Copy")
+                    </button>
+                </div>
+            }
+        </div>
+    </div>
+}
+else
+{
+    string turnId = Turn.Messages[0].Id;
+    var lastMsg = Turn.Messages[^1];
+    bool isActiveBuildingTurn = IsLastTurn && StudioState.IsExecutingTurn;
+
+    <div class="gs-message-card assistant">
+        <div class="gs-message-content-wrapper">
+            @foreach (var msg in Turn.Messages)
+            {
+                var (cleanContent, thoughtContent) = StudioUiHelpers.ExtractThinking(msg, StudioState.ExecutionStatus);
+
+                @if (!string.IsNullOrEmpty(msg.ExecutionPlan))
+                {
+                    <div class="gs-plan-card">
+                        <div class="gs-plan-header"
+                             role="button"
+                             tabindex="0"
+                             aria-expanded="@msg.IsPlanExpanded"
+                             @onclick="() => msg.IsPlanExpanded = !msg.IsPlanExpanded"
+                             @onkeydown="(e) => HandlePlanKeyDown(e, msg)">
+                            <div class="d-flex align-items-center gap-2">
+                                <span class="gs-step-chevron">@(msg.IsPlanExpanded ? "▾" : "▸")</span>
+                                <span class="gs-plan-title">Execution Plan</span>
+                                <span class="gs-plan-pill">Clavier Policy</span>
+                            </div>
+                            <span class="gs-plan-toggle">@(msg.IsPlanExpanded ? "Hide" : "View")</span>
+                        </div>
+                        @if (msg.IsPlanExpanded)
+                        {
+                            <div class="gs-plan-body">
+                                @((MarkupString)GlacierMarkdownRenderer.Render(msg.ExecutionPlan))
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (!string.IsNullOrEmpty(thoughtContent))
+                {
+                    bool isExpanded = IsThinkingExpanded(msg);
+                    <div class="gs-thinking-card">
+                        <div class="gs-thinking-header"
+                             role="button"
+                             tabindex="0"
+                             aria-expanded="@isExpanded"
+                             @onclick="() => ToggleThinking(msg)"
+                             @onkeydown="(e) => HandleThinkingKeyDown(e, msg)">
+                            <span class="gs-step-chevron">@(isExpanded ? "▾" : "▸")</span>
+                            <span>Thought process</span>
+                            <span class="gs-thinking-toggle-btn">
+                                @(isExpanded ? "Hide" : "Expand")
+                            </span>
+                        </div>
+                        @if (isExpanded)
+                        {
+                            <div class="gs-thinking-body">@((MarkupString)GlacierMarkdownRenderer.Render(thoughtContent))</div>
+                        }
+                    </div>
+                }
+
+                @if (msg.ToolCalls.Count > 0)
+                {
+                    @foreach (var tool in msg.ToolCalls)
+                    {
+                        bool toolExpanded = IsToolExpanded(tool);
+                        <div class="gs-tool-call-card @(tool.IsSuccess ? "success" : "failed")">
+                            <div class="gs-tool-call-header"
+                                 role="button"
+                                 tabindex="0"
+                                 aria-expanded="@toolExpanded"
+                                 @onclick="() => ToggleTool(tool)"
+                                 @onkeydown="(e) => HandleToolKeyDown(e, tool)">
+                                <div class="d-flex align-items-center gap-2">
+                                    <span class="gs-step-chevron">@(toolExpanded ? "▾" : "▸")</span>
+                                    <span class="gs-tool-status-dot @(tool.IsSuccess ? "success" : "failed")"></span>
+                                    <span class="gs-tool-call-badge">@tool.ToolName</span>
+                                    <span class="gs-tool-duration">@tool.Duration.TotalMilliseconds.ToString("F0") ms</span>
+                                </div>
+                                <span class="gs-tool-toggle">@(toolExpanded ? "Hide" : "Output")</span>
+                            </div>
+                            @if (toolExpanded)
+                            {
+                                <div class="gs-tool-call-details">
+                                    <div class="gs-tool-section-label">Arguments</div>
+                                    <pre class="gs-tool-call-args"><code>@tool.ArgumentsJson</code></pre>
+                                    @if (!string.IsNullOrEmpty(tool.ResultOutput))
+                                    {
+                                        <div class="gs-tool-section-label">Output</div>
+                                        <pre class="gs-tool-call-result"><code>@tool.ResultOutput</code></pre>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
+                }
+
+                @if (!string.IsNullOrEmpty(cleanContent))
+                {
+                    <div class="gs-message-bubble">
+                        @((MarkupString)GlacierMarkdownRenderer.Render(cleanContent))
+                    </div>
+                }
+            }
+
+            @if (isActiveBuildingTurn)
+            {
+                <div class="gs-turn-live-bar">
+                    <span class="gs-typing-dots" aria-hidden="true">
+                        <span></span>
+                        <span></span>
+                        <span></span>
+                    </span>
+                    <span class="gs-turn-live-status">@(StudioState.IsCancelling ? "Cancelling..." : StudioState.StatusText)</span>
+                    <span class="gs-turn-timer-pill">@ActiveTurnElapsedText</span>
+                </div>
+            }
+
+            <div class="gs-msg-footer">
+                <button type="button"
+                        class="gs-msg-footer-copy-btn @(CopiedMessageId == turnId ? "copied" : "")"
+                        @onclick="() => CopyTurnAsync(turnId)"
+                        title="Copy full response turn to clipboard">
+                    @(CopiedMessageId == turnId ? "Copied" : "Copy response")
+                </button>
+                @if (IsLastTurn && !isActiveBuildingTurn && !StudioState.IsExecutingTurn)
+                {
+                    <button type="button"
+                            class="gs-msg-footer-copy-btn"
+                            @onclick="() => OnRegenerateTurn.InvokeAsync()"
+                            title="Regenerate last response">
+                        Regenerate
+                    </button>
+                }
+                @if (!isActiveBuildingTurn && lastMsg.DurationSeconds is > 0)
+                {
+                    <span class="gs-msg-footer-duration"
+                          title="Model: @(lastMsg.ModelUsed ?? StudioState.GetModelDisplayName()) | Prompt: @lastMsg.PromptTokens | Completion: @lastMsg.CompletionTokens">
+                        ⏱ @(lastMsg.DurationSeconds.Value.ToString("F1"))s@(lastMsg.TokensPerSecond is > 0 ? $" · {lastMsg.TokensPerSecond.Value:F1} tok/s" : "")
+                    </span>
+                }
+                @if (lastMsg.IsCancelled)
+                {
+                    <span class="gs-slash-category-tag" style="color: #fbbf24;">Cancelled</span>
+                }
+                <span class="gs-msg-footer-timestamp">@lastMsg.Timestamp.ToString("HH:mm")</span>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public DisplayTurn Turn { get; set; } = default!;
+    [Parameter] public bool IsLastTurn { get; set; }
+    [Parameter] public string? CopiedMessageId { get; set; }
+    [Parameter] public string ActiveTurnElapsedText { get; set; } = "⏱ 0.0s";
+    [Parameter] public EventCallback<string> OnReusePrompt { get; set; }
+    [Parameter] public EventCallback<(string Text, string Id)> OnCopyText { get; set; }
+    [Parameter] public EventCallback OnRegenerateTurn { get; set; }
+    [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
+
+    private readonly HashSet<string> _toggledThinkingIds = new();
+    private readonly Dictionary<string, bool> _toolExpandedOverrides = new();
+    private bool _isEditing;
+    private string _editDraft = "";
+
+    private void ToggleThinking(ChatMessage msg)
+    {
+        if (!_toggledThinkingIds.Add(msg.Id))
+        {
+            _toggledThinkingIds.Remove(msg.Id);
+        }
+    }
+
+    private bool IsThinkingExpanded(ChatMessage msg)
+    {
+        if (StudioState.ExecutionStatus == AgentExecutionStatus.Thinking &&
+            msg == StudioState.ActiveSession.Messages.LastOrDefault())
+        {
+            return true;
+        }
+        bool hasToggled = _toggledThinkingIds.Contains(msg.Id);
+        return StudioState.ShowThinkingByDefault ? !hasToggled : hasToggled;
+    }
+
+    private bool IsToolExpanded(AgentToolCallRecord tool)
+    {
+        if (_toolExpandedOverrides.TryGetValue(tool.Id, out bool explicitVal))
+        {
+            return explicitVal;
+        }
+        return StudioState.AutoExpandToolCards || tool.IsExpanded;
+    }
+
+    private void ToggleTool(AgentToolCallRecord tool)
+    {
+        bool next = !IsToolExpanded(tool);
+        _toolExpandedOverrides[tool.Id] = next;
+        tool.IsExpanded = next;
+    }
+
+    private static bool IsActivateKey(KeyboardEventArgs e) => e.Key is "Enter" or " ";
+
+    private void HandlePlanKeyDown(KeyboardEventArgs e, ChatMessage msg)
+    {
+        if (IsActivateKey(e)) msg.IsPlanExpanded = !msg.IsPlanExpanded;
+    }
+
+    private void HandleThinkingKeyDown(KeyboardEventArgs e, ChatMessage msg)
+    {
+        if (IsActivateKey(e)) ToggleThinking(msg);
+    }
+
+    private void HandleToolKeyDown(KeyboardEventArgs e, AgentToolCallRecord tool)
+    {
+        if (IsActivateKey(e)) ToggleTool(tool);
+    }
+
+    private void StartEdit(ChatMessage msg)
+    {
+        _isEditing = true;
+        _editDraft = msg.Content;
+    }
+
+    private void CancelEdit() => _isEditing = false;
+
+    private async Task CommitEditAsync(ChatMessage msg)
+    {
+        _isEditing = false;
+        if (!string.IsNullOrWhiteSpace(_editDraft))
+        {
+            await OnEditAndReplay.InvokeAsync((msg.Id, _editDraft.Trim()));
+        }
+    }
+
+    private Task CopyTurnAsync(string turnId)
+    {
+        string text = StudioUiHelpers.BuildUnifiedTurnMarkdown(Turn.Messages, StudioState.ExecutionStatus);
+        return OnCopyText.InvokeAsync((text, turnId));
+    }
+}

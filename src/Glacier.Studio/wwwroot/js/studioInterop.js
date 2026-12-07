@@ -1,0 +1,127 @@
+window.glacierStudio = (() => {
+    let shortcutHandler = null;
+
+    function setZoom(percent) {
+        const clamped = Math.max(75, Math.min(175, Number(percent) || 100));
+        document.documentElement.style.zoom = "";
+        document.documentElement.style.setProperty("--gs-zoom", (clamped / 100).toString());
+    }
+
+    function applyAppearance(theme, fontSizePx) {
+        const root = document.documentElement;
+        let resolved = theme || "dark";
+        if (resolved === "system" && window.matchMedia) {
+            resolved = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        root.setAttribute("data-theme", resolved === "light" ? "light" : "dark");
+        const size = Math.max(11, Math.min(22, Number(fontSizePx) || 14));
+        root.style.setProperty("--studio-font-size", `${size}px`);
+    }
+
+    async function copyText(text) {
+        if (!text) return false;
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch {
+            // Fall through to execCommand fallback for WebView2 focus edge cases
+        }
+
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            return !!ok;
+        } catch {
+            return false;
+        }
+    }
+
+    function scrollToHeading(lineNumber) {
+        const el = document.getElementById(`heading-line-${lineNumber}`);
+        if (el) {
+            el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+    }
+
+    function scrollToBottom(elementId, smooth) {
+        const el = document.getElementById(elementId);
+        if (!el) return;
+        el.scrollTo({
+            top: el.scrollHeight,
+            behavior: smooth ? "smooth" : "auto"
+        });
+    }
+
+    function isScrolledNearBottom(elementId, thresholdPx) {
+        const el = document.getElementById(elementId);
+        if (!el) return true;
+        const threshold = typeof thresholdPx === "number" ? thresholdPx : 80;
+        return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
+    }
+
+    function focusSelector(selector) {
+        try {
+            const el = document.querySelector(selector);
+            if (el && typeof el.focus === "function") {
+                el.focus();
+                return true;
+            }
+        } catch { }
+        return false;
+    }
+
+    function registerGlobalShortcuts(dotNetRef) {
+        unregisterGlobalShortcuts();
+        shortcutHandler = (e) => {
+            if (!dotNetRef) return;
+            const mod = e.ctrlKey || e.metaKey;
+            const key = (e.key || "").toLowerCase();
+
+            if (mod && key === "k") {
+                e.preventDefault();
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "command-palette");
+            } else if (mod && key === ",") {
+                e.preventDefault();
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "settings");
+            } else if (mod && key === "b") {
+                e.preventDefault();
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "toggle-right-panel");
+            } else if (mod && key === "n" && !e.shiftKey) {
+                e.preventDefault();
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "new-thread");
+            } else if (e.key === "Escape") {
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "escape");
+            }
+        };
+        window.addEventListener("keydown", shortcutHandler, true);
+    }
+
+    function unregisterGlobalShortcuts() {
+        if (shortcutHandler) {
+            window.removeEventListener("keydown", shortcutHandler, true);
+            shortcutHandler = null;
+        }
+    }
+
+    return {
+        setZoom,
+        applyAppearance,
+        copyText,
+        scrollToHeading,
+        scrollToBottom,
+        isScrolledNearBottom,
+        focusSelector,
+        registerGlobalShortcuts,
+        unregisterGlobalShortcuts
+    };
+})();

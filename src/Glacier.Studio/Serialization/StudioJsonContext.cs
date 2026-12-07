@@ -11,6 +11,14 @@ public sealed class StudioPreferencesPayload
     public int UiZoomPercent { get; set; } = 100;
     public string? ActiveWorkspaceRoot { get; set; }
     public List<string>? Projects { get; set; }
+    public string Theme { get; set; } = "dark";
+    public int FontSizePx { get; set; } = 14;
+    public bool ShowThinkingByDefault { get; set; } = false;
+    public bool AutoExpandToolCards { get; set; } = false;
+    public int MaxAgentTurns { get; set; } = 10;
+    public bool RequireDestructiveApproval { get; set; } = true;
+    public List<RemoteNodeProfile> RemoteNodes { get; set; } = new();
+    public string? ActiveRemoteNodeId { get; set; }
 }
 
 public sealed class StudioEncryptedSecretsPayload
@@ -261,6 +269,9 @@ public sealed class FallbackToolArgumentsDto
 [JsonSerializable(typeof(StudioWorkingMemory))]
 [JsonSerializable(typeof(StudioPreferencesPayload))]
 [JsonSerializable(typeof(StudioEncryptedSecretsPayload))]
+[JsonSerializable(typeof(RemoteNodeProfile))]
+[JsonSerializable(typeof(List<RemoteNodeProfile>))]
+[JsonSerializable(typeof(PendingToolApproval))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]

@@ -1,0 +1,71 @@
+@using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierConsoleService ConsoleService
+@inject GlacierWorkspaceGraphService GraphService
+
+<aside class="gs-aux-panel" aria-label="Inspector and Runtime Drawer">
+    <nav class="gs-aux-nav" role="tablist">
+        <button type="button"
+                role="tab"
+                aria-selected="@(StudioState.ActiveRightTab == "doc")"
+                class="gs-aux-tab @(StudioState.ActiveRightTab == "doc" ? "active" : "")"
+                @onclick='() => StudioState.ActiveRightTab = "doc"'>
+            Document
+        </button>
+        <button type="button"
+                role="tab"
+                aria-selected="@(StudioState.ActiveRightTab == "console")"
+                class="gs-aux-tab @(StudioState.ActiveRightTab == "console" ? "active" : "")"
+                @onclick='() => StudioState.ActiveRightTab = "console"'>
+            Terminal (@ConsoleService.Logs.Count)
+        </button>
+        <button type="button"
+                role="tab"
+                aria-selected="@(StudioState.ActiveRightTab == "graph")"
+                class="gs-aux-tab @(StudioState.ActiveRightTab == "graph" ? "active" : "")"
+                @onclick='() => StudioState.ActiveRightTab = "graph"'>
+            Graph (@GraphService.NodeCount)
+        </button>
+        <button type="button"
+                role="tab"
+                aria-selected="@(StudioState.ActiveRightTab == "telemetry")"
+                class="gs-aux-tab @(StudioState.ActiveRightTab == "telemetry" ? "active" : "")"
+                @onclick='() => StudioState.ActiveRightTab = "telemetry"'>
+            System
+        </button>
+    </nav>
+
+    <div class="gs-aux-body">
+        @if (StudioState.ActiveRightTab == "doc")
+        {
+            <DocumentPreviewTab />
+        }
+        else if (StudioState.ActiveRightTab == "console")
+        {
+            <TerminalTab />
+        }
+        else if (StudioState.ActiveRightTab == "graph")
+        {
+            <KnowledgeGraphTab />
+        }
+        else
+        {
+            <SystemCockpitTab StateTick="@StateTick"
+                              Devices="Devices"
+                              OptimalDevice="OptimalDevice"
+                              TotalRamGb="TotalRamGb"
+                              OnRefreshHardware="OnRefreshHardware"
+                              OnOpenSettings="OnOpenSettings" />
+        }
+    </div>
+</aside>
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+    [Parameter] public DeviceInfo? OptimalDevice { get; set; }
+    [Parameter] public double TotalRamGb { get; set; }
+    [Parameter] public EventCallback OnRefreshHardware { get; set; }
+    [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
+}

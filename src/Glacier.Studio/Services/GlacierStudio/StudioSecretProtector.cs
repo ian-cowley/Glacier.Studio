@@ -100,9 +100,13 @@ public static partial class StudioSecretProtector
     }
 
     public static string Decrypt(string cipherText, string? keyFilePath = null)
+        => TryDecrypt(cipherText, out string plainText, keyFilePath) ? plainText : "";
+
+    public static bool TryDecrypt(string cipherText, out string plainText, string? keyFilePath = null)
     {
+        plainText = "";
         if (string.IsNullOrEmpty(cipherText))
-            return "";
+            return true;
 
         byte[] rawBytes;
         try
@@ -112,12 +116,13 @@ public static partial class StudioSecretProtector
         catch (FormatException ex)
         {
             Trace.TraceWarning($"[StudioSecretProtector] Invalid Base64 secret payload: {ex.Message}");
-            return "";
+            return false;
         }
 
         if (HasAesGcmHeader(rawBytes))
         {
-            return DecryptAesGcmBytes(rawBytes, keyFilePath);
+            plainText = DecryptAesGcmBytes(rawBytes, keyFilePath);
+            return !string.IsNullOrEmpty(plainText);
         }
 
         if (OperatingSystem.IsWindows())
@@ -140,7 +145,8 @@ public static partial class StudioSecretProtector
                 {
                     plainBytes = new byte[dataOut.cbData];
                     Marshal.Copy(dataOut.pbData, plainBytes, 0, dataOut.cbData);
-                    return Encoding.UTF8.GetString(plainBytes);
+                    plainText = Encoding.UTF8.GetString(plainBytes);
+                    return true;
                 }
 
                 Trace.TraceWarning($"[StudioSecretProtector] Windows DPAPI CryptUnprotectData failed with Win32={Marshal.GetLastPInvokeError()}.");
@@ -160,7 +166,7 @@ public static partial class StudioSecretProtector
             }
         }
 
-        return "";
+        return false;
     }
 
     private static unsafe void ZeroAndFreeHGlobal(IntPtr ptr, int length)
@@ -334,6 +340,17 @@ public static partial class StudioSecretProtector
             }
 
             Directory.CreateDirectory(keyDir);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(keyDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    Trace.TraceWarning($"[StudioSecretProtector] Could not set 0700 mode on '{keyDir}': {ex.Message}");
+                }
+            }
             byte[] newKey = new byte[32];
             RandomNumberGenerator.Fill(newKey);
             string tempPath = Path.Combine(keyDir, $"local.key.{Guid.NewGuid():N}.tmp");

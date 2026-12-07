@@ -376,4 +376,94 @@ public sealed class Tier5M7Phase2HardeningTests : IDisposable
             if (Directory.Exists(tempWs)) Directory.Delete(tempWs, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task GlacierAgentEngine_ConcurrentTurnSerialization_CompletesWithoutCorruption()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_t5_concurrent_").FullName;
+        try
+        {
+            int seq = 0;
+            using var handler = new StubStudioHandler(async (_, ct) =>
+            {
+                int n = Interlocked.Increment(ref seq);
+                await Task.Delay(25, ct);
+                return Json(HttpStatusCode.OK, $"{{\"choices\":[{{\"message\":{{\"content\":\"reply-{n}\"}}}}]}}");
+            });
+            using var http = new HttpClient(handler);
+            var state = new GlacierStudioState(tempWs) { IsAgentMode = false };
+            using var graph = new GlacierWorkspaceGraphService(tempWs, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(http, state, new GlacierConsoleService(tempWs), new GlacierDocTreePreviewService(tempWs), new GlacierMcpManager(), graphService: graph);
+
+            await Task.WhenAll(
+                engine.ProcessUserMessageAsync("First concurrent prompt"),
+                engine.ProcessUserMessageAsync("Second concurrent prompt"));
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            Assert.Contains(state.ActiveSession.Messages, m => m.Role == "assistant" && m.Content == "reply-1");
+            Assert.Contains(state.ActiveSession.Messages, m => m.Role == "assistant" && m.Content == "reply-2");
+        }
+        finally
+        {
+            if (Directory.Exists(tempWs)) Directory.Delete(tempWs, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GlacierAgentEngine_MidToolCancellation_BalancesToolCallHistory()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_t5_cancel_").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(tempWs, "a.txt"), "AAA");
+            int turn = 0;
+            using var handler = new StubStudioHandler(async (_, ct) =>
+            {
+                if (Interlocked.Increment(ref turn) == 1)
+                {
+                    return Json(HttpStatusCode.OK, """
+                        {"choices":[{"message":{"content":"","tool_calls":[
+                            {"id":"tc_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},
+                            {"id":"tc_2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}
+                        ]}}]}
+                        """);
+                }
+                await Task.Delay(10, ct);
+                return Json(HttpStatusCode.OK, """{"choices":[{"message":{"content":"recovered"}}]}""");
+            });
+            using var http = new HttpClient(handler);
+            var state = new GlacierStudioState(tempWs)
+            {
+                IsAgentMode = true,
+                RequireDestructiveApproval = false
+            };
+            using var graph = new GlacierWorkspaceGraphService(tempWs, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(http, state, new GlacierConsoleService(tempWs), new GlacierDocTreePreviewService(tempWs), new GlacierMcpManager(), graphService: graph);
+
+            // Cancel immediately once streaming completes / execution begins
+            state.OnStateChanged += () =>
+            {
+                if (state.ExecutionStatus == AgentExecutionStatus.ExecutingTool)
+                {
+                    engine.CancelCurrentExecution();
+                }
+            };
+
+            await engine.ProcessUserMessageAsync("Run tools then cancel");
+            Assert.Equal(AgentExecutionStatus.Cancelled, state.ExecutionStatus);
+
+            var assistantWithTools = state.ActiveSession.Messages.FirstOrDefault(m => m.Role == "assistant" && m.ToolCalls.Count > 0);
+            if (assistantWithTools != null)
+            {
+                foreach (var tc in assistantWithTools.ToolCalls)
+                {
+                    Assert.Contains(state.ActiveSession.Messages, m => m.Role == "tool" && m.ToolCallId == tc.Id);
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempWs)) Directory.Delete(tempWs, recursive: true);
+        }
+    }
 }

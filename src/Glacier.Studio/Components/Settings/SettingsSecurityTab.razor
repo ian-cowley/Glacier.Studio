@@ -1,0 +1,79 @@
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+
+<div class="gs-settings-section gs-settings-stack">
+    <div>
+        <div class="gs-settings-section-title">Security &amp; Encrypted API Keys</div>
+        <div class="gs-settings-section-desc">
+            Secrets are never stored in plaintext config files. Keys saved to the local vault use Windows DPAPI or AES-256-GCM (<code>secrets.enc.json</code>).
+        </div>
+    </div>
+
+    @foreach (var provider in _cloudProviders)
+    {
+        string storageKind = StudioState.GetApiKeyStorageKind(provider);
+        bool hasKey = storageKind != "None";
+        <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+            <div class="d-flex align-items-center justify-content-between">
+                <div style="font-weight: 600; font-size: 0.82rem;">@provider</div>
+                <span class="gs-key-status-pill @(hasKey ? "ok" : "")">@storageKind</span>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+                <input type="password"
+                       class="gs-input"
+                       style="flex: 1;"
+                       placeholder="Enter API key to save in encrypted local vault..."
+                       value="@GetDraft(provider)"
+                       @oninput="(e) => _draftKeys[provider] = e.Value?.ToString() ?? string.Empty" />
+                <button type="button" class="gs-btn-export" @onclick="() => SaveKey(provider)">Save Vault</button>
+                @if (StudioState.HasSavedApiKey(provider))
+                {
+                    <button type="button" class="gs-btn-danger-outline" @onclick="() => ClearKey(provider)">Clear</button>
+                }
+            </div>
+        </div>
+    }
+
+    <div class="gs-setting-card" style="font-size: 0.76rem; color: var(--text-secondary); line-height: 1.6;">
+        <strong>Workspace Boundary &amp; Zero-Secrets Policy</strong>: All file tools enforce canonical workspace-root confinement,
+        SSRF-hardened outbound web fetch disables automatic redirects and blocks private/loopback IP ranges, and shell commands
+        run through allowlisted argument validation.
+    </div>
+</div>
+
+@code {
+    private static readonly ModelServerProvider[] _cloudProviders =
+    [
+        ModelServerProvider.RemoteGemini,
+        ModelServerProvider.RemoteOpenAI,
+        ModelServerProvider.RemoteCustom,
+        ModelServerProvider.LocalCustom
+    ];
+
+    private readonly Dictionary<ModelServerProvider, string> _draftKeys = new();
+
+    private string GetDraft(ModelServerProvider provider) =>
+        _draftKeys.TryGetValue(provider, out string? v) ? v : "";
+
+    private void SaveKey(ModelServerProvider provider)
+    {
+        if (_draftKeys.TryGetValue(provider, out string? key) && !string.IsNullOrWhiteSpace(key))
+        {
+            StudioState.SaveProviderApiKey(provider, key.Trim());
+            if (StudioState.Provider == provider)
+            {
+                StudioState.ApiKey = key.Trim();
+            }
+            _draftKeys[provider] = "";
+        }
+    }
+
+    private void ClearKey(ModelServerProvider provider)
+    {
+        StudioState.ClearSavedApiKey(provider);
+        if (StudioState.Provider == provider)
+        {
+            StudioState.ApiKey = "";
+        }
+    }
+}

@@ -1,0 +1,115 @@
+@using System.IO
+@using Glacier.Studio.Services
+@inject GlacierConsoleService ConsoleService
+@inject IJSRuntime JS
+
+<div class="gs-console-tab">
+    <div class="gs-terminal-window" id="consoleLogWindow">
+        @foreach (var log in ConsoleService.Logs)
+        {
+            <div class="gs-console-line">
+                <span class="gs-console-time">@log.Timestamp.ToString("HH:mm:ss")</span>
+                <span class="gs-console-src @log.Source.ToLowerInvariant()">@log.Source</span>
+                <span class="gs-console-msg @(log.IsError ? "error" : "")">@((MarkupString)log.HtmlMessage)</span>
+            </div>
+        }
+    </div>
+
+    <div class="gs-console-input-bar">
+        <div class="gs-quick-commands">
+            <span class="gs-quick-cmd" role="button" tabindex="0" @onclick='() => RunQuickCommand("git status")' @onkeydown='(e) => HandleQuickKeyAsync(e, "git status")'>git status</span>
+            <span class="gs-quick-cmd" role="button" tabindex="0" @onclick='() => RunQuickCommand("git log -n 3 --oneline")' @onkeydown='(e) => HandleQuickKeyAsync(e, "git log -n 3 --oneline")'>git log</span>
+            <span class="gs-quick-cmd" role="button" tabindex="0" @onclick='() => RunQuickCommand("dotnet --version")' @onkeydown='(e) => HandleQuickKeyAsync(e, "dotnet --version")'>dotnet --version</span>
+            <span class="gs-quick-cmd" role="button" tabindex="0" @onclick='() => RunQuickCommand("dir")' @onkeydown='(e) => HandleQuickKeyAsync(e, "dir")'>dir</span>
+            <span class="gs-quick-cmd" role="button" tabindex="0" @onclick="ClearConsole" @onkeydown="HandleClearKey">clear</span>
+        </div>
+
+        <div class="gs-console-cmd-row">
+            <span class="gs-prompt-prefix" title="@ConsoleService.CurrentWorkingDirectory">
+                PS @Path.GetFileName(ConsoleService.CurrentWorkingDirectory)&gt;
+            </span>
+            <input class="gs-console-input"
+                   placeholder="Run command (Up/Down for history)..."
+                   aria-label="Terminal command input"
+                   @bind="UserConsoleCommand"
+                   @onkeydown="HandleConsoleKeyDownAsync" />
+            <button type="button" class="gs-console-btn" @onclick="ExecuteUserConsoleCommandAsync">Run</button>
+        </div>
+    </div>
+</div>
+
+@code {
+    private string UserConsoleCommand { get; set; } = "";
+    private readonly List<string> _history = new();
+    private int _historyIndex = -1;
+    private int _lastLogCount;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        int count = ConsoleService.Logs.Count;
+        if (count != _lastLogCount)
+        {
+            _lastLogCount = count;
+            try
+            {
+                await JS.InvokeVoidAsync("glacierStudio.scrollToBottom", "consoleLogWindow", false);
+            }
+            catch { }
+        }
+    }
+
+    private async Task HandleConsoleKeyDownAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await ExecuteUserConsoleCommandAsync();
+        }
+        else if (e.Key == "ArrowUp" && _history.Count > 0)
+        {
+            _historyIndex = _historyIndex <= 0 ? _history.Count - 1 : _historyIndex - 1;
+            UserConsoleCommand = _history[_historyIndex];
+        }
+        else if (e.Key == "ArrowDown" && _history.Count > 0)
+        {
+            if (_historyIndex >= 0 && _historyIndex < _history.Count - 1)
+            {
+                _historyIndex++;
+                UserConsoleCommand = _history[_historyIndex];
+            }
+            else
+            {
+                _historyIndex = -1;
+                UserConsoleCommand = "";
+            }
+        }
+    }
+
+    private async Task ExecuteUserConsoleCommandAsync()
+    {
+        if (string.IsNullOrWhiteSpace(UserConsoleCommand)) return;
+        string cmd = UserConsoleCommand.Trim();
+        UserConsoleCommand = "";
+        _history.Add(cmd);
+        _historyIndex = -1;
+        await ConsoleService.ExecuteCommandAsync(cmd, "USER");
+    }
+
+    private async Task RunQuickCommand(string cmd)
+    {
+        _history.Add(cmd);
+        await ConsoleService.ExecuteCommandAsync(cmd, "USER");
+    }
+
+    private void ClearConsole()
+    {
+        ConsoleService.ClearLogs();
+    }
+
+    private Task HandleQuickKeyAsync(KeyboardEventArgs e, string cmd)
+        => e.Key is "Enter" or " " ? RunQuickCommand(cmd) : Task.CompletedTask;
+
+    private void HandleClearKey(KeyboardEventArgs e)
+    {
+        if (e.Key is "Enter" or " ") ClearConsole();
+    }
+}

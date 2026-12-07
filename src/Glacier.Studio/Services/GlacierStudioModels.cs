@@ -53,6 +53,27 @@ public enum AgentExecutionStatus
     Cancelled
 }
 
+public sealed class RemoteNodeProfile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "Remote GPU Node";
+    public string EndpointUrl { get; set; } = "http://127.0.0.1:8080/v1";
+    public string DefaultModel { get; set; } = "qwen2.5-coder-14b-instruct-q3_k_m";
+    public string ArchitectModel { get; set; } = "";
+    public string CoderModel { get; set; } = "qwen2.5-coder-14b-instruct-q3_k_m";
+    public string Role { get; set; } = "Cluster";
+    public bool IsEnabled { get; set; } = true;
+}
+
+public sealed class PendingToolApproval
+{
+    public string RequestId { get; set; } = Guid.NewGuid().ToString("N")[..12];
+    public string ToolName { get; set; } = "";
+    public string ArgumentsSummary { get; set; } = "";
+    public string? DiffPreview { get; set; }
+    public bool IsDestructive { get; set; }
+}
+
 public class StudioSession
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
@@ -165,6 +186,7 @@ public class ChatMessage
     public string Role { get; set; } = "user"; // user, assistant, system, tool
     public string Content { get; set; } = "";
     public string? ThinkingContent { get; set; }
+    [JsonIgnore]
     public string? ReasoningContent
     {
         get => ThinkingContent;
@@ -175,6 +197,10 @@ public class ChatMessage
     public string? ToolCallId { get; set; }
     public string? ToolName { get; set; }
     public bool IsError { get; set; }
+    public bool IsCancelled { get; set; }
+    public string? ModelUsed { get; set; }
+    public int PromptTokens { get; set; }
+    public int CompletionTokens { get; set; }
     public string? ExecutionPlan { get; set; }
     public bool IsPlanExpanded { get; set; } = true;
     public double? DurationSeconds { get; set; }
@@ -373,7 +399,21 @@ public static class ToolArgumentSanitizer
 
         trimmed = trimmed.Trim();
 
-        // 2. Sanitize unescaped Windows paths and backslashes BEFORE JsonDocument.Parse
+        // 2. Try strict JSON parse first so valid JSON escape sequences (\n, \t) are never altered
+        try
+        {
+            using var validDoc = JsonDocument.Parse(trimmed);
+            if (validDoc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                return validDoc.RootElement.Clone();
+            }
+        }
+        catch (JsonException)
+        {
+            // Proceed to Windows path / backslash sanitization
+        }
+
+        // 3. Sanitize unescaped Windows paths and backslashes BEFORE retry JsonDocument.Parse
         // ensuring unescaped backslashes preceding characters like \t, \n, \r (e.g. C:\temp\file.txt, C:\notes.txt)
         // are escaped to \\ before JSON parsing so they are not parsed as whitespace control characters.
         string sanitized = FixWindowsPathsInJson(trimmed);
@@ -390,7 +430,7 @@ public static class ToolArgumentSanitizer
             // Proceed to general unescaped backslash replacement
         }
 
-        // 3. Try general unescaped backslash replacement if still failing
+        // 4. Try general unescaped backslash replacement if still failing
         try
         {
             string generalEscaped = Regex.Replace(sanitized, @"(?<!\\)\\(?![\\""/bfnrtu])", "\\\\");
@@ -405,14 +445,18 @@ public static class ToolArgumentSanitizer
             // Fall through to fallback
         }
 
-        // 4. Resilient fallback for raw non-JSON arguments
+        // 5. Resilient fallback for raw non-JSON arguments (avoid interpreting broken JSON objects as shell commands/paths)
+        bool looksLikeBrokenJson = trimmed.StartsWith('{') || trimmed.StartsWith('[');
         var fallbackObj = new JsonObject
         {
             ["raw"] = trimmed,
-            ["command"] = trimmed,
-            ["path"] = trimmed,
             ["arguments"] = trimmed
         };
+        if (!looksLikeBrokenJson)
+        {
+            fallbackObj["command"] = trimmed;
+            fallbackObj["path"] = trimmed;
+        }
 
         using var fallbackDoc = JsonDocument.Parse(fallbackObj.ToJsonString());
         return fallbackDoc.RootElement.Clone();
@@ -782,7 +826,7 @@ public static class GlacierMarkdownRenderer
 
         // Images / badges: ![alt](url)
         encoded = Regex.Replace(encoded, @"!\[([^\]]*)\]\(([^\s\)]+)\)", m =>
-            $"<img src=\"{SanitizeMarkdownUrl(m.Groups[2].Value)}\" alt=\"{m.Groups[1].Value}\" class=\"gs-md-img\" style=\"max-height: 22px; vertical-align: middle; display: inline-block; margin: 2px 4px;\" />");
+            $"<img src=\"{SanitizeMarkdownUrl(m.Groups[2].Value)}\" alt=\"{m.Groups[1].Value}\" class=\"gs-md-img\" />");
 
         // Links: [title](url)
         encoded = Regex.Replace(encoded, @"\[([^\]]+)\]\(([^\s\)]+)\)", m =>
@@ -812,6 +856,11 @@ public static class GlacierMarkdownRenderer
         for (int i = 0; i < decoded.Length; i++)
         {
             if (char.IsControl(decoded[i])) return "#";
+        }
+
+        if (decoded.StartsWith("//", StringComparison.Ordinal))
+        {
+            return "#";
         }
 
         if (decoded.StartsWith("#", StringComparison.Ordinal) ||

@@ -1,0 +1,192 @@
+@using System.Diagnostics
+@using System.Net.Http.Headers
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject IHttpClientFactory HttpClientFactory
+
+<div class="gs-settings-section gs-settings-stack">
+    <div>
+        <div class="gs-settings-section-title">Providers, Connections &amp; Agent Policy</div>
+        <div class="gs-settings-section-desc">Configure inference endpoints, model presets, sampling parameters, and autonomous tool execution safety.</div>
+    </div>
+
+    <div class="gs-modal-form-grid" style="margin-bottom: 0;">
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsProviderSelect">PROVIDER</label>
+            <select id="gsProviderSelect" class="gs-select" @onchange="OnProviderChanged">
+                <option value="LocalGlacierInference" selected="@(StudioState.Provider == ModelServerProvider.LocalGlacierInference)">Local Glacier.Inference (:5055)</option>
+                <option value="LocalGlacierDistributed" selected="@(StudioState.Provider == ModelServerProvider.LocalGlacierDistributed)">Local Glacier.Cluster (:8080)</option>
+                <option value="LocalNpuSidecar" selected="@(StudioState.Provider == ModelServerProvider.LocalNpuSidecar)">Local NPU Sidecar (FastFlowLM / Lemonade)</option>
+                <option value="ClusterBeastCoder" selected="@(StudioState.Provider == ModelServerProvider.ClusterBeastCoder)">Configured Remote Node Profile</option>
+                <option value="LocalOllama" selected="@(StudioState.Provider == ModelServerProvider.LocalOllama)">Local Ollama (:11434)</option>
+                <option value="LocalLMStudio" selected="@(StudioState.Provider == ModelServerProvider.LocalLMStudio)">Local LM Studio (:1234)</option>
+                <option value="RemoteGemini" selected="@(StudioState.Provider == ModelServerProvider.RemoteGemini)">Cloud Gemini (Google AI)</option>
+                <option value="RemoteOpenAI" selected="@(StudioState.Provider == ModelServerProvider.RemoteOpenAI)">Cloud OpenAI</option>
+                <option value="LocalCustom" selected="@(StudioState.Provider == ModelServerProvider.LocalCustom)">Custom Endpoint</option>
+            </select>
+        </div>
+
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsPresetSelect">MODEL PRESET</label>
+            <select id="gsPresetSelect" class="gs-select" @onchange="OnModelPresetSelected">
+                @foreach (var preset in StudioState.GetModelPresetsForProvider(StudioState.Provider))
+                {
+                    <option value="@preset" selected="@(StudioState.SelectedModel == preset)">@preset</option>
+                }
+            </select>
+        </div>
+
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsEndpointInput">ENDPOINT URL</label>
+            <input id="gsEndpointInput" class="gs-input" @bind="StudioState.EndpointUrl" placeholder="http://127.0.0.1:5055/v1" />
+        </div>
+
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsModelInput">ACTIVE MODEL ID</label>
+            <input id="gsModelInput" class="gs-input" @bind="StudioState.SelectedModel" placeholder="e.g. qwen3-4b" />
+        </div>
+
+        @if (StudioState.Provider is ModelServerProvider.RemoteGemini or ModelServerProvider.RemoteOpenAI or ModelServerProvider.RemoteCustom)
+        {
+            <div class="gs-form-group" style="grid-column: span 2;">
+                <label class="gs-form-label" for="gsSessionApiKey">API KEY (Session Key · manage vault in Security &amp; Keys tab)</label>
+                <input id="gsSessionApiKey" type="password" class="gs-input" @bind="StudioState.ApiKey" placeholder="Loaded from environment / vault or enter session key" />
+            </div>
+        }
+    </div>
+
+    <div class="gs-test-connection-row" style="margin-top: 0;">
+        <button type="button" class="gs-btn-test-conn" @onclick="TestEndpointConnectionAsync" disabled="@_isTesting">
+            @(_isTesting ? "Testing..." : "Test Connection")
+        </button>
+        @if (!string.IsNullOrEmpty(_connectionTestResult))
+        {
+            <span class="gs-test-result @(_connectionTestResult.StartsWith("✓") ? "success" : "failed")">
+                @_connectionTestResult
+            </span>
+        }
+    </div>
+
+    <div class="gs-modal-form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr; margin-bottom: 0;">
+        <div class="gs-form-group">
+            <label class="gs-form-label">TEMPERATURE</label>
+            <input type="number" step="0.05" min="0" max="2" class="gs-input" @bind="StudioState.Temperature" />
+        </div>
+        <div class="gs-form-group">
+            <label class="gs-form-label">REPEAT PENALTY</label>
+            <input type="number" step="0.05" min="1" max="2" class="gs-input" @bind="StudioState.RepetitionPenalty" />
+        </div>
+        <div class="gs-form-group">
+            <label class="gs-form-label">MAX TOKENS</label>
+            <input type="number" step="256" min="256" max="65536" class="gs-input" @bind="StudioState.MaxTokens" />
+        </div>
+        <div class="gs-form-group">
+            <label class="gs-form-label">MAX AGENT STEPS</label>
+            <input type="number" min="1" max="30" class="gs-input" @bind="StudioState.MaxAgentTurns" />
+        </div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Autonomous Tool Execution</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">Automatically invoke workspace, graph, and terminal tools during multi-step tasks.</div>
+            </div>
+            <input type="checkbox" @bind="StudioState.IsAgentMode" style="width: 16px; height: 16px; cursor: pointer;" />
+        </div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Require Approval for Mutating Tools</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">Prompt inline before executing write_file, delete_file, or run_command.</div>
+            </div>
+            <input type="checkbox" @bind="StudioState.RequireDestructiveApproval" style="width: 16px; height: 16px; cursor: pointer;" />
+        </div>
+    </div>
+</div>
+
+@code {
+    private string _connectionTestResult = "";
+    private bool _isTesting;
+
+    private void OnProviderChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<ModelServerProvider>(e.Value?.ToString(), out var provider))
+        {
+            StudioState.SetProvider(provider);
+            _connectionTestResult = "";
+        }
+    }
+
+    private void OnModelPresetSelected(ChangeEventArgs e)
+    {
+        string? preset = e.Value?.ToString();
+        if (!string.IsNullOrWhiteSpace(preset))
+        {
+            StudioState.SelectedModel = preset;
+            StudioState.ActiveSession.ModelSnapshot = StudioState.GetModelDisplayName();
+            StudioState.SaveActiveSession();
+            StudioState.NotifyStateChanged();
+        }
+    }
+
+    private async Task TestEndpointConnectionAsync()
+    {
+        _isTesting = true;
+        _connectionTestResult = "";
+        StateHasChanged();
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            using var client = HttpClientFactory.CreateClient();
+
+            string url = StudioState.EndpointUrl?.Trim() ?? "";
+            if (string.IsNullOrEmpty(url))
+            {
+                _connectionTestResult = "✕ Invalid: Endpoint URL is empty";
+                return;
+            }
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) ||
+                (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
+            {
+                _connectionTestResult = $"✕ Invalid URL '{url}': must be absolute http:// or https://";
+                return;
+            }
+
+            if (StudioState.Provider is ModelServerProvider.LocalOllama or ModelServerProvider.LocalGlacierInference)
+            {
+                string pingUrl = url.Replace("/v1", "").TrimEnd('/') + "/api/tags";
+                using var resp = await client.GetAsync(pingUrl, cts.Token);
+                sw.Stop();
+                _connectionTestResult = resp.IsSuccessStatusCode
+                    ? $"✓ Success: Connected in {sw.ElapsedMilliseconds} ms ({resp.StatusCode})"
+                    : $"⚠️ Responded {resp.StatusCode} in {sw.ElapsedMilliseconds} ms";
+            }
+            else
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url.TrimEnd('/') + "/models");
+                if (!string.IsNullOrEmpty(StudioState.ApiKey))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", StudioState.ApiKey);
+                }
+                using var resp = await client.SendAsync(req, cts.Token);
+                sw.Stop();
+                _connectionTestResult = resp.IsSuccessStatusCode
+                    ? $"✓ Success: Connected in {sw.ElapsedMilliseconds} ms ({resp.StatusCode})"
+                    : $"⚠️ Responded {resp.StatusCode} in {sw.ElapsedMilliseconds} ms";
+            }
+        }
+        catch (Exception ex)
+        {
+            _connectionTestResult = $"✕ Connection Failed: {ex.Message}";
+        }
+        finally
+        {
+            _isTesting = false;
+            StateHasChanged();
+        }
+    }
+}

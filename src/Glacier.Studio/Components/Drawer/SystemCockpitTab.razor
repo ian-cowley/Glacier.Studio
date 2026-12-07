@@ -1,0 +1,334 @@
+@using System.Runtime.InteropServices
+@using System.Runtime.Intrinsics
+@using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
+@inject GlacierStudioState StudioState
+@inject GlacierRuntimeLauncherService RuntimeLauncher
+
+<div class="gs-cockpit-tab">
+    <div class="gs-cockpit-topbar">
+        <span class="gs-section-label" style="padding: 0;">Local Inference &amp; Cluster Cockpit</span>
+        <div class="d-flex align-items-center gap-1">
+            <button type="button"
+                    class="gs-btn-export"
+                    @onclick="() => RuntimeLauncher.ProbeAllRuntimesAsync()"
+                    style="padding: 2px 8px; font-size: 0.65rem;">
+                Check Status
+            </button>
+            <button type="button"
+                    class="gs-btn-export"
+                    @onclick='() => OnOpenSettings.InvokeAsync("runtimes")'
+                    style="padding: 2px 8px; font-size: 0.65rem;">
+                Settings ⚙
+            </button>
+        </div>
+    </div>
+
+    <!-- 1. Glacier.Inference Live Status -->
+    <div class="gs-cockpit-card @(RuntimeLauncher.InferenceState == RuntimeHealthState.Online ? "online" : "")">
+        <div class="gs-cockpit-card-top">
+            <div class="d-flex align-items-center gap-2" style="min-width:0;">
+                <span class="gs-status-dot @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.InferenceState)"></span>
+                <div style="min-width:0;">
+                    <div class="gs-runtime-name">Glacier.Inference</div>
+                    <div class="gs-runtime-sub text-truncate">
+                        :@RuntimeLauncher.InferencePort · @RuntimeLauncher.InferenceEngine · Ctx @RuntimeLauncher.InferenceContextSize
+                    </div>
+                </div>
+            </div>
+            <span class="gs-runtime-status-pill @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.InferenceState)">
+                @RuntimeLauncher.InferenceStatusDetail
+            </span>
+        </div>
+        <div class="gs-cockpit-card-bottom">
+            <button type="button" class="gs-configure-link" @onclick='() => OnOpenSettings.InvokeAsync("runtimes")'>Configure...</button>
+            <div class="d-flex align-items-center gap-2">
+                @if (RuntimeLauncher.InferenceState == RuntimeHealthState.Online)
+                {
+                    @if (StudioState.Provider != ModelServerProvider.LocalGlacierInference)
+                    {
+                        <button type="button" class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateInferenceInStudio()">Use Active</button>
+                    }
+                    else
+                    {
+                        <span class="gs-runtime-active-tag">Active</span>
+                    }
+                    <button type="button" class="gs-runtime-btn stop" @onclick="() => RuntimeLauncher.StopInferenceServerAsync()">Stop</button>
+                }
+                else
+                {
+                    <button type="button"
+                            class="gs-runtime-btn start"
+                            disabled="@(!RuntimeLauncher.IsInferenceProjectPresent || RuntimeLauncher.InferenceState == RuntimeHealthState.Starting)"
+                            @onclick="() => RuntimeLauncher.StartInferenceServerAsync()">
+                        @(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting ? "Starting..." : "Start Server")
+                    </button>
+                }
+            </div>
+        </div>
+    </div>
+
+    <!-- 2. Sleep Memory Live Status -->
+    <div class="gs-cockpit-card @(RuntimeLauncher.SleepEnabled ? "online" : "")">
+        <div class="gs-cockpit-card-top">
+            <div class="d-flex align-items-center gap-2" style="min-width:0;">
+                <span class="gs-status-dot @(RuntimeLauncher.SleepEnabled ? "online" : "offline")"></span>
+                <div style="min-width:0;">
+                    <div class="gs-runtime-name">Sleep Memory (MoE Consolidation)</div>
+                    <div class="gs-runtime-sub text-truncate">@RuntimeLauncher.SleepStatusDetail</div>
+                </div>
+            </div>
+            <div class="d-flex align-items-center gap-1">
+                <button type="button" class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeSleepStatusAsync()" style="padding: 2px 8px; font-size: 0.65rem;">Refresh</button>
+                <button type="button"
+                        class="gs-runtime-btn start"
+                        disabled="@(!RuntimeLauncher.SleepEnabled || RuntimeLauncher.IsTriggeringSleep)"
+                        @onclick="() => RuntimeLauncher.TriggerSleepConsolidationAsync()">
+                    @(RuntimeLauncher.IsTriggeringSleep ? "Sleeping..." : "Trigger Sleep")
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 3. Glacier.Cluster / Serve Live Status -->
+    <div class="gs-cockpit-card @(RuntimeLauncher.DistributedState == RuntimeHealthState.Online ? "online" : "")">
+        <div class="gs-cockpit-card-top">
+            <div class="d-flex align-items-center gap-2" style="min-width:0;">
+                <span class="gs-status-dot @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.DistributedState)"></span>
+                <div style="min-width:0;">
+                    <div class="gs-runtime-name">Glacier.Cluster / Serve</div>
+                    <div class="gs-runtime-sub text-truncate">
+                        @RuntimeLauncher.DistributedRole · @(RuntimeLauncher.DistributedRole == "worker" ? $"TCP :{RuntimeLauncher.DistributedWorkerPort}" : $":{RuntimeLauncher.DistributedHttpPort}") · @RuntimeLauncher.GetConfiguredNodes().Count node(s)
+                    </div>
+                </div>
+            </div>
+            <span class="gs-runtime-status-pill @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.DistributedState)">
+                @RuntimeLauncher.DistributedStatusDetail
+            </span>
+        </div>
+        @if (RuntimeLauncher.DistributedClusterStages.Count > 0)
+        {
+            <div class="gs-runtime-node-pills">
+                @foreach (var st in RuntimeLauncher.DistributedClusterStages)
+                {
+                    <span class="gs-runtime-node-pill" title="@st.DeviceName (@st.Endpoint)">
+                        <span style="color:#34d399; font-weight:600;">#@st.StageIndex</span>
+                        <span>L@(st.StartLayer)..@(st.EndLayer)</span>
+                    </span>
+                }
+            </div>
+        }
+        <div class="gs-cockpit-card-bottom">
+            <button type="button" class="gs-configure-link" @onclick='() => OnOpenSettings.InvokeAsync("cluster")'>Configure Cluster...</button>
+            <div class="d-flex align-items-center gap-2">
+                @if (RuntimeLauncher.DistributedState == RuntimeHealthState.Online)
+                {
+                    @if (RuntimeLauncher.DistributedRole == "coordinator")
+                    {
+                        @if (StudioState.Provider != ModelServerProvider.LocalGlacierDistributed)
+                        {
+                            <button type="button" class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateDistributedInStudio()">Use Active</button>
+                        }
+                        else
+                        {
+                            <span class="gs-runtime-active-tag">Active</span>
+                        }
+                    }
+                    <button type="button" class="gs-runtime-btn stop" @onclick="() => RuntimeLauncher.StopDistributedServerAsync()">Stop</button>
+                }
+                else
+                {
+                    <button type="button"
+                            class="gs-runtime-btn start"
+                            disabled="@(!RuntimeLauncher.IsDistributedProjectPresent || RuntimeLauncher.DistributedState == RuntimeHealthState.Starting)"
+                            @onclick="() => RuntimeLauncher.StartDistributedServerAsync()">
+                        @(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting ? "Starting..." : "Start Cluster")
+                    </button>
+                }
+            </div>
+        </div>
+    </div>
+
+    <!-- 4. NPU Sidecar Live Status -->
+    <div class="gs-cockpit-card @(RuntimeLauncher.NpuSidecarState == RuntimeHealthState.Online ? "online" : "")">
+        <div class="gs-cockpit-card-top">
+            <div class="d-flex align-items-center gap-2" style="min-width:0;">
+                <span class="gs-status-dot @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.NpuSidecarState)"></span>
+                <div style="min-width:0;">
+                    <div class="gs-runtime-name">NPU Sidecar (FastFlowLM / Lemonade)</div>
+                    <div class="gs-runtime-sub text-truncate">
+                        @(RuntimeLauncher.IsNpuHardwarePresent
+                            ? $"{RuntimeLauncher.NpuDeviceId} · {RuntimeLauncher.NpuSidecarSharedCapGb:F1} GB NPU Cap"
+                            : $"No NPU HW · {RuntimeLauncher.NpuSidecarSharedCapGb:F1} GB Default Cap")
+                    </div>
+                </div>
+            </div>
+            <span class="gs-runtime-status-pill @StudioUiHelpers.GetHealthDotClass(RuntimeLauncher.NpuSidecarState)">
+                @RuntimeLauncher.NpuSidecarStatusDetail
+            </span>
+        </div>
+        @if (RuntimeLauncher.NpuSidecarModels.Count > 0)
+        {
+            <div class="gs-runtime-node-pills">
+                @foreach (var npuModel in RuntimeLauncher.NpuSidecarModels)
+                {
+                    <span class="gs-runtime-node-pill">@npuModel</span>
+                }
+            </div>
+        }
+        <div class="gs-cockpit-card-bottom">
+            <button type="button" class="gs-configure-link" @onclick='() => OnOpenSettings.InvokeAsync("runtimes")'>Configure NPU...</button>
+            <div class="d-flex align-items-center gap-2">
+                <button type="button" class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeNpuSidecarAsync()" style="padding: 3px 9px; font-size: 0.68rem;">Probe NPU</button>
+                @if (RuntimeLauncher.NpuSidecarState == RuntimeHealthState.Online)
+                {
+                    @if (StudioState.Provider != ModelServerProvider.LocalNpuSidecar)
+                    {
+                        <button type="button" class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateNpuSidecarInStudio()">Use Active</button>
+                    }
+                    else
+                    {
+                        <span class="gs-runtime-active-tag">Active</span>
+                    }
+                }
+            </div>
+        </div>
+    </div>
+
+    <!-- 5. Configured Remote Nodes (Generic RemoteNodeProfile list) -->
+    @if (StudioState.RemoteNodes.Count > 0)
+    {
+        @foreach (var node in StudioState.RemoteNodes)
+        {
+            bool isActiveNode = StudioState.Provider == ModelServerProvider.ClusterBeastCoder &&
+                                string.Equals(StudioState.ActiveRemoteNodeId, node.Id, StringComparison.OrdinalIgnoreCase);
+            <div class="gs-cockpit-card @(isActiveNode ? "online" : "")">
+                <div class="gs-cockpit-card-top">
+                    <div class="d-flex align-items-center gap-2" style="min-width:0;">
+                        <span class="gs-status-dot @(node.IsEnabled ? "online" : "offline")"></span>
+                        <div style="min-width:0;">
+                            <div class="gs-runtime-name">@node.Name (@node.Role)</div>
+                            <div class="gs-runtime-sub text-truncate">@node.EndpointUrl · @node.DefaultModel</div>
+                        </div>
+                    </div>
+                    <span class="gs-runtime-status-pill">@(_remoteProbeResults.GetValueOrDefault(node.Id, node.IsEnabled ? "Ready" : "Disabled"))</span>
+                </div>
+                <div class="gs-cockpit-card-bottom">
+                    <button type="button" class="gs-configure-link" @onclick='() => OnOpenSettings.InvokeAsync("cluster")'>Manage Nodes...</button>
+                    <div class="d-flex align-items-center gap-2">
+                        <button type="button" class="gs-btn-export" style="padding: 2px 8px; font-size: 0.66rem;" @onclick="() => ProbeNodeAsync(node)">Probe</button>
+                        @if (isActiveNode)
+                        {
+                            <span class="gs-runtime-active-tag">Active</span>
+                        }
+                        else if (node.IsEnabled)
+                        {
+                            <button type="button" class="gs-runtime-btn use" @onclick="() => StudioState.SetActiveRemoteNode(node.Id)">Use Active</button>
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    }
+    else
+    {
+        <div class="gs-cockpit-card">
+            <div class="gs-cockpit-card-top">
+                <div class="gs-runtime-sub">No remote nodes configured</div>
+                <button type="button" class="gs-configure-link" @onclick='() => OnOpenSettings.InvokeAsync("cluster")'>+ Add Remote Node...</button>
+            </div>
+        </div>
+    }
+
+    <!-- 6. Compact Performance Telemetry -->
+    <div class="gs-stat-grid">
+        <div class="gs-stat-card">
+            <span class="gs-stat-title">Throughput</span>
+            <span class="gs-stat-value">@StudioState.LastTokensPerSecond.ToString("F1")</span>
+            <span class="gs-stat-unit">tok/sec</span>
+        </div>
+        <div class="gs-stat-card">
+            <span class="gs-stat-title">Turn Latency</span>
+            <span class="gs-stat-value">@StudioState.LastTurnDuration.TotalSeconds.ToString("F2")s</span>
+            <span class="gs-stat-unit">end-to-end</span>
+        </div>
+        <div class="gs-stat-card">
+            <span class="gs-stat-title">Accelerators</span>
+            <span class="gs-stat-value">@Devices.Count</span>
+            <span class="gs-stat-unit">detected</span>
+        </div>
+        <div class="gs-stat-card">
+            <span class="gs-stat-title">System RAM</span>
+            <span class="gs-stat-value">@TotalRamGb.ToString("F0") GB</span>
+            <span class="gs-stat-unit">physical</span>
+        </div>
+    </div>
+
+    <!-- 7. Collapsible Hardware & Host Intrinsics -->
+    <details class="gs-hw-details">
+        <summary>Hardware Accelerators &amp; Host Intrinsics (@Devices.Count)</summary>
+        <div class="d-flex flex-column gap-2" style="margin-top: 8px;">
+            <div class="d-flex justify-content-end">
+                <button type="button" class="gs-btn-export" @onclick="OnRefreshHardware" style="padding: 2px 8px; font-size: 0.65rem;">Refresh</button>
+            </div>
+            @foreach (var dev in Devices)
+            {
+                bool isOptimal = OptimalDevice != null && dev.Id == OptimalDevice.Id;
+                <div class="gs-hw-device-card @(isOptimal ? "optimal" : "")">
+                    <div class="gs-hw-header">
+                        <div>
+                            <div class="gs-hw-name">@dev.Name</div>
+                            <div class="gs-hw-vendor">@dev.Vendor · Index @dev.Index · @(dev.IsDisplayDevice ? "Display" : "Compute")</div>
+                        </div>
+                        @if (isOptimal)
+                        {
+                            <span class="gs-hw-optimal-badge">Primary</span>
+                        }
+                        else if (dev.IsNpu)
+                        {
+                            <span class="gs-hw-optimal-badge">NPU</span>
+                        }
+                    </div>
+                    <div class="gs-hw-metrics">
+                        <div class="gs-hw-metric">
+                            <span class="gs-hw-metric-label">Dedicated VRAM</span>
+                            <span class="gs-hw-metric-val">@dev.DedicatedVramGb.ToString("F2") GB</span>
+                        </div>
+                        <div class="gs-hw-metric">
+                            <span class="gs-hw-metric-label">@(dev.IsNpu ? "NPU Cap" : "Shared")</span>
+                            <span class="gs-hw-metric-val">@dev.SharedVramGb.ToString("F2") GB</span>
+                        </div>
+                        <div class="gs-hw-metric">
+                            <span class="gs-hw-metric-label">Engine</span>
+                            <span class="gs-hw-metric-val">@dev.RecommendedEngine</span>
+                        </div>
+                    </div>
+                </div>
+            }
+            <div style="font-size: 0.72rem; color: var(--text-muted); padding: 4px 2px;">
+                <div><strong>OS</strong>: @RuntimeInformation.OSDescription</div>
+                <div><strong>Runtime</strong>: @RuntimeInformation.ProcessArchitecture (.NET 10, @Environment.ProcessorCount cores)</div>
+                <div><strong>SIMD</strong>: Vector512 (@(Vector512.IsHardwareAccelerated ? "HW" : "SW")), Vector256 (@(Vector256.IsHardwareAccelerated ? "HW" : "SW"))</div>
+            </div>
+        </div>
+    </details>
+</div>
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+    [Parameter] public DeviceInfo? OptimalDevice { get; set; }
+    [Parameter] public double TotalRamGb { get; set; }
+    [Parameter] public EventCallback OnRefreshHardware { get; set; }
+    [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
+
+    private readonly Dictionary<string, string> _remoteProbeResults = new(StringComparer.OrdinalIgnoreCase);
+
+    private async Task ProbeNodeAsync(RemoteNodeProfile node)
+    {
+        _remoteProbeResults[node.Id] = "Probing...";
+        string result = await RuntimeLauncher.ProbeRemoteNodeAsync(node);
+        _remoteProbeResults[node.Id] = result;
+    }
+}

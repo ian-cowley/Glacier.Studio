@@ -453,4 +453,153 @@ public class GlacierStudioStateTests
         Assert.Equal("auto", launcher.InferenceDevice);
         Assert.True(launcher.StandaloneVramBudgetGb >= 2.0);
     }
+
+    [Fact]
+    public void StudioState_SetProvider_DoesNotLeakApiKeyAcrossProviders_AndTracksStorageKind()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_keys_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var state = new GlacierStudioState(tempRoot);
+            state.SetProvider(ModelServerProvider.RemoteOpenAI);
+            const string dummyOpenAiVal = "dummy-openai-unit-test-val";
+            const string dummyCustomVal = "dummy-custom-unit-test-val";
+            state.ApiKey = dummyOpenAiVal;
+            Assert.Equal(dummyOpenAiVal, state.ApiKey);
+            Assert.Equal("Session", state.GetApiKeyStorageKind(ModelServerProvider.RemoteOpenAI));
+
+            state.SetProvider(ModelServerProvider.RemoteGemini);
+            Assert.NotEqual(dummyOpenAiVal, state.ApiKey);
+
+            string keyFile = Path.Combine(tempRoot, "local.key");
+            state.SaveProviderApiKey(ModelServerProvider.RemoteCustom, dummyCustomVal, keyFile);
+            Assert.True(state.HasSavedApiKey(ModelServerProvider.RemoteCustom, keyFile));
+
+            state.SetProvider(ModelServerProvider.RemoteCustom);
+            Assert.Equal(dummyCustomVal, state.ApiKey);
+
+            state.ClearSavedApiKey(ModelServerProvider.RemoteCustom, keyFile);
+            Assert.False(state.HasSavedApiKey(ModelServerProvider.RemoteCustom, keyFile));
+            Assert.Equal("", state.ApiKey);
+
+            state.SetProvider(ModelServerProvider.RemoteOpenAI);
+            Assert.Equal(dummyOpenAiVal, state.ApiKey);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StudioState_SettingsModalPreferencesAndRemoteNodes_PersistAndReload()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_prefs_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var state = new GlacierStudioState(tempRoot);
+            state.OpenSettingsModal("cluster");
+            Assert.True(state.IsSettingsModalOpen);
+            Assert.Equal("cluster", state.ActiveSettingsTab);
+            state.CloseSettingsModal();
+            Assert.False(state.IsSettingsModalOpen);
+
+            state.Theme = "light";
+            state.FontSizePx = 16;
+            state.ShowThinkingByDefault = true;
+            state.AutoExpandToolCards = true;
+            state.MaxAgentTurns = 18;
+            state.RequireDestructiveApproval = false;
+
+            var node = new RemoteNodeProfile
+            {
+                Id = "gpu-node-1",
+                Name = "Workstation GPU",
+                EndpointUrl = "http://192.168.1.50:8080/v1",
+                DefaultModel = "qwen2.5-coder-14b",
+                CoderModel = "qwen2.5-coder-14b",
+                Role = "Cluster"
+            };
+            state.UpsertRemoteNode(node);
+            state.SetProvider(ModelServerProvider.LocalGlacierInference);
+            state.SetActiveRemoteNode("gpu-node-1");
+            Assert.Equal(ModelServerProvider.ClusterBeastCoder, state.Provider);
+            Assert.Equal("http://192.168.1.50:8080/v1", state.EndpointUrl);
+            Assert.Equal("qwen2.5-coder-14b", state.SelectedModel);
+            Assert.Contains("Remote Cluster", state.ActiveSession.ModelSnapshot, StringComparison.Ordinal);
+
+            var reloaded = new GlacierStudioState(tempRoot);
+            Assert.Equal("light", reloaded.Theme);
+            Assert.Equal(16, reloaded.FontSizePx);
+            Assert.True(reloaded.ShowThinkingByDefault);
+            Assert.True(reloaded.AutoExpandToolCards);
+            Assert.Equal(18, reloaded.MaxAgentTurns);
+            Assert.False(reloaded.RequireDestructiveApproval);
+            Assert.Single(reloaded.RemoteNodes);
+            Assert.Equal("Workstation GPU", reloaded.RemoteNodes[0].Name);
+            Assert.Equal("gpu-node-1", reloaded.ActiveRemoteNodeId);
+
+            reloaded.RemoveRemoteNode("gpu-node-1");
+            Assert.Empty(reloaded.RemoteNodes);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StudioState_ToolApprovalGate_ResolvesAndCancelsCleanly()
+    {
+        var state = CreateIsolatedState();
+        var approvalTask = state.RequestToolApprovalAsync("write_file", "src/Foo.cs", "+ new line", CancellationToken.None);
+
+        Assert.NotNull(state.PendingApproval);
+        Assert.Equal("write_file", state.PendingApproval!.ToolName);
+        Assert.True(state.PendingApproval.IsDestructive);
+
+        state.ResolveToolApproval(true);
+        Assert.True(await approvalTask);
+        Assert.Null(state.PendingApproval);
+
+        using var cts = new CancellationTokenSource();
+        var cancelTask = state.RequestToolApprovalAsync("run_command", "dotnet test", null, cts.Token);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelTask);
+        Assert.Null(state.PendingApproval);
+    }
+
+    [Fact]
+    public void StudioModels_SanitizeUrlsAndSessionIdValidation_AndChatMessageJsonIgnore()
+    {
+        Assert.False(GlacierStudioState.IsValidSessionId("../evil"));
+        Assert.False(GlacierStudioState.IsValidSessionId("a/b"));
+        Assert.True(GlacierStudioState.IsValidSessionId("abc123_def-4"));
+
+        Assert.Equal("#", GlacierMarkdownRenderer.SanitizeMarkdownUrl("//evil.example/payload"));
+        string imgHtml = GlacierMarkdownRenderer.Render("![Banner](https://example.com/banner.png)");
+        Assert.Contains("class=\"gs-md-img\"", imgHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain("max-height: 22px", imgHtml, StringComparison.Ordinal);
+
+        var msg = new ChatMessage
+        {
+            Role = "assistant",
+            Content = "Hello",
+            ThinkingContent = "Internal reasoning",
+            ModelUsed = "qwen3-4b",
+            PromptTokens = 10,
+            CompletionTokens = 20,
+            IsCancelled = true
+        };
+        string json = System.Text.Json.JsonSerializer.Serialize(msg, StudioJsonContext.Default.ChatMessage);
+        Assert.DoesNotContain("ReasoningContent", json, StringComparison.Ordinal);
+        Assert.Contains("ThinkingContent", json, StringComparison.Ordinal);
+        var roundtrip = System.Text.Json.JsonSerializer.Deserialize(json, StudioJsonContext.Default.ChatMessage);
+        Assert.NotNull(roundtrip);
+        Assert.Equal("Internal reasoning", roundtrip!.ThinkingContent);
+        Assert.Equal("qwen3-4b", roundtrip.ModelUsed);
+        Assert.True(roundtrip.IsCancelled);
+    }
 }

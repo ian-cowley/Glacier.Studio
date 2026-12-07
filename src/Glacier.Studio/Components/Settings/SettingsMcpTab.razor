@@ -1,0 +1,45 @@
+@using Glacier.Studio.Services
+@inject GlacierMcpManager McpManager
+
+<div class="gs-settings-section gs-settings-stack">
+    <div class="d-flex align-items-center justify-content-between">
+        <div>
+            <div class="gs-settings-section-title">Tools &amp; Model Context Protocol (MCP)</div>
+            <div class="gs-settings-section-desc">Servers loaded from <code>~/.gemini/config/mcp_config.json</code> over stdio JSON-RPC 2.0.</div>
+        </div>
+        <button type="button" class="gs-btn-export" @onclick="ReloadMcpServers" style="padding: 6px 12px;">Rescan</button>
+    </div>
+
+    <div class="gs-mcp-settings-list d-flex flex-column gap-2">
+        @if (McpManager.Servers.Count == 0)
+        {
+            <div class="gs-no-sessions">No MCP servers configured</div>
+        }
+        @foreach (var server in McpManager.Servers)
+        {
+            <div class="gs-mcp-card">
+                <div class="gs-mcp-header">
+                    <span class="gs-mcp-name">@server.Name</span>
+                    <span class="gs-mcp-status">@server.StatusMessage (@server.AvailableTools.Count tools)</span>
+                </div>
+                <div class="gs-mcp-cmd">@server.Command @string.Join(" ", server.Args)</div>
+                <div class="gs-mcp-tools-list">
+                    @foreach (var t in server.AvailableTools)
+                    {
+                        <span class="gs-mcp-tool-pill">@t</span>
+                    }
+                </div>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter] public EventCallback OnMcpReloaded { get; set; }
+
+    private void ReloadMcpServers()
+    {
+        McpManager.DiscoverConfiguredServers();
+        OnMcpReloaded.InvokeAsync();
+    }
+}

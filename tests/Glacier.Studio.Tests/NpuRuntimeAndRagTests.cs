@@ -395,13 +395,21 @@ public sealed class NpuRuntimeAndRagTests
                 Assert.Contains("15.5 GB NPU Cap", markup);
                 Assert.Contains("qwen3.5-9b", markup);
                 Assert.Contains("embeddinggemma", markup);
-                Assert.Contains("Offload LocalFastTool turns to NPU", markup);
+                Assert.Contains("Configure NPU...", markup);
 
-                var headerSelect = cut.Find("select.gs-header-model-select");
-                Assert.Contains("value=\"LocalNpuSidecar\"", headerSelect.InnerHtml);
+                var headerPill = cut.Find("button.gs-header-model-pill");
+                Assert.NotNull(headerPill);
 
                 var composerSelect = cut.Find("select.gs-composer-model-select");
                 Assert.Contains("value=\"LocalNpuSidecar\"", composerSelect.InnerHtml);
+            }, timeout: TimeSpan.FromSeconds(5));
+
+            var configureNpuBtn = cut.FindAll("button.gs-configure-link")
+                .First(b => b.TextContent.Contains("Configure NPU...", StringComparison.Ordinal));
+            configureNpuBtn.Click();
+            cut.WaitForAssertion(() =>
+            {
+                Assert.Contains("Offload LocalFastTool turns to NPU", cut.Markup);
             }, timeout: TimeSpan.FromSeconds(5));
 
             cut.Find("button.gs-composer-util-btn").Click();
@@ -860,5 +868,230 @@ public sealed class NpuRuntimeAndRagTests
 
         launcher.Dispose();
         launcher.Dispose();
+    }
+
+    [Fact]
+    public async Task RuntimeLauncher_ProbeRemoteNodeProfile_ReportsOnlineOfflineAndInvalidUrl()
+    {
+        using var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            string url = req.RequestUri?.ToString() ?? "";
+            if (url == "http://127.0.0.1:18080/v1/models")
+            {
+                return Task.FromResult(JsonResponse("""{"data":[{"id":"architect-14b"}]}"""));
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        });
+        using var client = new HttpClient(handler);
+        using var launcher = CreateLauncher(client, out _);
+
+        var onlineNode = new RemoteNodeProfile
+        {
+            Id = "node-1",
+            Name = "GPU Node 1",
+            EndpointUrl = "http://127.0.0.1:18080",
+            DefaultModel = "architect-14b"
+        };
+        string onlineStatus = await launcher.ProbeRemoteNodeAsync(onlineNode);
+        Assert.Contains("Online", onlineStatus);
+        Assert.Contains("architect-14b", onlineStatus);
+        Assert.Equal(RuntimeHealthState.Online, launcher.GetRemoteNodeHealth("node-1")?.State);
+
+        var invalidNode = new RemoteNodeProfile { Id = "node-bad", EndpointUrl = "not-a-url" };
+        string badStatus = await launcher.ProbeRemoteNodeAsync(invalidNode);
+        Assert.Equal("Invalid URL", badStatus);
+
+        var offlineNode = new RemoteNodeProfile { Id = "node-off", EndpointUrl = "http://127.0.0.1:18081/v1" };
+        string offStatus = await launcher.ProbeRemoteNodeAsync(offlineNode);
+        Assert.Contains("HTTP 503", offStatus);
+    }
+
+    [Fact]
+    public async Task WorkspaceGraph_SkipsOversizedAndBinaryFiles_AndPrunesNodeModules()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_rag_prune_").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(tempWs, "ValidSource.cs"), "public class ValidSource { public void Ping() {} }");
+            await File.WriteAllTextAsync(Path.Combine(tempWs, "HugeFile.cs"), new string('a', 4096));
+            await File.WriteAllBytesAsync(Path.Combine(tempWs, "BinaryPayload.json"), [0x7B, 0x00, 0x7D]);
+
+            string nmDir = Path.Combine(tempWs, "node_modules", "pkg");
+            Directory.CreateDirectory(nmDir);
+            await File.WriteAllTextAsync(Path.Combine(nmDir, "IgnoredPackage.cs"), "public class IgnoredPackage {}");
+
+            using var graph = new GlacierWorkspaceGraphService(tempWs, new WorkspaceRagOptions
+            {
+                EnableNpuEmbeddings = false,
+                MaxFileBytes = 1024
+            });
+
+            int indexed = await graph.IndexWorkspaceSemanticAsync();
+            Assert.Equal(1, indexed);
+
+            var validHits = await graph.SearchSemanticAsync("ValidSource", topK: 5);
+            Assert.Contains(validHits, h => h.RelativePath == "ValidSource.cs");
+
+            var ignoredHits = await graph.SearchSemanticAsync("IgnoredPackage", topK: 5);
+            Assert.DoesNotContain(ignoredHits, h => h.RelativePath.Contains("IgnoredPackage", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(tempWs, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task WorkspaceGraph_SetWorkspaceRoot_CancelsInFlightIndexingAndIsolatesNewWorkspace()
+    {
+        string wsA = Directory.CreateTempSubdirectory("glacier_ws_cancel_a_").FullName;
+        string wsB = Directory.CreateTempSubdirectory("glacier_ws_cancel_b_").FullName;
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                await File.WriteAllTextAsync(Path.Combine(wsA, $"OldFile{i}.cs"), $"public class OldClass{i} {{ public void Work{i}() {{}} }}");
+            }
+            await File.WriteAllTextAsync(Path.Combine(wsB, "NewTarget.cs"), "public class NewTarget { public void Execute() {} }");
+
+            using var firstEmbedStarted = new SemaphoreSlim(0, 1);
+            using var handler = new StubHttpMessageHandler(async (req, ct) =>
+            {
+                string url = req.RequestUri?.ToString() ?? "";
+                if (url.EndsWith("/v1/models", StringComparison.Ordinal))
+                {
+                    return JsonResponse("""{"data":[{"id":"embeddinggemma"}]}""");
+                }
+                if (url.EndsWith("/v1/embeddings", StringComparison.Ordinal))
+                {
+                    firstEmbedStarted.Release();
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                    return JsonResponse(BuildEmbeddingsJson(MakeTopicVector(768, 0)));
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+            using var httpClient = new HttpClient(handler);
+
+            using var graph = new GlacierWorkspaceGraphService(wsA, new WorkspaceRagOptions
+            {
+                HttpClient = httpClient,
+                NpuCandidates = [("http://127.0.0.1:52625", NpuSidecarRuntime.FastFlowLM)],
+                ProbeCacheTtl = TimeSpan.Zero
+            });
+
+            Task<int> indexTask = graph.IndexWorkspaceSemanticAsync();
+            await firstEmbedStarted.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Switch workspace while wsA indexing is blocked in embedding HTTP call
+            graph.SetWorkspaceRoot(wsB);
+            await indexTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            await graph.IngestFileContentAsync(Path.Combine(wsB, "NewTarget.cs"), "public class NewTarget { public void Execute() {} }");
+            var hits = await graph.SearchSemanticAsync("OldClass0", topK: 5);
+            Assert.DoesNotContain(hits, h => h.RelativePath.StartsWith("OldFile", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(wsA, recursive: true); } catch { }
+            try { Directory.Delete(wsB, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CSharpLexer_HandlesInterpolatedStringsRawStringsArrayReturnsAndRefStructs()
+    {
+        string code = """""
+            namespace Demo.EdgeCases;
+
+            public readonly ref struct SpanSlice
+            {
+                public byte[] ToArray()
+                {
+                    var s = $"nested={Format("ok")}";
+                    var raw = """"hello ""world""!"""";
+                    return [];
+                }
+
+                public class PrimaryCtor(int x) : BaseRunner(x)
+                {
+                    public record InnerPoint(int X, int Y);
+                    public string[] GetItems() => [];
+                }
+            }
+            """"";
+
+        var symbols = CSharpSymbolExtractor.Extract(code.AsSpan());
+
+        Assert.Contains("Demo.EdgeCases", symbols.Namespaces);
+        Assert.Contains(symbols.Types, t => t.Name == "SpanSlice" && t.Kind == "struct");
+        var primary = symbols.Types.FirstOrDefault(t => t.Name == "PrimaryCtor" && t.Kind == "class");
+        Assert.NotNull(primary);
+        Assert.Contains("BaseRunner", primary.BaseTypes);
+
+        Assert.Contains(symbols.Methods, m => m.Name == "ToArray");
+        Assert.Contains(symbols.Methods, m => m.Name == "GetItems");
+        Assert.DoesNotContain(symbols.Methods, m => m.Name == "InnerPoint");
+    }
+
+    [Fact]
+    public async Task DocTreePreviewService_LoadFileAsync_CapsLargeFiles_RejectsBinary_AndResolvesWorkspaceImage()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_doctree_").FullName;
+        try
+        {
+            string assetsDir = Path.Combine(tempWs, "assets");
+            Directory.CreateDirectory(assetsDir);
+            string pngPath = Path.Combine(assetsDir, "logo.png");
+            // 1x1 PNG header bytes
+            await File.WriteAllBytesAsync(pngPath, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+            string mdPath = Path.Combine(tempWs, "README.md");
+            await File.WriteAllTextAsync(mdPath, "# Demo\n![Logo](assets/logo.png)\n");
+
+            string binPath = Path.Combine(tempWs, "data.bin");
+            await File.WriteAllBytesAsync(binPath, [0x01, 0x02, 0x00, 0x03]);
+
+            string largePath = Path.Combine(tempWs, "huge.md");
+            await File.WriteAllTextAsync(largePath, new string('x', GlacierDocTreePreviewService.MaxPreviewBytes + 1024));
+
+            var preview = new GlacierDocTreePreviewService(tempWs);
+            await preview.LoadFileAsync(mdPath);
+            Assert.Contains("data:image/png;base64,", preview.ActiveDocument.FormattedHtml);
+            Assert.True(preview.TryResolveWorkspaceImageDataUri("assets/logo.png", out string uri));
+            Assert.StartsWith("data:image/png;base64,", uri);
+            Assert.False(preview.TryResolveWorkspaceImageDataUri("../outside.png", out _));
+
+            await preview.LoadFileAsync(binPath);
+            Assert.Contains("Binary file preview suppressed", preview.ActiveDocument.RawContent);
+
+            await preview.LoadFileAsync(largePath);
+            Assert.Contains("Preview truncated", preview.ActiveDocument.RawContent);
+        }
+        finally
+        {
+            try { Directory.Delete(tempWs, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ConsoleService_ConfinesAgentCd_AndDrainsFastCommandOutput()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_console_").FullName;
+        try
+        {
+            using var console = new GlacierConsoleService(tempWs);
+
+            var (cdCode, cdOut) = await console.ExecuteCommandAsync("cd ..", source: "AGENT");
+            Assert.Equal(1, cdCode);
+            Assert.Contains("outside workspace root", cdOut);
+
+            var (echoCode, echoOut) = await console.ExecuteCommandAsync("echo glacier-drain-ok", source: "AGENT");
+            Assert.Equal(0, echoCode);
+            Assert.Contains("glacier-drain-ok", echoOut);
+        }
+        finally
+        {
+            try { Directory.Delete(tempWs, recursive: true); } catch { }
+        }
     }
 }

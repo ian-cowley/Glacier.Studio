@@ -1,0 +1,75 @@
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+
+<div class="gs-settings-section gs-settings-stack">
+    <div>
+        <div class="gs-settings-section-title">General &amp; Appearance</div>
+        <div class="gs-settings-section-desc">Configure desktop theme, typography scale, UI zoom, and default turn card behavior.</div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between" style="gap: 12px;">
+            <div>
+                <div style="font-weight: 600; font-size: 0.84rem; color: var(--text-primary);">Appearance &amp; UI Zoom</div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Scale interface font and layout size (75% - 175%).</div>
+            </div>
+            <div class="gs-zoom-controls">
+                <button type="button" class="gs-zoom-btn" @onclick="() => StudioState.ZoomOut()" title="Zoom Out">-</button>
+                <button type="button" class="gs-zoom-value" @onclick="() => StudioState.ResetZoom()" title="Reset to 100%">@(StudioState.UiZoomPercent)%</button>
+                <button type="button" class="gs-zoom-btn" @onclick="() => StudioState.ZoomIn()" title="Zoom In">+</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="gs-modal-form-grid" style="margin-bottom: 0;">
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsThemeSelect">THEME</label>
+            <select id="gsThemeSelect" class="gs-select" @bind="StudioState.Theme">
+                <option value="dark">Matte Dark (Default)</option>
+                <option value="light">Light Crisp</option>
+                <option value="system">System Preference</option>
+            </select>
+        </div>
+
+        <div class="gs-form-group">
+            <label class="gs-form-label" for="gsFontSizeSelect">BASE FONT SIZE</label>
+            <select id="gsFontSizeSelect" class="gs-select" @bind="StudioState.FontSizePx">
+                <option value="12">12 px (Compact)</option>
+                <option value="13">13 px</option>
+                <option value="14">14 px (Default)</option>
+                <option value="15">15 px</option>
+                <option value="16">16 px (Large)</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Expand Reasoning (&lt;think&gt;) by Default</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">Automatically show model thought blocks on completed turns.</div>
+            </div>
+            <input type="checkbox" @bind="StudioState.ShowThinkingByDefault" style="width: 16px; height: 16px; cursor: pointer;" />
+        </div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Auto-Expand Tool Call Cards</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">Show arguments and tool outputs expanded inline without clicking.</div>
+            </div>
+            <input type="checkbox" @bind="StudioState.AutoExpandToolCards" style="width: 16px; height: 16px; cursor: pointer;" />
+        </div>
+    </div>
+
+    <div class="gs-setting-card" style="line-height: 1.7; font-size: 0.78rem; color: var(--text-secondary);">
+        <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary); margin-bottom: 4px;">About Glacier Studio</div>
+        <ul style="padding-left: 18px; margin: 0;">
+            <li><strong>Decision Engine</strong>: Glacier.Clavier System-1 intent routing &amp; step supervision</li>
+            <li><strong>Knowledge Graph</strong>: Glacier.Graph in-process workspace AST symbol &amp; RAG index</li>
+            <li><strong>Document AST</strong>: Glacier.DocTree zero-copy Span parser</li>
+            <li><strong>Inference</strong>: Glacier.Inference &amp; Glacier.Cluster bare-metal / NPU orchestration</li>
+        </ul>
+    </div>
+</div>

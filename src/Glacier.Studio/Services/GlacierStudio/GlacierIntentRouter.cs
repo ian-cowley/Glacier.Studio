@@ -63,6 +63,7 @@ public static class GlacierIntentRouter
         hiddenDim: 256,
         numActions: s_archetypeNames.Length,
         temperature: 0.85f);
+    private static readonly object s_clavierLock = new();
 
     private static readonly string[] s_allCoreTools =
     [
@@ -102,18 +103,25 @@ public static class GlacierIntentRouter
         string trimmed = prompt.Trim();
 
         // 1. Execute Clavier System-1 Forward Passes (Choice, Noul, Score)
-        var clavierChoice = s_clavier.DecideWithDistribution(trimmed.AsSpan(), s_archetypeNames);
-        var clavierNoulTool = s_clavier.VerifyWithDetails(
-            trimmed.AsSpan(),
-            "Request inspects, modifies, searches, builds, or runs commands on workspace files or the local system".AsSpan());
-        var clavierNoulMutate = s_clavier.VerifyWithDetails(
-            trimmed.AsSpan(),
-            "Request modifies, creates, or refactors source code files".AsSpan());
-        var clavierScore = s_clavier.ScoreWithDetails(
-            trimmed.AsSpan(),
-            "Multi-step software engineering complexity".AsSpan(),
-            min: 1.0f,
-            max: 10.0f);
+        ClavierDecisionResult clavierChoice;
+        ClavierNoulResult clavierNoulTool;
+        ClavierNoulResult clavierNoulMutate;
+        ClavierScoreResult clavierScore;
+        lock (s_clavierLock)
+        {
+            clavierChoice = s_clavier.DecideWithDistribution(trimmed.AsSpan(), s_archetypeNames);
+            clavierNoulTool = s_clavier.VerifyWithDetails(
+                trimmed.AsSpan(),
+                "Request inspects, modifies, searches, builds, or runs commands on workspace files or the local system".AsSpan());
+            clavierNoulMutate = s_clavier.VerifyWithDetails(
+                trimmed.AsSpan(),
+                "Request modifies, creates, or refactors source code files".AsSpan());
+            clavierScore = s_clavier.ScoreWithDetails(
+                trimmed.AsSpan(),
+                "Multi-step software engineering complexity".AsSpan(),
+                min: 1.0f,
+                max: 10.0f);
+        }
 
         // 2. Identify Workspace Target (Project, File, or Symbol)
         string target = ExtractTarget(trimmed, workspaceRoot);
@@ -213,7 +221,11 @@ public static class GlacierIntentRouter
     {
         if (string.IsNullOrWhiteSpace(toolResult)) return null;
 
-        var noulError = s_clavier.Verify(toolResult.AsSpan(), "Tool execution failed with an error or missing file".AsSpan());
+        ClavierNoul noulError;
+        lock (s_clavierLock)
+        {
+            noulError = s_clavier.Verify(toolResult.AsSpan(), "Tool execution failed with an error or missing file".AsSpan());
+        }
         bool isError = toolResult.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) ||
                        toolResult.Contains("Exit Code: 1", StringComparison.OrdinalIgnoreCase) ||
                        toolResult.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
@@ -318,13 +330,18 @@ public static class GlacierIntentRouter
                 : memory.ListedDirectories.Keys.First();
 
             var candidate = entries.FirstOrDefault(e =>
-                e.EndsWith("README.md", StringComparison.OrdinalIgnoreCase) ||
-                e.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
-                (e.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !e.Contains("AssemblyInfo")));
+                !e.EndsWith("/", StringComparison.Ordinal) &&
+                (e.EndsWith("README.md", StringComparison.OrdinalIgnoreCase) ||
+                 e.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                 (e.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !e.Contains("AssemblyInfo", StringComparison.OrdinalIgnoreCase))));
 
             if (!string.IsNullOrEmpty(candidate))
             {
-                string cleanFile = candidate.Replace("[FILE] ", "").Trim();
+                string cleanFile = candidate.Trim();
+                if (cleanFile.StartsWith("[FILE] ", StringComparison.Ordinal))
+                {
+                    cleanFile = cleanFile.Substring("[FILE] ".Length).Trim();
+                }
                 string fullRel = dirKey == "Workspace" ? cleanFile : $"{dirKey}/{cleanFile}";
                 if (!memory.InspectedFiles.ContainsKey(fullRel))
                 {
@@ -353,10 +370,20 @@ public static class GlacierIntentRouter
         ClavierDecisionResult clavierChoice)
     {
         string pLower = prompt.ToLowerInvariant();
-        if (pLower.Contains("news") || pLower.Contains("http://") || pLower.Contains("https://") ||
-            pLower.Contains("google news") || pLower.Contains("search web") || pLower.Contains("browse") ||
-            pLower.Contains("latest headlines") || pLower.Contains("current events") || pLower.Contains("read url") ||
-            pLower.Contains("website") || pLower.Contains("article"))
+        bool hasExplicitUrl = pLower.Contains("http://") || pLower.Contains("https://") || pLower.Contains("news.google.com");
+        bool hasExplicitWebPhrase =
+            pLower.Contains("google news") ||
+            pLower.Contains("search web") ||
+            pLower.Contains("search the web") ||
+            pLower.Contains("browse the web") ||
+            pLower.Contains("latest headlines") ||
+            pLower.Contains("latest news") ||
+            pLower.Contains("current events") ||
+            pLower.Contains("read url") ||
+            pLower.Contains("fetch url") ||
+            pLower.Contains("fetch webpage");
+
+        if (hasExplicitUrl || (hasExplicitWebPhrase && extractedTarget == "Workspace"))
         {
             return (DeveloperIntentArchetype.WebResearchAndNews, 0.96f);
         }
@@ -375,7 +402,11 @@ public static class GlacierIntentRouter
 
         foreach (var (candidate, prototype) in s_archetypePrototypes)
         {
-            var score = s_clavier.Score(prompt.AsSpan(), prototype.AsSpan(), min: 0.0f, max: 1.0f);
+            ClavierScore score;
+            lock (s_clavierLock)
+            {
+                score = s_clavier.Score(prompt.AsSpan(), prototype.AsSpan(), min: 0.0f, max: 1.0f);
+            }
             float tokenOverlap = ComputeSemanticTokenOverlap(prompt, prototype);
             float combined = (score.Value * 0.45f) + (tokenOverlap * 0.55f);
 

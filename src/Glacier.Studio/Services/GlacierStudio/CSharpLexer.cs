@@ -169,7 +169,9 @@ internal ref struct CSharpLexer
         // 6. Normal / interpolated string literals ("..." or $"...")
         if (c == '"' || (c == '$' && _index + 1 < _text.Length && _text[_index + 1] == '"'))
         {
-            _index += c == '$' ? 2 : 1;
+            bool isInterpolated = c == '$';
+            _index += isInterpolated ? 2 : 1;
+            int interpDepth = 0;
             bool escaped = false;
             while (_index < _text.Length)
             {
@@ -178,10 +180,51 @@ internal ref struct CSharpLexer
                 {
                     _line++;
                     escaped = false;
+                    _index++;
+                    continue;
                 }
-                else if (sc == '\\' && !escaped)
+
+                if (interpDepth > 0)
+                {
+                    if (sc == '"')
+                    {
+                        SkipSimpleQuotedLiteral('"');
+                        continue;
+                    }
+                    if (sc == '\'')
+                    {
+                        SkipSimpleQuotedLiteral('\'');
+                        continue;
+                    }
+                    if (sc == '{')
+                    {
+                        interpDepth++;
+                    }
+                    else if (sc == '}')
+                    {
+                        interpDepth--;
+                    }
+                    _index++;
+                    continue;
+                }
+
+                if (sc == '\\' && !escaped)
                 {
                     escaped = true;
+                }
+                else if (isInterpolated && !escaped && sc == '{')
+                {
+                    if (_index + 1 < _text.Length && _text[_index + 1] == '{')
+                    {
+                        _index += 2;
+                        continue;
+                    }
+                    interpDepth++;
+                }
+                else if (isInterpolated && !escaped && sc == '}' && _index + 1 < _text.Length && _text[_index + 1] == '}')
+                {
+                    _index += 2;
+                    continue;
                 }
                 else if (sc == '"' && !escaped)
                 {
@@ -290,12 +333,48 @@ internal ref struct CSharpLexer
         return false;
     }
 
+    private void SkipSimpleQuotedLiteral(char quote)
+    {
+        _index++; // opening quote
+        bool escaped = false;
+        while (_index < _text.Length)
+        {
+            char sc = _text[_index];
+            if (sc == '\n')
+            {
+                _line++;
+                escaped = false;
+                if (quote == '\'')
+                {
+                    _index++;
+                    break;
+                }
+            }
+            else if (sc == '\\' && !escaped)
+            {
+                escaped = true;
+            }
+            else if (sc == quote && !escaped)
+            {
+                _index++;
+                break;
+            }
+            else
+            {
+                escaped = false;
+            }
+            _index++;
+        }
+    }
+
     private bool TryScanRawString(out int endIndex)
     {
         int p = _index;
+        int dollarCount = 0;
         while (p < _text.Length && _text[p] == '$')
         {
             p++;
+            dollarCount++;
         }
 
         int openQuotes = 0;
@@ -311,16 +390,52 @@ internal ref struct CSharpLexer
         }
 
         int scan = p + openQuotes;
+        int interpBraceDepth = 0;
         while (scan < _text.Length)
         {
-            if (_text[scan] == '\n')
+            char sc = _text[scan];
+            if (sc == '\n')
             {
                 _line++;
                 scan++;
                 continue;
             }
 
-            if (_text[scan] == '"')
+            if (dollarCount > 0)
+            {
+                if (interpBraceDepth > 0)
+                {
+                    if (sc == '"' || sc == '\'')
+                    {
+                        _index = scan;
+                        SkipSimpleQuotedLiteral(sc);
+                        scan = _index;
+                        continue;
+                    }
+                    if (sc == '{') interpBraceDepth++;
+                    else if (sc == '}') interpBraceDepth--;
+                    scan++;
+                    continue;
+                }
+
+                if (sc == '{')
+                {
+                    int braceRun = 0;
+                    while (scan + braceRun < _text.Length && _text[scan + braceRun] == '{')
+                    {
+                        braceRun++;
+                    }
+                    // In C# raw interpolated strings, 2*dollarCount braces escape; exact dollarCount (or odd remainder >= dollarCount) enters interpolation.
+                    if (braceRun >= dollarCount && (braceRun % (2 * dollarCount)) >= dollarCount)
+                    {
+                        interpBraceDepth++;
+                    }
+                    scan += braceRun;
+                    continue;
+                }
+            }
+
+            if (sc == '"')
             {
                 int run = 0;
                 while (scan + run < _text.Length && _text[scan + run] == '"')
@@ -329,7 +444,8 @@ internal ref struct CSharpLexer
                 }
                 if (run >= openQuotes)
                 {
-                    endIndex = scan + openQuotes;
+                    // Consume entire closing quote run so excess quotes don't start an unclosed literal
+                    endIndex = scan + run;
                     return true;
                 }
                 scan += run;
@@ -381,6 +497,7 @@ internal static class CSharpSymbolExtractor
         int braceDepth = 0;
         int parenDepth = 0;
         int bracketDepth = 0;
+        bool bracketStartedAtStmt = false;
         int stmtStartIdx = 0;
         var typeScopeDepths = new Stack<int>();
 
@@ -394,15 +511,20 @@ internal static class CSharpSymbolExtractor
                 char ch = text[0];
                 if (ch == '[')
                 {
+                    if (bracketDepth == 0 && parenDepth == 0 && i == stmtStartIdx)
+                    {
+                        bracketStartedAtStmt = true;
+                    }
                     bracketDepth++;
                     continue;
                 }
                 if (ch == ']')
                 {
                     if (bracketDepth > 0) bracketDepth--;
-                    if (bracketDepth == 0 && parenDepth == 0)
+                    if (bracketDepth == 0 && parenDepth == 0 && bracketStartedAtStmt)
                     {
                         stmtStartIdx = i + 1;
+                        bracketStartedAtStmt = false;
                     }
                     continue;
                 }
@@ -489,12 +611,17 @@ internal static class CSharpSymbolExtractor
                     string typeName = BuildTypeNameWithGenerics(source, tokens, nameIdx, out int afterNameIdx);
                     int lineNum = tokens[i].Line;
 
-                    // Scan until '{' or ';' for primary constructor params (records/classes) and ': Base1, Base2'
+                    // Scan until '{' or ';' for primary constructor params (records/classes/structs) and ': Base1, Base2'
                     int scan = afterNameIdx;
                     string? recordParams = null;
-                    if (kind == "record" && scan < tokens.Count && IsPunctuation(source, tokens[scan], '('))
+                    if ((kind == "record" || kind == "class" || kind == "struct") &&
+                        scan < tokens.Count && IsPunctuation(source, tokens[scan], '('))
                     {
-                        recordParams = ExtractBalancedContent(source, tokens, scan, '(', ')', out int afterParen);
+                        string? extractedParams = ExtractBalancedContent(source, tokens, scan, '(', ')', out int afterParen);
+                        if (kind == "record")
+                        {
+                            recordParams = extractedParams;
+                        }
                         scan = afterParen;
                     }
 
@@ -581,7 +708,7 @@ internal static class CSharpSymbolExtractor
                 {
                     hasAccessModifier = true;
                 }
-                else if (kw.SequenceEqual("new") || kw.SequenceEqual("return") || kw.SequenceEqual("throw") ||
+                else if (IsTypeKeyword(kw) || kw.SequenceEqual("new") || kw.SequenceEqual("return") || kw.SequenceEqual("throw") ||
                          kw.SequenceEqual("if") || kw.SequenceEqual("for") || kw.SequenceEqual("while") ||
                          kw.SequenceEqual("switch") || kw.SequenceEqual("using") || kw.SequenceEqual("catch"))
                 {
@@ -615,7 +742,8 @@ internal static class CSharpSymbolExtractor
                 (s.SequenceEqual("public") || s.SequenceEqual("internal") || s.SequenceEqual("private") ||
                  s.SequenceEqual("protected") || s.SequenceEqual("file") || s.SequenceEqual("static") ||
                  s.SequenceEqual("sealed") || s.SequenceEqual("abstract") || s.SequenceEqual("partial") ||
-                 s.SequenceEqual("readonly") || s.SequenceEqual("unsafe") || s.SequenceEqual("new")))
+                 s.SequenceEqual("readonly") || s.SequenceEqual("unsafe") || s.SequenceEqual("new") ||
+                 s.SequenceEqual("ref")))
             {
                 continue;
             }

@@ -1,0 +1,94 @@
+@using System.IO
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierWorkspaceGraphService GraphService
+
+<div class="gs-mcp-tab">
+    <div class="d-flex align-items-center justify-content-between" style="margin-bottom: 4px; gap: 8px;">
+        <div class="d-flex align-items-center gap-2">
+            <span style="font-size: 0.82rem; font-weight: 600; color: var(--text-primary);">
+                Workspace Knowledge Graph
+            </span>
+            @if (GraphService.IsIndexing)
+            {
+                <span class="gs-indexing-pill">Indexing...</span>
+            }
+        </div>
+        <span class="gs-outline-badge">@GraphService.NodeCount nodes · @GraphService.EdgeCount edges · @GraphService.SemanticChunkCount chunks · @GraphService.EmbeddingModeLabel</span>
+    </div>
+
+    <div class="gs-console-cmd-row" style="margin-bottom: 8px;">
+        <input class="gs-console-input"
+               placeholder="Filter project or symbol..."
+               aria-label="Filter knowledge graph"
+               value="@_graphQueryInput"
+               @oninput="OnQueryInputAsync" />
+    </div>
+
+    <div class="gs-quick-commands" style="margin-bottom: 10px;">
+        @foreach (var chip in GetQuickGraphChips())
+        {
+            <span class="gs-quick-cmd"
+                  role="button"
+                  tabindex="0"
+                  @onclick="() => SelectChipAsync(chip)"
+                  @onkeydown="(e) => HandleChipKeyDownAsync(e, chip)">
+                @chip
+            </span>
+        }
+    </div>
+
+    <div class="gs-doc-viewer formatted" style="padding: 12px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-base); overflow-y: auto; flex: 1;">
+        @((MarkupString)GlacierMarkdownRenderer.Render(_renderedSummary))
+    </div>
+</div>
+
+@code {
+    private string _graphQueryInput = "Workspace";
+    private string _renderedSummary = "";
+    private int _lastNodeCount = -1;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (_lastNodeCount != GraphService.NodeCount || string.IsNullOrEmpty(_renderedSummary))
+        {
+            await RefreshSummaryAsync();
+        }
+    }
+
+    private async Task OnQueryInputAsync(ChangeEventArgs e)
+    {
+        _graphQueryInput = e.Value?.ToString() ?? "";
+        await RefreshSummaryAsync();
+    }
+
+    private async Task SelectChipAsync(string chip)
+    {
+        _graphQueryInput = chip;
+        await RefreshSummaryAsync();
+    }
+
+    private async Task RefreshSummaryAsync()
+    {
+        string target = string.IsNullOrWhiteSpace(_graphQueryInput) ? "Workspace" : _graphQueryInput;
+        _lastNodeCount = GraphService.NodeCount;
+        _renderedSummary = await GraphService.QueryNeighborhoodSummaryAsync(target);
+    }
+
+    private Task HandleChipKeyDownAsync(KeyboardEventArgs e, string chip)
+        => e.Key is "Enter" or " " ? SelectChipAsync(chip) : Task.CompletedTask;
+
+    private IReadOnlyList<string> GetQuickGraphChips()
+    {
+        var chips = new List<string> { "Workspace" };
+        foreach (var proj in StudioState.Projects.Take(4))
+        {
+            string name = Path.GetFileName(proj.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.IsNullOrWhiteSpace(name) && !chips.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                chips.Add(name);
+            }
+        }
+        return chips;
+    }
+}

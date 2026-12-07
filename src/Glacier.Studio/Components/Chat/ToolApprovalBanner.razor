@@ -1,0 +1,42 @@
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+
+@if (StudioState.PendingApproval is { } approval)
+{
+    <div class="gs-approval-banner" role="alertdialog" aria-label="Tool Execution Approval Required">
+        <div class="gs-approval-header">
+            <div class="gs-approval-title">
+                <span>⚠</span>
+                <span>Approve @(approval.IsDestructive ? "Destructive " : "")Tool: <code>@approval.ToolName</code></span>
+            </div>
+            <span class="gs-slash-category-tag">Gate</span>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(approval.ArgumentsSummary))
+        {
+            <pre class="gs-approval-summary">@approval.ArgumentsSummary</pre>
+        }
+
+        @if (!string.IsNullOrWhiteSpace(approval.DiffPreview))
+        {
+            <pre class="gs-approval-summary">@approval.DiffPreview</pre>
+        }
+
+        <div class="gs-approval-actions">
+            <button type="button"
+                    class="gs-btn-deny"
+                    @onclick="() => StudioState.ResolveToolApproval(false)">
+                Deny
+            </button>
+            <button type="button"
+                    class="gs-btn-approve"
+                    @onclick="() => StudioState.ResolveToolApproval(true)">
+                Approve &amp; Run
+            </button>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+}

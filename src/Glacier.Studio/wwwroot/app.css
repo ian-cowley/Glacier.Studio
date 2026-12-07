@@ -18,6 +18,25 @@
     --status-ok: #10b981;
     --status-warn: #d97706;
     --status-err: #ef4444;
+    --studio-font-size: 14px;
+}
+
+[data-theme="light"] {
+    --bg-base: #f8fafc;
+    --bg-panel: #f1f5f9;
+    --bg-elevated: #ffffff;
+    --bg-interactive: #e2e8f0;
+    --bg-hover: #cbd5e1;
+    --bg-code: #f1f5f9;
+    --border-subtle: #cbd5e1;
+    --border-default: #94a3b8;
+    --border-focus: #2563eb;
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    --text-muted: #64748b;
+    --accent-primary: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-text: #1d4ed8;
 }
 
 * {
@@ -32,10 +51,20 @@ html, body {
     background-color: var(--bg-base);
     color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
+    font-size: var(--studio-font-size, 14px);
     -webkit-font-smoothing: antialiased;
     overflow: hidden;
     user-select: text;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 1px;
 }
 
 ::-webkit-scrollbar {
@@ -100,8 +129,9 @@ input, textarea, select, button {
 /* Main Workspace Container */
 .gs-container {
     display: flex;
-    height: 100vh;
-    width: 100vw;
+    zoom: var(--gs-zoom, 1);
+    height: calc(100vh / var(--gs-zoom, 1));
+    width: calc(100vw / var(--gs-zoom, 1));
     background-color: var(--bg-base);
     color: var(--text-primary);
     overflow: hidden;
@@ -115,8 +145,8 @@ input, textarea, select, button {
    1. LEFT SIDEBAR
    ============================================================================ */
 .gs-sidebar {
-    width: 260px;
-    min-width: 260px;
+    width: 248px;
+    min-width: 220px;
     max-width: 260px;
     background-color: var(--bg-panel);
     border-right: 1px solid var(--border-subtle);
@@ -124,6 +154,11 @@ input, textarea, select, button {
     flex-direction: column;
     height: 100%;
     z-index: 10;
+    transition: width 0.15s ease;
+}
+
+.gs-sidebar.collapsed {
+    display: none;
 }
 
 .gs-brand {
@@ -417,17 +452,18 @@ input, textarea, select, button {
     height: 100%;
     background-color: var(--bg-base);
     border-right: 1px solid var(--border-subtle);
-    min-width: 420px;
+    min-width: 360px;
     overflow: hidden;
 }
 
 .gs-chat-header {
     height: 48px;
     min-height: 48px;
-    padding: 0 20px;
+    padding: 0 16px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
     border-bottom: 1px solid var(--border-subtle);
     background-color: var(--bg-panel);
 }
@@ -435,7 +471,9 @@ input, textarea, select, button {
 .gs-chat-header-left {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
 }
 
@@ -446,6 +484,8 @@ input, textarea, select, button {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 130px;
+    flex: 0 1 auto;
 }
 
 .gs-status-badge {
@@ -1018,8 +1058,8 @@ input, textarea, select, button {
    3. RIGHT AUXILIARY PANEL
    ============================================================================ */
 .gs-aux-panel {
-    width: 480px;
-    min-width: 400px;
+    width: 440px;
+    min-width: 340px;
     max-width: 680px;
     background-color: var(--bg-panel);
     display: flex;
@@ -1129,8 +1169,8 @@ input, textarea, select, button {
 }
 
 .gs-doc-outline {
-    width: 165px;
-    min-width: 165px;
+    width: 150px;
+    min-width: 135px;
     border-right: 1px solid var(--border-subtle);
     background-color: var(--bg-panel);
     overflow-y: auto;
@@ -1201,7 +1241,9 @@ input, textarea, select, button {
 
 .gs-doc-viewer-container {
     flex: 1;
+    min-width: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     background-color: var(--bg-base);
     padding: 14px 16px;
 }
@@ -1687,11 +1729,35 @@ input, textarea, select, button {
 }
 
 .gs-md-img {
-    max-height: 20px;
+    max-height: 22px;
     vertical-align: middle;
     display: inline-block;
     margin: 2px 4px;
     border-radius: 3px;
+}
+
+.gs-doc-viewer .gs-md-img:not([src*="shields.io"]):not([src*="badge"]),
+.gs-doc-viewer .gs-md-img[src^="data:image"] {
+    max-width: 100% !important;
+    max-height: 320px !important;
+    height: auto !important;
+    display: block !important;
+    margin: 10px 0 !important;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+}
+
+.gs-md-img-missing {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    margin: 6px 0;
+    border-radius: 5px;
+    background-color: var(--bg-elevated);
+    border: 1px dashed var(--border-default);
+    color: var(--text-muted);
+    font-size: 0.72rem;
 }
 
 /* ============================================================================
@@ -1699,10 +1765,9 @@ input, textarea, select, button {
    ============================================================================ */
 .gs-modal-backdrop {
     position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     background: rgba(0, 0, 0, 0.72);
     backdrop-filter: blur(4px);
     z-index: 2500;
@@ -1712,10 +1777,10 @@ input, textarea, select, button {
 }
 
 .gs-modal-card {
-    width: 820px;
-    height: 580px;
-    max-width: 92vw;
-    max-height: 88vh;
+    width: 880px;
+    height: 620px;
+    max-width: 94vw;
+    max-height: 90vh;
     background-color: var(--bg-panel);
     border: 1px solid var(--border-default);
     border-radius: 8px;
@@ -2438,4 +2503,422 @@ input, textarea, select, button {
 
 .gs-zoom-btn:hover, .gs-zoom-value:hover {
     background-color: var(--bg-hover);
+}
+
+
+/* ============================================================================
+   7. MODULAR COCKPIT, SETTINGS TABS, COMMAND PALETTE & TOOL APPROVAL
+   ============================================================================ */
+.gs-header-model-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    font-size: 0.71rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex: 0 2 auto;
+    min-width: 0;
+    max-width: 155px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.gs-header-model-pill:hover {
+    border-color: var(--border-default);
+    color: var(--text-primary);
+}
+
+.gs-header-icon-btn {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-size: 0.72rem;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.gs-header-icon-btn:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.gs-kbd-hint {
+    font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 0.62rem;
+    color: var(--text-muted);
+    background-color: var(--bg-base);
+    border: 1px solid var(--border-subtle);
+    border-radius: 3px;
+    padding: 0 4px;
+}
+
+/* Clean Right Drawer System Cockpit (< 1 screen) */
+.gs-cockpit-tab {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.gs-cockpit-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.gs-cockpit-card {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.gs-cockpit-card.online {
+    border-color: rgba(16, 185, 129, 0.35);
+}
+
+.gs-cockpit-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.gs-cockpit-card-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.gs-configure-link {
+    background: transparent;
+    border: none;
+    color: var(--accent-text);
+    font-size: 0.69rem;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 3px;
+}
+
+.gs-configure-link:hover {
+    background-color: rgba(59, 130, 246, 0.12);
+    text-decoration: underline;
+}
+
+.gs-hw-details {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.gs-hw-details summary {
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    user-select: none;
+}
+
+/* Inline Tool Approval & Diff Review Card */
+.gs-approval-banner {
+    margin: 0 24px 8px 24px;
+    background-color: rgba(217, 119, 6, 0.08);
+    border: 1px solid rgba(217, 119, 6, 0.45);
+    border-radius: 7px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.gs-approval-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.gs-approval-title {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #fbbf24;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.gs-approval-summary {
+    font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 0.72rem;
+    color: var(--text-primary);
+    background-color: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 6px 8px;
+    max-height: 150px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+}
+
+.gs-approval-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.gs-btn-approve {
+    background-color: var(--status-ok);
+    border: none;
+    color: #052e16;
+    font-weight: 600;
+    font-size: 0.74rem;
+    padding: 4px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.gs-btn-deny {
+    background-color: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #f87171;
+    font-weight: 500;
+    font-size: 0.74rem;
+    padding: 4px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+/* Inline Message Edit & Scroll-to-Bottom */
+.gs-msg-edit-box {
+    width: 100%;
+    min-width: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-focus);
+    border-radius: 6px;
+    padding: 8px;
+}
+
+.gs-msg-edit-textarea {
+    width: 100%;
+    min-height: 64px;
+    background-color: var(--bg-base);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    color: var(--text-primary);
+    padding: 6px 8px;
+    font-size: 0.82rem;
+    resize: vertical;
+}
+
+.gs-scroll-bottom-btn {
+    align-self: center;
+    margin-bottom: 6px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    border-radius: 14px;
+    padding: 3px 12px;
+    font-size: 0.71rem;
+    cursor: pointer;
+}
+
+.gs-scroll-bottom-btn:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+/* Command Palette Modal (Ctrl+K) */
+.gs-palette-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.58);
+    backdrop-filter: blur(2px);
+    z-index: 2600;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 12vh;
+}
+
+.gs-palette-card {
+    width: 560px;
+    max-width: 92vw;
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.gs-palette-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background-color: var(--bg-base);
+}
+
+.gs-palette-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-primary);
+    font-size: 0.86rem;
+}
+
+.gs-palette-list {
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.gs-palette-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 0.79rem;
+    color: var(--text-secondary);
+}
+
+.gs-palette-item:hover,
+.gs-palette-item.selected {
+    background-color: var(--bg-interactive);
+    color: var(--text-primary);
+}
+
+/* Settings Extensions: Remote Nodes & Key Vault */
+.gs-settings-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.gs-remote-node-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background-color: var(--bg-base);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+}
+
+.gs-key-status-pill {
+    font-size: 0.66rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-default);
+    background-color: var(--bg-base);
+    color: var(--text-secondary);
+}
+
+.gs-key-status-pill.ok {
+    color: var(--status-ok);
+    border-color: rgba(16, 185, 129, 0.35);
+    background-color: rgba(16, 185, 129, 0.08);
+}
+
+.gs-btn-danger-outline {
+    background: transparent;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #f87171;
+    border-radius: 4px;
+    padding: 4px 10px;
+    font-size: 0.72rem;
+    cursor: pointer;
+}
+
+.gs-btn-danger-outline:hover {
+    background-color: rgba(239, 68, 68, 0.14);
+}
+
+.gs-indexing-pill {
+    font-size: 0.65rem;
+    color: #fbbf24;
+    background-color: rgba(217, 119, 6, 0.12);
+    border: 1px solid rgba(217, 119, 6, 0.3);
+    padding: 1px 6px;
+    border-radius: 4px;
+    animation: pulse 1.2s infinite;
+}
+
+/* Responsive Compact Mode for 1080x720 min-size */
+@media (max-width: 1220px) {
+    .gs-sidebar {
+        width: 210px;
+        min-width: 190px;
+    }
+
+    .gs-aux-panel {
+        width: 380px;
+        min-width: 320px;
+    }
+
+    .gs-chat-header {
+        padding: 0 10px;
+        gap: 6px;
+    }
+
+    .gs-chat-header-title {
+        min-width: 90px;
+    }
+
+    .gs-header-model-pill {
+        max-width: 105px;
+    }
+
+    .gs-btn-export,
+    .gs-header-icon-btn {
+        padding: 3px 6px;
+        font-size: 0.68rem;
+    }
+
+    .gs-chat-messages {
+        padding: 16px 16px;
+    }
+
+    .gs-chat-input-bar {
+        padding: 10px 14px 12px 14px;
+    }
 }

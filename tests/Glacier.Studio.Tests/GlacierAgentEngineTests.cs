@@ -398,6 +398,240 @@ public class GlacierAgentEngineTests
         Assert.Contains("exceed", result, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task SlashCommand_Mcp_OpensSettingsModalMcpTab()
+    {
+        var (engine, state, _) = CreateTestEngine();
+        state.ActiveRightTab = "doc";
+
+        await engine.ProcessUserMessageAsync("/mcp");
+
+        Assert.True(state.IsSettingsModalOpen);
+        Assert.Equal("mcp", state.ActiveSettingsTab);
+        Assert.Equal("doc", state.ActiveRightTab);
+    }
+
+    [Fact]
+    public async Task WorkspaceSwitch_UpdatesAgentEngineToolBoundary()
+    {
+        string ws1 = Directory.CreateTempSubdirectory("glacier_ws1_").FullName;
+        string ws2 = Directory.CreateTempSubdirectory("glacier_ws2_").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(ws1, "one.txt"), "WS1_SECRET");
+            await File.WriteAllTextAsync(Path.Combine(ws2, "two.txt"), "WS2_CONTENT");
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"two.txt\"}}</tool_call>");
+            mockHttp.QueueResponse("<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"" + Path.Combine(ws1, "one.txt").Replace("\\", "\\\\") + "\"}}</tool_call>");
+            mockHttp.QueueResponse("Done");
+
+            var state = new GlacierStudioState(ws1);
+            Assert.True(state.SwitchProject(ws2));
+
+            using var graph = new GlacierWorkspaceGraphService(ws2, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                new GlacierConsoleService(ws2),
+                new GlacierDocTreePreviewService(ws2),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            await engine.ProcessUserMessageAsync("Read two.txt");
+
+            var toolMsgs = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Contains(toolMsgs, m => m.Content.Contains("WS2_CONTENT", StringComparison.Ordinal));
+            Assert.Contains(toolMsgs, m => m.IsError && m.Content.Contains("outside the workspace boundary", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(ws1, recursive: true); } catch { }
+            try { Directory.Delete(ws2, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task AgentEngine_RegenerateAndEditReplay_TruncatesAndReplaysCleanly()
+    {
+        var mockHttp = new CapturingMockHttpMessageHandler();
+        mockHttp.QueueResponse("First answer");
+        mockHttp.QueueResponse("Regenerated answer");
+        mockHttp.QueueResponse("Edited answer");
+
+        var (engine, state, _) = CreateTestEngine(mockHttp);
+        state.IsAgentMode = false;
+
+        await engine.ProcessUserMessageAsync("Original prompt");
+        var userMsg = state.ActiveSession.Messages.Last(m => m.Role == "user");
+        Assert.Equal("First answer", state.ActiveSession.Messages.Last().Content);
+
+        await engine.RegenerateLastResponseAsync();
+        Assert.Equal("Regenerated answer", state.ActiveSession.Messages.Last().Content);
+        Assert.Single(state.ActiveSession.Messages, m => m.Role == "user");
+
+        await engine.EditUserMessageAndReplayAsync(userMsg.Id, "Updated prompt");
+        Assert.Equal("Updated prompt", state.ActiveSession.Messages.Last(m => m.Role == "user").Content);
+        Assert.Equal("Edited answer", state.ActiveSession.Messages.Last().Content);
+    }
+
+    [Fact]
+    public async Task AgentEngine_SseMultiLineFraming_And_ErrorPayload_HandledCleanly()
+    {
+        var rawHandler = new RawSseMockHandler();
+        // Response 1: single JSON split across two SSE data: lines
+        rawHandler.QueueSse(
+            "data: {\"choices\":[{\"delta\":\n" +
+            "data: {\"content\":\"split-ok\"}}]}\n\n" +
+            "data: [DONE]\n\n");
+        // Response 2: SSE error object
+        rawHandler.QueueSse("data: {\"error\":{\"message\":\"context limit exceeded\"}}\n\n");
+
+        using var http = new HttpClient(rawHandler);
+        var state = new GlacierStudioState();
+        state.IsAgentMode = false;
+        using var engine = new GlacierAgentEngine(http, state, new GlacierConsoleService(), new GlacierDocTreePreviewService(), new GlacierMcpManager());
+
+        await engine.ProcessUserMessageAsync("Test multiline");
+        Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+        Assert.Equal("split-ok", state.ActiveSession.Messages.Last().Content);
+
+        await engine.ProcessUserMessageAsync("Test error chunk");
+        Assert.Equal(AgentExecutionStatus.Error, state.ExecutionStatus);
+        Assert.Contains("context limit exceeded", state.ActiveSession.Messages.Last().Content);
+    }
+
+    [Fact]
+    public async Task AgentEngine_ContextSlicing_NeverOrphansToolMessages()
+    {
+        var mockHttp = new CapturingMockHttpMessageHandler();
+        mockHttp.SetResponse("Final reply");
+
+        var (engine, state, _) = CreateTestEngine(mockHttp);
+        state.Provider = ModelServerProvider.LocalGlacierInference;
+        state.IsAgentMode = true;
+
+        var s = state.ActiveSession;
+        // Seed history such that last 6 messages would start inside a tool result if sliced blindly
+        for (int i = 0; i < 3; i++)
+        {
+            s.Messages.Add(new ChatMessage { Role = "user", Content = $"Turn {i}" });
+            string tcId = $"call_{i}";
+            s.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                Content = "",
+                ToolCalls = [new AgentToolCallRecord { Id = tcId, ToolName = "read_file", ArgumentsJson = "{\"path\":\"a.cs\"}" }]
+            });
+            s.Messages.Add(new ChatMessage { Role = "tool", ToolCallId = tcId, ToolName = "read_file", Content = "ok" });
+            s.Messages.Add(new ChatMessage { Role = "assistant", Content = $"Done {i}" });
+        }
+
+        await engine.ProcessUserMessageAsync("Next question");
+
+        using var doc = JsonDocument.Parse(mockHttp.CapturedRequests.Last().Content);
+        var msgs = doc.RootElement.GetProperty("messages").EnumerateArray().ToList();
+
+        // Every 'tool' message in the outgoing payload must be preceded by an 'assistant' with 'tool_calls'
+        bool hasActiveAssistantToolCalls = false;
+        foreach (var m in msgs)
+        {
+            string role = m.GetProperty("role").GetString() ?? "";
+            if (role == "assistant")
+            {
+                hasActiveAssistantToolCalls = m.TryGetProperty("tool_calls", out var tc) && tc.GetArrayLength() > 0;
+            }
+            else if (role == "tool")
+            {
+                Assert.True(hasActiveAssistantToolCalls, "Outgoing payload contained an orphaned tool message without a preceding assistant tool_calls.");
+            }
+            else
+            {
+                hasActiveAssistantToolCalls = false;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AgentEngine_ReasoningContentToolCall_IsNotExecuted()
+    {
+        var rawHandler = new RawSseMockHandler();
+        rawHandler.QueueSse(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Maybe <tool_call>{\\\"name\\\":\\\"list_directory\\\",\\\"arguments\\\":{\\\"path\\\":\\\"\\\"}}</tool_call> no need\"}}]}\n\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Direct answer without tools.\"}}]}\n\n" +
+            "data: [DONE]\n\n");
+
+        using var http = new HttpClient(rawHandler);
+        var state = new GlacierStudioState();
+        state.IsAgentMode = true;
+        using var engine = new GlacierAgentEngine(http, state, new GlacierConsoleService(), new GlacierDocTreePreviewService(), new GlacierMcpManager());
+
+        await engine.ProcessUserMessageAsync("Explain briefly");
+
+        Assert.DoesNotContain(state.ActiveSession.Messages, m => m.Role == "tool");
+        Assert.Equal("Direct answer without tools.", state.ActiveSession.Messages.Last().Content);
+    }
+
+    [Fact]
+    public async Task AgentEngine_DestructiveToolApproval_BlocksWhenRejected()
+    {
+        string tempWs = Directory.CreateTempSubdirectory("glacier_approve_").FullName;
+        try
+        {
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"secret.txt\", \"content\": \"blocked\"}}</tool_call>");
+            mockHttp.QueueResponse("Write was denied.");
+
+            var state = new GlacierStudioState(tempWs)
+            {
+                IsAgentMode = true,
+                RequireDestructiveApproval = true,
+                HasUiApprovalSubscriber = true
+            };
+            using var graph = new GlacierWorkspaceGraphService(tempWs, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, new GlacierConsoleService(tempWs), new GlacierDocTreePreviewService(tempWs), new GlacierMcpManager(), graphService: graph);
+
+            var runTask = engine.ProcessUserMessageAsync("Write secret.txt");
+            for (int i = 0; i < 40 && state.PendingApproval == null; i++)
+            {
+                await Task.Delay(20);
+            }
+            Assert.NotNull(state.PendingApproval);
+            Assert.Equal("write_file", state.PendingApproval!.ToolName);
+            state.ResolveToolApproval(false);
+
+            await runTask;
+            Assert.False(File.Exists(Path.Combine(tempWs, "secret.txt")));
+            Assert.Contains(state.ActiveSession.Messages, m => m.Role == "tool" && m.IsError && m.Content.Contains("denied", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(tempWs, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void IntentRouter_CodingPromptMentioningArticleOrWebsite_DoesNotTriggerWebResearch()
+    {
+        var intent = GlacierIntentRouter.Analyze("Refactor ArticleService.cs and fix website layout in app.css", "Workspace");
+        Assert.NotEqual(DeveloperIntentArchetype.WebResearchAndNews, intent.Archetype);
+    }
+
+    private sealed class RawSseMockHandler : HttpMessageHandler
+    {
+        private readonly Queue<string> _bodies = new();
+        public void QueueSse(string sse) => _bodies.Enqueue(sse);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = _bodies.Count > 0 ? _bodies.Dequeue() : "data: [DONE]\n\n";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "text/event-stream")
+            });
+        }
+    }
+
     private sealed class OversizedResponseHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

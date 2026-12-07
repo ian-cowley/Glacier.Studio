@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Hardware;
@@ -51,11 +52,19 @@ public sealed record NodeTelemetryRecord(
     DateTime Timestamp,
     string? ErrorMessage = null);
 
+public sealed record RemoteNodeHealthSnapshot(
+    string NodeId,
+    RuntimeHealthState State,
+    string ActiveModel,
+    long LatencyMs,
+    string StatusDetail,
+    DateTime CheckedUtc);
+
 public sealed class GlacierRuntimeLauncherService : IDisposable
 {
     /// <summary>Default standalone VRAM budget fallback (GB) when no discrete GPU is detected.</summary>
     public const double MaxStandaloneVramBudgetGb = 4.8;
-    public double StandaloneVramBudgetGb { get; set; } = DetectStandaloneVramBudgetGb();
+    public double StandaloneVramBudgetGb { get; set; } = MaxStandaloneVramBudgetGb;
 
     public static double DetectStandaloneVramBudgetGb(IReadOnlyList<DeviceInfo>? devices = null)
     {
@@ -81,11 +90,14 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     private readonly HttpClient _probeClient;
     private readonly bool _ownsProbeClient;
 
+    private readonly object _processLock = new();
+    private readonly object _modelsLock = new();
     private Process? _inferenceProcess;
     private Process? _distributedProcess;
 
     private readonly CancellationTokenSource _healthProbeCts = new();
     private Task? _healthProbeTask;
+    private readonly Dictionary<string, RemoteNodeHealthSnapshot> _remoteNodeStatuses = new(StringComparer.OrdinalIgnoreCase);
 
     // 1. Glacier.Inference (Single-Node Bare-Metal GPU Server)
     public int InferencePort { get; set; } = 5055;
@@ -120,18 +132,54 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     }
 
     // 1b. Sleep Memory (MoE Consolidation Daemon Telemetry)
-    public bool SleepEnabled { get; private set; }
-    public string SleepState { get; private set; } = "Unchecked";
-    public long SleepCompletedCycles { get; private set; }
-    public long SleepTotalDreamsConsolidated { get; private set; }
-    public int SleepPendingDreams { get; private set; }
-    public string SleepStatusDetail { get; private set; } = "Unchecked";
-    public bool IsTriggeringSleep { get; private set; }
+    private bool _sleepEnabled;
+    private string _sleepState = "Unchecked";
+    private long _sleepCompletedCycles;
+    private long _sleepTotalDreamsConsolidated;
+    private int _sleepPendingDreams;
+    private string _sleepStatusDetail = "Unchecked";
+    private bool _isTriggeringSleep;
+
+    public bool SleepEnabled
+    {
+        get { lock (_runtimeStateLock) return _sleepEnabled; }
+        private set { lock (_runtimeStateLock) _sleepEnabled = value; }
+    }
+    public string SleepState
+    {
+        get { lock (_runtimeStateLock) return _sleepState; }
+        private set { lock (_runtimeStateLock) _sleepState = value; }
+    }
+    public long SleepCompletedCycles
+    {
+        get { lock (_runtimeStateLock) return _sleepCompletedCycles; }
+        private set { lock (_runtimeStateLock) _sleepCompletedCycles = value; }
+    }
+    public long SleepTotalDreamsConsolidated
+    {
+        get { lock (_runtimeStateLock) return _sleepTotalDreamsConsolidated; }
+        private set { lock (_runtimeStateLock) _sleepTotalDreamsConsolidated = value; }
+    }
+    public int SleepPendingDreams
+    {
+        get { lock (_runtimeStateLock) return _sleepPendingDreams; }
+        private set { lock (_runtimeStateLock) _sleepPendingDreams = value; }
+    }
+    public string SleepStatusDetail
+    {
+        get { lock (_runtimeStateLock) return _sleepStatusDetail; }
+        private set { lock (_runtimeStateLock) _sleepStatusDetail = value; }
+    }
+    public bool IsTriggeringSleep
+    {
+        get { lock (_runtimeStateLock) return _isTriggeringSleep; }
+        private set { lock (_runtimeStateLock) _isTriggeringSleep = value; }
+    }
 
     // 2. Glacier.Cluster / Glacier.Serve (Multi-Node Cluster Coordinator / Worker)
     public string DistributedRole { get; set; } = "coordinator"; // "coordinator" or "worker"
-    public string DistributedStages { get; set; } = ""; // Local-first dual-GPU (RTX 4060 + Radeon 890M)
-    public string DistributedLayers { get; set; } = "20:28"; // 20 on Host RTX 4060 dGPU, 28 on Host Radeon 890M iGPU
+    public string DistributedStages { get; set; } = ""; // Local-first dual-GPU stages (comma-separated endpoints)
+    public string DistributedLayers { get; set; } = "auto"; // VRAM-weighted auto or explicit layer split e.g. "20:28"
     public int DistributedHostGpu { get; set; } = -1; // --host-gpu / --adapter (-1 = auto fastest VRAM)
     public string DistributedHttpHost { get; set; } = "0.0.0.0"; // --host
     public int DistributedHttpPort { get; set; } = 8080; // --http-port
@@ -172,7 +220,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     }
     private readonly List<ClusterStageStatusItem> _distributedClusterStages = new();
 
-    // 3. Remote Beast Cluster Node (RTX 3060 12GB - Glacier-Architect-Coder-14B-Q4_K_M)
+    // 3. Configurable Remote Cluster Node (default fallback for legacy single-node callers)
     public string BeastEndpointUrl { get; set; } = GlacierStudioState.ResolveDefaultClusterEndpointUrl();
     public string BeastDefaultModel { get; set; } = "Glacier-Architect-Coder-14B-Q4_K_M";
     public RuntimeHealthState BeastClusterState
@@ -216,19 +264,85 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     private volatile bool _isGpuBusyOverride;
     private int _disposed;
 
-    public RuntimeHealthState NpuSidecarState { get; private set; } = RuntimeHealthState.Offline;
-    public string NpuSidecarEndpointUrl { get; private set; } = "";
-    public string NpuSidecarCustomEndpointUrl { get; set; } = "";
-    public NpuSidecarRuntime NpuSidecarRuntime { get; private set; } = NpuSidecarRuntime.Unknown;
-    public string NpuSidecarRuntimeName { get; private set; } = "Unchecked";
-    public IReadOnlyList<string> NpuSidecarModels { get; private set; } = Array.Empty<string>();
-    public string NpuSidecarActiveModel { get; private set; } = "";
-    public long NpuSidecarLatencyMs { get; private set; }
-    public string NpuSidecarStatusDetail { get; private set; } = "Unchecked";
-    public string NpuDeviceId { get; private set; } = "";
-    public string NpuDeviceName { get; private set; } = "";
-    public bool IsNpuHardwarePresent { get; private set; }
-    public double NpuSidecarSharedCapGb { get; private set; } = DefaultNpuSharedCapGb;
+    private RuntimeHealthState _npuSidecarState = RuntimeHealthState.Offline;
+    private string _npuSidecarEndpointUrl = "";
+    private string _npuSidecarCustomEndpointUrl = "";
+    private NpuSidecarRuntime _npuSidecarRuntime = NpuSidecarRuntime.Unknown;
+    private string _npuSidecarRuntimeName = "Unchecked";
+    private IReadOnlyList<string> _npuSidecarModels = Array.Empty<string>();
+    private string _npuSidecarActiveModel = "";
+    private long _npuSidecarLatencyMs;
+    private string _npuSidecarStatusDetail = "Unchecked";
+    private string _npuDeviceId = "";
+    private string _npuDeviceName = "";
+    private bool _isNpuHardwarePresent;
+    private double _npuSidecarSharedCapGb = DefaultNpuSharedCapGb;
+
+    public RuntimeHealthState NpuSidecarState
+    {
+        get { lock (_npuStateLock) return _npuSidecarState; }
+        private set { lock (_npuStateLock) _npuSidecarState = value; }
+    }
+    public string NpuSidecarEndpointUrl
+    {
+        get { lock (_npuStateLock) return _npuSidecarEndpointUrl; }
+        private set { lock (_npuStateLock) _npuSidecarEndpointUrl = value; }
+    }
+    public string NpuSidecarCustomEndpointUrl
+    {
+        get { lock (_npuStateLock) return _npuSidecarCustomEndpointUrl; }
+        set { lock (_npuStateLock) _npuSidecarCustomEndpointUrl = value; }
+    }
+    public NpuSidecarRuntime NpuSidecarRuntime
+    {
+        get { lock (_npuStateLock) return _npuSidecarRuntime; }
+        private set { lock (_npuStateLock) _npuSidecarRuntime = value; }
+    }
+    public string NpuSidecarRuntimeName
+    {
+        get { lock (_npuStateLock) return _npuSidecarRuntimeName; }
+        private set { lock (_npuStateLock) _npuSidecarRuntimeName = value; }
+    }
+    public IReadOnlyList<string> NpuSidecarModels
+    {
+        get { lock (_npuStateLock) return _npuSidecarModels; }
+        private set { lock (_npuStateLock) _npuSidecarModels = value; }
+    }
+    public string NpuSidecarActiveModel
+    {
+        get { lock (_npuStateLock) return _npuSidecarActiveModel; }
+        private set { lock (_npuStateLock) _npuSidecarActiveModel = value; }
+    }
+    public long NpuSidecarLatencyMs
+    {
+        get { lock (_npuStateLock) return _npuSidecarLatencyMs; }
+        private set { lock (_npuStateLock) _npuSidecarLatencyMs = value; }
+    }
+    public string NpuSidecarStatusDetail
+    {
+        get { lock (_npuStateLock) return _npuSidecarStatusDetail; }
+        private set { lock (_npuStateLock) _npuSidecarStatusDetail = value; }
+    }
+    public string NpuDeviceId
+    {
+        get { lock (_npuStateLock) return _npuDeviceId; }
+        private set { lock (_npuStateLock) _npuDeviceId = value; }
+    }
+    public string NpuDeviceName
+    {
+        get { lock (_npuStateLock) return _npuDeviceName; }
+        private set { lock (_npuStateLock) _npuDeviceName = value; }
+    }
+    public bool IsNpuHardwarePresent
+    {
+        get { lock (_npuStateLock) return _isNpuHardwarePresent; }
+        private set { lock (_npuStateLock) _isNpuHardwarePresent = value; }
+    }
+    public double NpuSidecarSharedCapGb
+    {
+        get { lock (_npuStateLock) return _npuSidecarSharedCapGb; }
+        private set { lock (_npuStateLock) _npuSidecarSharedCapGb = value; }
+    }
     public bool AllowNpuOffloadOnBusyGpu { get; set; }
     public bool PreferNpuForLocalFastTool { get; set; }
 
@@ -268,7 +382,16 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         }
     }
 
-    public IReadOnlyList<DiscoveredGgufModel> AvailableModels => _availableModels;
+    public IReadOnlyList<DiscoveredGgufModel> AvailableModels
+    {
+        get
+        {
+            lock (_modelsLock)
+            {
+                return _availableModels.ToArray();
+            }
+        }
+    }
     private readonly List<DiscoveredGgufModel> _availableModels = new();
 
     public bool IsInferenceProjectPresent => File.Exists(GetInferenceCsprojPath());
@@ -305,21 +428,46 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             _ownsProbeClient = true;
         }
 
-        RefreshNpuHardware();
-
-        if (autoDiscover)
+        if (autoDiscover || autoProbe)
         {
-            DiscoverLocalGgufModels();
-        }
-
-        if (autoProbe)
-        {
-            _ = ProbeAllRuntimesAsync();
+            _ = InitializeBackgroundAsync(autoDiscover, autoProbe, _healthProbeCts.Token);
         }
 
         if (startBackgroundProber)
         {
             StartHealthProbeLoop();
+        }
+    }
+
+    private async Task InitializeBackgroundAsync(bool autoDiscover, bool autoProbe, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+                try { StandaloneVramBudgetGb = DetectStandaloneVramBudgetGb(); } catch { }
+                RefreshNpuHardware();
+                if (autoDiscover)
+                {
+                    DiscoverLocalGgufModels();
+                }
+            }, ct).ConfigureAwait(false);
+
+            if (autoProbe && !ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                await ProbeAllRuntimesAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                NotifyChanged();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[GlacierRuntimeLauncherService] Background init warning: {ex.Message}");
         }
     }
 
@@ -464,13 +612,16 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
     public void AddDiscoveredModel(string displayName, string fullPath, double sizeGb)
     {
-        _availableModels.Add(new DiscoveredGgufModel(displayName, fullPath, sizeGb));
-        SortAvailableModels();
+        lock (_modelsLock)
+        {
+            _availableModels.Add(new DiscoveredGgufModel(displayName, fullPath, sizeGb));
+            SortAvailableModelsLocked();
+        }
     }
 
     public void DiscoverLocalGgufModels()
     {
-        _availableModels.Clear();
+        var discovered = new List<DiscoveredGgufModel>();
         var searchDirs = new List<string>
         {
             GlacierStudioState.ResolveDefaultModelsRootDir(),
@@ -482,7 +633,6 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Scan workspace root top-level directory for project models (e.g. Glacier-Architect-Coder-14B-Grandmaster)
         if (Directory.Exists(_workspaceRoot))
         {
             try
@@ -494,7 +644,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                     if (info.Length < 50L * 1024 * 1024) continue;
                     double sizeGb = info.Length / (1024.0 * 1024.0 * 1024.0);
                     string fileName = Path.GetFileNameWithoutExtension(file);
-                    _availableModels.Add(new DiscoveredGgufModel($"{fileName} ({sizeGb:F1} GB)", file, sizeGb));
+                    discovered.Add(new DiscoveredGgufModel($"{fileName} ({sizeGb:F1} GB)", file, sizeGb));
                 }
             }
             catch
@@ -517,7 +667,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
                     double sizeGb = info.Length / (1024.0 * 1024.0 * 1024.0);
                     string fileName = Path.GetFileNameWithoutExtension(file);
-                    _availableModels.Add(new DiscoveredGgufModel($"{fileName} ({sizeGb:F1} GB)", file, sizeGb));
+                    discovered.Add(new DiscoveredGgufModel($"{fileName} ({sizeGb:F1} GB)", file, sizeGb));
                 }
             }
             catch
@@ -526,38 +676,41 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             }
         }
 
-        SortAvailableModels();
-
-        // Separate local fitting selection (<= 4.8 GB) from cluster/distributed selection (> 4.8 GB)
-        var bestLocal = GetBestFittingLocalModelInfo(StandaloneVramBudgetGb);
-        if (bestLocal != null)
+        lock (_modelsLock)
         {
-            SelectedLocalGgufPath = bestLocal.FullPath;
-            if (_studioState.Provider == ModelServerProvider.LocalGlacierInference)
+            _availableModels.Clear();
+            _availableModels.AddRange(discovered);
+            SortAvailableModelsLocked();
+
+            var bestLocal = GetBestFittingLocalModelInfoLocked(StandaloneVramBudgetGb);
+            if (bestLocal != null)
             {
-                _studioState.SelectedModel = Path.GetFileNameWithoutExtension(bestLocal.FullPath);
+                SelectedLocalGgufPath = bestLocal.FullPath;
+                if (_studioState.Provider == ModelServerProvider.LocalGlacierInference)
+                {
+                    _studioState.SelectedModel = Path.GetFileNameWithoutExtension(bestLocal.FullPath);
+                }
             }
-        }
 
-        var clusterCandidate = _availableModels.FirstOrDefault(m => m.SizeGb > StandaloneVramBudgetGb);
-        if (clusterCandidate != null)
-        {
-            SelectedClusterGgufPath = clusterCandidate.FullPath;
-        }
+            var clusterCandidate = _availableModels.FirstOrDefault(m => m.SizeGb > StandaloneVramBudgetGb);
+            if (clusterCandidate != null)
+            {
+                SelectedClusterGgufPath = clusterCandidate.FullPath;
+            }
 
-        string grandmasterPath = Path.Combine(_workspaceRoot, "Glacier-Architect-Coder-14B-Grandmaster-Q4_K_M.gguf");
-        if (File.Exists(grandmasterPath))
-        {
-            SelectedClusterGgufPath = grandmasterPath;
-        }
+            string grandmasterPath = Path.Combine(_workspaceRoot, "Glacier-Architect-Coder-14B-Grandmaster-Q4_K_M.gguf");
+            if (File.Exists(grandmasterPath))
+            {
+                SelectedClusterGgufPath = grandmasterPath;
+            }
 
-        // Single-node default: pair with best fitting local model (<= 4.8 GB)
-        SelectedGgufPath = !string.IsNullOrEmpty(SelectedLocalGgufPath)
-            ? SelectedLocalGgufPath
-            : (_availableModels.Count > 0 ? _availableModels[0].FullPath : "");
+            SelectedGgufPath = !string.IsNullOrEmpty(SelectedLocalGgufPath)
+                ? SelectedLocalGgufPath
+                : (_availableModels.Count > 0 ? _availableModels[0].FullPath : "");
+        }
     }
 
-    private void SortAvailableModels()
+    private void SortAvailableModelsLocked()
     {
         _availableModels.Sort((a, b) =>
         {
@@ -603,6 +756,14 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     /// </summary>
     public DiscoveredGgufModel? GetBestFittingLocalModelInfo(double maxVramGb = MaxStandaloneVramBudgetGb)
     {
+        lock (_modelsLock)
+        {
+            return GetBestFittingLocalModelInfoLocked(maxVramGb);
+        }
+    }
+
+    private DiscoveredGgufModel? GetBestFittingLocalModelInfoLocked(double maxVramGb)
+    {
         return _availableModels
             .Where(m => m.SizeGb <= maxVramGb)
             .OrderBy(m => GetLocalStandalonePriority(m))
@@ -622,14 +783,17 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         return 5;
     }
 
-    public async Task ProbeAllRuntimesAsync()
+    public Task ProbeAllRuntimesAsync() => ProbeAllRuntimesAsync(CancellationToken.None);
+
+    public async Task ProbeAllRuntimesAsync(CancellationToken ct)
     {
         await Task.WhenAll(
-            ProbeInferenceServerAsync(),
-            ProbeDistributedServerAsync(),
-            ProbeBeastServerAsync(),
-            ProbeNpuSidecarAsync(),
-            ProbeSleepStatusAsync());
+            ProbeInferenceServerAsync(ct),
+            ProbeDistributedServerAsync(ct),
+            ProbeRemoteNodeAsync(ct),
+            ProbeAllRemoteNodesAsync(ct),
+            ProbeNpuSidecarAsync(ct),
+            ProbeSleepStatusAsync(ct)).ConfigureAwait(false);
         NotifyChanged();
     }
 
@@ -752,7 +916,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         _ => "Unknown"
     };
 
-    public async Task<bool> ProbeInferenceServerAsync()
+    public async Task<bool> ProbeInferenceServerAsync(CancellationToken ct = default)
     {
         if (!IsInferenceProjectPresent)
         {
@@ -764,11 +928,11 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         var sw = Stopwatch.StartNew();
         try
         {
-            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{InferencePort}/v1/models");
+            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{InferencePort}/v1/models", ct).ConfigureAwait(false);
             sw.Stop();
             if (resp.IsSuccessStatusCode)
             {
-                string json = await resp.Content.ReadAsStringAsync();
+                string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 string modelId = TryParseFirstModelId(json) ?? "active";
                 long latency = sw.ElapsedMilliseconds;
                 lock (_runtimeStateLock)
@@ -780,6 +944,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 }
                 return true;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -798,20 +966,20 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         return false;
     }
 
-    public async Task<bool> ProbeDistributedServerAsync()
+    public async Task<bool> ProbeDistributedServerAsync(CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         try
         {
-            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{DistributedHttpPort}/v1/models");
+            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{DistributedHttpPort}/v1/models", ct).ConfigureAwait(false);
             sw.Stop();
             if (resp.IsSuccessStatusCode)
             {
-                string json = await resp.Content.ReadAsStringAsync();
+                string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 string modelId = TryParseFirstModelId(json) ?? "cluster-model";
                 long latency = sw.ElapsedMilliseconds;
 
-                await RefreshClusterStagesStatusAsync();
+                await RefreshClusterStagesStatusAsync(ct).ConfigureAwait(false);
                 lock (_runtimeStateLock)
                 {
                     _distributedState = RuntimeHealthState.Online;
@@ -824,6 +992,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 }
                 return true;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -859,6 +1031,92 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     private string GetBeastHostOnly() =>
         Uri.TryCreate(BeastEndpointUrl, UriKind.Absolute, out var uri) ? uri.Host : "127.0.0.1";
 
+    public RemoteNodeHealthSnapshot? GetRemoteNodeHealth(string nodeId)
+    {
+        if (string.IsNullOrWhiteSpace(nodeId)) return null;
+        lock (_runtimeStateLock)
+        {
+            return _remoteNodeStatuses.TryGetValue(nodeId, out var snap) ? snap : null;
+        }
+    }
+
+    public async Task ProbeAllRemoteNodesAsync(CancellationToken ct = default)
+    {
+        var nodes = _studioState.RemoteNodes;
+        if (nodes == null || nodes.Count == 0) return;
+
+        foreach (var node in nodes)
+        {
+            if (ct.IsCancellationRequested) break;
+            if (!node.IsEnabled) continue;
+            await ProbeRemoteNodeAsync(node, ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<string> ProbeRemoteNodeAsync(RemoteNodeProfile node, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+
+        if (string.IsNullOrWhiteSpace(node.EndpointUrl) ||
+            !Uri.TryCreate(node.EndpointUrl.Trim(), UriKind.Absolute, out var baseUri) ||
+            (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+        {
+            string invalidStatus = "Invalid URL";
+            lock (_runtimeStateLock)
+            {
+                _remoteNodeStatuses[node.Id] = new RemoteNodeHealthSnapshot(
+                    node.Id, RuntimeHealthState.Offline, node.DefaultModel, 0, invalidStatus, DateTime.UtcNow);
+            }
+            return invalidStatus;
+        }
+
+        string probeUrl = NormalizeOpenAiV1Endpoint(node.EndpointUrl).TrimEnd('/') + "/models";
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using var resp = await _probeClient.GetAsync(probeUrl, ct).ConfigureAwait(false);
+            sw.Stop();
+            if (resp.IsSuccessStatusCode)
+            {
+                string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                string modelId = TryParseFirstModelId(json) ?? node.DefaultModel;
+                long latency = sw.ElapsedMilliseconds;
+                string status = $"Online · {latency} ms · {modelId}";
+                lock (_runtimeStateLock)
+                {
+                    _remoteNodeStatuses[node.Id] = new RemoteNodeHealthSnapshot(
+                        node.Id, RuntimeHealthState.Online, modelId, latency, status, DateTime.UtcNow);
+                }
+                return status;
+            }
+            else
+            {
+                string status = $"HTTP {(int)resp.StatusCode}";
+                lock (_runtimeStateLock)
+                {
+                    _remoteNodeStatuses[node.Id] = new RemoteNodeHealthSnapshot(
+                        node.Id, RuntimeHealthState.Offline, "", 0, status, DateTime.UtcNow);
+                }
+                return status;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            string status = $"Offline ({ex.Message})";
+            lock (_runtimeStateLock)
+            {
+                _remoteNodeStatuses[node.Id] = new RemoteNodeHealthSnapshot(
+                    node.Id, RuntimeHealthState.Offline, "", 0, status, DateTime.UtcNow);
+            }
+            return status;
+        }
+    }
+
     public async Task<bool> ProbeRemoteNodeAsync(CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
@@ -866,11 +1124,11 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         try
         {
             string probeUrl = BeastEndpointUrl.TrimEnd('/') + "/models";
-            using var resp = await _probeClient.GetAsync(probeUrl, ct);
+            using var resp = await _probeClient.GetAsync(probeUrl, ct).ConfigureAwait(false);
             sw.Stop();
             if (resp.IsSuccessStatusCode)
             {
-                string json = await resp.Content.ReadAsStringAsync(ct);
+                string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 string modelId = TryParseFirstModelId(json) ?? BeastDefaultModel;
                 long latency = sw.ElapsedMilliseconds;
                 lock (_runtimeStateLock)
@@ -889,6 +1147,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 BeastClusterStatusDetail = $"HTTP {(int)resp.StatusCode} ({endpointLabel})";
                 return false;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -909,10 +1171,14 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             {
                 try
                 {
-                    await timer.WaitForNextTickAsync(ct);
+                    await timer.WaitForNextTickAsync(ct).ConfigureAwait(false);
                     await Task.WhenAll(
+                        ProbeInferenceServerAsync(ct),
+                        ProbeDistributedServerAsync(ct),
                         ProbeRemoteNodeAsync(ct),
-                        ProbeNpuSidecarAsync(ct));
+                        ProbeAllRemoteNodesAsync(ct),
+                        ProbeNpuSidecarAsync(ct)).ConfigureAwait(false);
+                    NotifyChanged();
                 }
                 catch (OperationCanceledException)
                 {
@@ -1272,14 +1538,162 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         return !string.IsNullOrEmpty(BeastClusterActiveModel) ? BeastClusterActiveModel : BeastDefaultModel;
     }
 
-    private async Task RefreshClusterStagesStatusAsync()
+    private static readonly Regex SafeHostRegex = new(@"^[A-Za-z0-9.\-:\[\]]+$", RegexOptions.Compiled);
+    private static readonly char[] UnsafeArgChars = ['"', '\'', ';', '&', '|', '`', '$', '\r', '\n', '\0'];
+
+    private static bool IsSafeCliToken(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.IndexOfAny(UnsafeArgChars) < 0 && !value.Any(char.IsWhiteSpace);
+
+    private static void KillAndDisposeProcess(ref Process? proc)
+    {
+        if (proc == null) return;
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            Trace.TraceWarning($"[GlacierRuntimeLauncherService] Process termination warning: {ex.Message}");
+        }
+        try { proc.Dispose(); } catch { }
+        proc = null;
+    }
+
+    private void KillProcessesByNames(params string[] processNames)
+    {
+        foreach (string name in processNames)
+        {
+            foreach (var proc in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    Trace.TraceWarning($"[GlacierRuntimeLauncherService] Failed to terminate {name} process {proc.Id}: {ex.Message}");
+                }
+                finally
+                {
+                    try { proc.Dispose(); } catch { }
+                }
+            }
+        }
+    }
+
+    private static void PopulateInferenceServeArgumentList(
+        IList<string> argList,
+        string ggufPath,
+        int port,
+        string device,
+        string engine,
+        int contextSize,
+        bool splitAuto,
+        bool enableSleepMemory,
+        string? sleepCheckpointPath,
+        string? bindHost = null)
+    {
+        if (port is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+        if (!IsSafeCliToken(device))
+            throw new ArgumentException("Invalid device specifier.", nameof(device));
+        if (!IsSafeCliToken(engine))
+            throw new ArgumentException("Invalid engine specifier.", nameof(engine));
+
+        argList.Add("serve");
+        argList.Add(ggufPath);
+        argList.Add("--port");
+        argList.Add(port.ToString());
+        argList.Add("--device");
+        argList.Add(device.Trim());
+        argList.Add("--engine");
+        argList.Add(engine.Trim());
+        argList.Add("--ctx");
+        argList.Add(contextSize.ToString());
+        if (splitAuto)
+        {
+            argList.Add("--split");
+            argList.Add("auto");
+        }
+        if (enableSleepMemory)
+        {
+            argList.Add("--sleep-memory");
+            if (!string.IsNullOrWhiteSpace(sleepCheckpointPath))
+            {
+                argList.Add("--sleep-checkpoint");
+                argList.Add(sleepCheckpointPath.Trim());
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(bindHost) && SafeHostRegex.IsMatch(bindHost.Trim()))
+        {
+            argList.Add("--host");
+            argList.Add(bindHost.Trim());
+        }
+    }
+
+    private void PopulateDistributedCliArgumentList(IList<string> argList)
+    {
+        if (DistributedRole == "worker")
+        {
+            argList.Add("--role");
+            argList.Add("worker");
+            argList.Add("--port");
+            argList.Add(DistributedWorkerPort.ToString());
+            if (!string.IsNullOrWhiteSpace(DistributedCacheDir))
+            {
+                argList.Add("--cache");
+                argList.Add(DistributedCacheDir.Trim());
+            }
+            return;
+        }
+
+        string modelName = !string.IsNullOrWhiteSpace(SelectedGgufPath) ? SelectedGgufPath : "<model.gguf>";
+        argList.Add("serve");
+        argList.Add("--role");
+        argList.Add("coordinator");
+        argList.Add("--model");
+        argList.Add(modelName);
+        if (!string.IsNullOrWhiteSpace(DistributedStages))
+        {
+            argList.Add("--stages");
+            argList.Add(DistributedStages.Trim());
+        }
+        argList.Add("--layers");
+        argList.Add(!string.IsNullOrWhiteSpace(DistributedLayers) ? DistributedLayers.Trim() : "auto");
+        argList.Add("--host-gpu");
+        argList.Add(DistributedHostGpu.ToString());
+        argList.Add("--http-port");
+        argList.Add(DistributedHttpPort.ToString());
+        argList.Add("--host");
+        argList.Add(!string.IsNullOrWhiteSpace(DistributedHttpHost) && SafeHostRegex.IsMatch(DistributedHttpHost.Trim())
+            ? DistributedHttpHost.Trim()
+            : "0.0.0.0");
+        if (!string.IsNullOrWhiteSpace(DistributedCacheDir))
+        {
+            argList.Add("--cache");
+            argList.Add(DistributedCacheDir.Trim());
+        }
+        if (DistributedMaxTokens > 0)
+        {
+            argList.Add("--tokens");
+            argList.Add(DistributedMaxTokens.ToString());
+        }
+    }
+
+    private async Task RefreshClusterStagesStatusAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{DistributedHttpPort}/v1/cluster/status");
+            using var resp = await _probeClient.GetAsync($"http://127.0.0.1:{DistributedHttpPort}/v1/cluster/status", ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return;
 
-            string json = await resp.Content.ReadAsStringAsync();
+            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("stages", out var stagesArr) || stagesArr.ValueKind != JsonValueKind.Array)
                 return;
@@ -1299,6 +1713,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                     _distributedClusterStages.Add(new ClusterStageStatusItem(idx, role, ep, startL, endL, countL, dev));
                 }
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -1322,7 +1740,6 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             return false;
         }
 
-        // Hardware-Aware Model Selection VRAM Guard
         var fileInfo = new FileInfo(SelectedGgufPath);
         double sizeGb = fileInfo.Length / (1024.0 * 1024.0 * 1024.0);
         if (sizeGb > StandaloneVramBudgetGb)
@@ -1367,52 +1784,55 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 return false;
             }
 
-            string splitArg = "";
+            bool splitAuto = false;
             try
             {
-                if (File.Exists(SelectedGgufPath) && new FileInfo(SelectedGgufPath).Length > 7L * 1024 * 1024 * 1024)
-                {
-                    splitArg = " --split auto";
-                }
+                splitAuto = File.Exists(SelectedGgufPath) && new FileInfo(SelectedGgufPath).Length > 7L * 1024 * 1024 * 1024;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Trace.TraceWarning($"[GlacierRuntimeLauncherService] Could not inspect model size: {ex.Message}");
             }
 
-            string args = BuildInferenceServeArguments(
-                SelectedGgufPath,
-                InferencePort,
-                InferenceDevice,
-                InferenceEngine,
-                InferenceContextSize,
-                splitArg,
-                InferenceEnableSleepMemory,
-                InferenceSleepCheckpointPath);
-            _consoleService.AddLog("SYSTEM", $"Starting Glacier.Inference: {Path.GetFileName(exePath)} {args}");
-
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = args,
                 WorkingDirectory = _workspaceRoot,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
+            PopulateInferenceServeArgumentList(
+                psi.ArgumentList,
+                SelectedGgufPath,
+                InferencePort,
+                InferenceDevice,
+                InferenceEngine,
+                InferenceContextSize,
+                splitAuto,
+                InferenceEnableSleepMemory,
+                InferenceSleepCheckpointPath);
 
-            _inferenceProcess = Process.Start(psi);
-            if (_inferenceProcess != null)
+            _consoleService.AddLog("SYSTEM", $"Starting Glacier.Inference: {Path.GetFileName(exePath)} {string.Join(" ", psi.ArgumentList)}");
+
+            Process? started;
+            lock (_processLock)
             {
-                HookProcessLogs(_inferenceProcess, "INFERENCE");
+                KillAndDisposeProcess(ref _inferenceProcess);
+                started = Process.Start(psi);
+                _inferenceProcess = started;
+            }
+            if (started != null)
+            {
+                HookProcessLogs(started, "INFERENCE");
             }
 
-            // Poll up to 15 seconds for server readiness
             for (int i = 0; i < 30; i++)
             {
-                await Task.Delay(500);
-                if (await ProbeInferenceServerAsync())
+                if (Volatile.Read(ref _disposed) != 0) break;
+                await Task.Delay(500, _healthProbeCts.Token).ConfigureAwait(false);
+                if (await ProbeInferenceServerAsync(_healthProbeCts.Token).ConfigureAwait(false))
                 {
                     ActivateInferenceInStudio();
                     _consoleService.AddLog("SYSTEM", $"Glacier.Inference is online at http://127.0.0.1:{InferencePort}/v1 (Model: {InferenceActiveModel})");
@@ -1421,6 +1841,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 }
             }
 
+            lock (_processLock)
+            {
+                KillAndDisposeProcess(ref _inferenceProcess);
+            }
             InferenceState = RuntimeHealthState.Offline;
             InferenceStatusDetail = "Startup timed out (check Terminal logs)";
             NotifyChanged();
@@ -1428,6 +1852,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         }
         catch (Exception ex)
         {
+            lock (_processLock)
+            {
+                KillAndDisposeProcess(ref _inferenceProcess);
+            }
             InferenceState = RuntimeHealthState.Offline;
             InferenceStatusDetail = $"Start error: {ex.Message}";
             _consoleService.AddLog("SYSTEM", $"Failed to start Glacier.Inference: {ex.Message}", isError: true);
@@ -1440,25 +1868,15 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     {
         try
         {
-            if (_inferenceProcess is { HasExited: false })
+            bool hadTracked;
+            lock (_processLock)
             {
-                _inferenceProcess.Kill(entireProcessTree: true);
-                _inferenceProcess.Dispose();
-                _inferenceProcess = null;
+                hadTracked = _inferenceProcess is { HasExited: false };
+                KillAndDisposeProcess(ref _inferenceProcess);
             }
-            else
+            if (!hadTracked)
             {
-                foreach (var proc in Process.GetProcessesByName("glacier"))
-                {
-                    try
-                    {
-                        proc.Kill(entireProcessTree: true);
-                    }
-                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
-                    {
-                        Trace.TraceWarning($"[GlacierRuntimeLauncherService] Failed to terminate glacier process {proc.Id}: {ex.Message}");
-                    }
-                }
+                KillProcessesByNames("glacier-ai", "glacier");
             }
             _consoleService.AddLog("SYSTEM", "Stopped Glacier.Inference server.");
         }
@@ -1467,9 +1885,9 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             _consoleService.AddLog("SYSTEM", $"Stop warning: {ex.Message}", isError: true);
         }
 
-        await Task.Delay(300);
+        await Task.Delay(300).ConfigureAwait(false);
         InferenceState = RuntimeHealthState.Offline;
-        await ProbeInferenceServerAsync();
+        await ProbeInferenceServerAsync().ConfigureAwait(false);
         NotifyChanged();
     }
 
@@ -1496,11 +1914,20 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         try
         {
             string exePath = GetDistributedExePath();
-            string args;
+            var psi = new ProcessStartInfo
+            {
+                WorkingDirectory = _workspaceRoot,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
             if (File.Exists(exePath))
             {
-                args = BuildDistributedCliArgs();
-                _consoleService.AddLog("SYSTEM", $"Starting Glacier.Cluster ({DistributedRole}): {Path.GetFileName(exePath)} {args}");
+                psi.FileName = exePath;
+                PopulateDistributedCliArgumentList(psi.ArgumentList);
+                _consoleService.AddLog("SYSTEM", $"Starting Glacier.Cluster ({DistributedRole}): {Path.GetFileName(exePath)} {string.Join(" ", psi.ArgumentList)}");
             }
             else if (DistributedRole == "coordinator" && GetConfiguredNodes().Count == 0 && IsInferenceProjectPresent)
             {
@@ -1521,20 +1948,19 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 }
 
                 int ctxLen = DistributedMaxTokens > 0 ? DistributedMaxTokens : InferenceContextSize;
-                args = BuildInferenceServeArguments(
+                psi.FileName = exePath;
+                PopulateInferenceServeArgumentList(
+                    psi.ArgumentList,
                     SelectedGgufPath,
                     DistributedHttpPort,
                     InferenceDevice,
                     InferenceEngine,
                     ctxLen,
-                    " --split auto",
+                    splitAuto: true,
                     InferenceEnableSleepMemory,
-                    InferenceSleepCheckpointPath);
-                if (!string.IsNullOrWhiteSpace(DistributedHttpHost))
-                {
-                    args += $" --host {DistributedHttpHost.Trim()}";
-                }
-                _consoleService.AddLog("SYSTEM", $"Starting Glacier.Cluster Host-Only Coordinator via Glacier.Inference.Cli: {Path.GetFileName(exePath)} {args}");
+                    InferenceSleepCheckpointPath,
+                    DistributedHttpHost);
+                _consoleService.AddLog("SYSTEM", $"Starting Glacier.Cluster Host-Only Coordinator via Glacier.Inference.Cli: {Path.GetFileName(exePath)} {string.Join(" ", psi.ArgumentList)}");
             }
             else
             {
@@ -1545,27 +1971,27 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 return false;
             }
 
-            var psi = new ProcessStartInfo
+            Process? started;
+            lock (_processLock)
             {
-                FileName = exePath,
-                Arguments = args,
-                WorkingDirectory = _workspaceRoot,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-
-            _distributedProcess = Process.Start(psi);
-            if (_distributedProcess != null)
+                KillAndDisposeProcess(ref _distributedProcess);
+                started = Process.Start(psi);
+                _distributedProcess = started;
+            }
+            if (started != null)
             {
-                HookProcessLogs(_distributedProcess, "CLUSTER");
+                HookProcessLogs(started, "CLUSTER");
             }
 
             if (DistributedRole == "worker")
             {
-                await Task.Delay(800);
-                if (_distributedProcess is { HasExited: false })
+                await Task.Delay(800, _healthProbeCts.Token).ConfigureAwait(false);
+                bool alive;
+                lock (_processLock)
+                {
+                    alive = _distributedProcess is { HasExited: false };
+                }
+                if (alive)
                 {
                     DistributedState = RuntimeHealthState.Online;
                     DistributedStatusDetail = $"Worker listening on TCP :{DistributedWorkerPort}";
@@ -1576,8 +2002,9 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
             for (int i = 0; i < 30; i++)
             {
-                await Task.Delay(500);
-                if (await ProbeDistributedServerAsync())
+                if (Volatile.Read(ref _disposed) != 0) break;
+                await Task.Delay(500, _healthProbeCts.Token).ConfigureAwait(false);
+                if (await ProbeDistributedServerAsync(_healthProbeCts.Token).ConfigureAwait(false))
                 {
                     ActivateDistributedInStudio();
                     _consoleService.AddLog("SYSTEM", $"Glacier.Cluster runtime is online at http://127.0.0.1:{DistributedHttpPort}/v1");
@@ -1586,6 +2013,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
                 }
             }
 
+            lock (_processLock)
+            {
+                KillAndDisposeProcess(ref _distributedProcess);
+            }
             DistributedState = RuntimeHealthState.Offline;
             DistributedStatusDetail = "Startup timed out (ensure worker nodes are reachable or check Terminal)";
             NotifyChanged();
@@ -1593,6 +2024,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         }
         catch (Exception ex)
         {
+            lock (_processLock)
+            {
+                KillAndDisposeProcess(ref _distributedProcess);
+            }
             DistributedState = RuntimeHealthState.Offline;
             DistributedStatusDetail = $"Start error: {ex.Message}";
             _consoleService.AddLog("SYSTEM", $"Failed to start Glacier.Cluster runtime: {ex.Message}", isError: true);
@@ -1605,28 +2040,15 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     {
         try
         {
-            if (_distributedProcess is { HasExited: false })
+            bool hadTracked;
+            lock (_processLock)
             {
-                _distributedProcess.Kill(entireProcessTree: true);
-                _distributedProcess.Dispose();
-                _distributedProcess = null;
+                hadTracked = _distributedProcess is { HasExited: false };
+                KillAndDisposeProcess(ref _distributedProcess);
             }
-            else
+            if (!hadTracked)
             {
-                foreach (var name in new[] { "glacier-cluster", "Glacier.Cluster.Cli" })
-                {
-                    foreach (var proc in Process.GetProcessesByName(name))
-                    {
-                        try
-                        {
-                            proc.Kill(entireProcessTree: true);
-                        }
-                        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
-                        {
-                            Trace.TraceWarning($"[GlacierRuntimeLauncherService] Failed to terminate cluster process {proc.Id}: {ex.Message}");
-                        }
-                    }
-                }
+                KillProcessesByNames("glacier-cluster", "Glacier.Cluster.Cli", "glacier-ai");
             }
             _consoleService.AddLog("SYSTEM", "Stopped Glacier.Cluster runtime.");
         }
@@ -1635,9 +2057,9 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             _consoleService.AddLog("SYSTEM", $"Stop warning: {ex.Message}", isError: true);
         }
 
-        await Task.Delay(300);
+        await Task.Delay(300).ConfigureAwait(false);
         DistributedState = RuntimeHealthState.Offline;
-        await ProbeDistributedServerAsync();
+        await ProbeDistributedServerAsync().ConfigureAwait(false);
         NotifyChanged();
     }
 
@@ -1719,6 +2141,15 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             return false;
         }
 
+        if (!SafeHostRegex.IsMatch(targetHost) || !IsSafeCliToken(BeastDefaultModel))
+        {
+            BeastClusterState = RuntimeHealthState.Offline;
+            BeastClusterStatusDetail = $"Invalid remote host or model name ({endpointLabel})";
+            _consoleService.AddLog("CLUSTER", "Rejected unsafe remote host or model identifier.", isError: true);
+            NotifyChanged();
+            return false;
+        }
+
         BeastClusterState = RuntimeHealthState.Starting;
         BeastClusterStatusDetail = $"Starting on {targetHost}...";
         NotifyChanged();
@@ -1728,24 +2159,55 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             string remoteClusterDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_CLUSTER_DIR") ?? "%USERPROFILE%\\.glacier\\cluster";
             string remoteModelsDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_MODELS_DIR") ?? "%USERPROFILE%\\.glacier\\models";
             string remoteClusterBin = Environment.GetEnvironmentVariable("GLACIER_REMOTE_CLUSTER_BIN") ?? "glacier-ai.exe";
+            if (remoteClusterDir.IndexOfAny(UnsafeArgChars) >= 0 ||
+                remoteModelsDir.IndexOfAny(UnsafeArgChars) >= 0 ||
+                !IsSafeCliToken(remoteClusterBin))
+            {
+                throw new InvalidOperationException("Remote cluster path or binary environment variable contains disallowed shell characters.");
+            }
+
             _consoleService.AddLog("CLUSTER", $"Launching {BeastDefaultModel} standalone server on cluster node ({targetHost})...");
-            string remoteCmd = $"Stop-Process -Name *glacier* -Force -ErrorAction SilentlyContinue; ([wmiclass]'Win32_Process').Create('cmd.exe /c cd /d {remoteClusterDir} && start /b {remoteClusterBin} serve --model {remoteModelsDir}\\{BeastDefaultModel}.gguf --port 8080 --host 0.0.0.0 > beast_serve.log 2>&1')";
+            string remoteCmd = $"Stop-Process -Name *glacier* -Force -ErrorAction SilentlyContinue; ([wmiclass]'Win32_Process').Create('cmd.exe /c cd /d {remoteClusterDir} && start /b {remoteClusterBin} serve --model {remoteModelsDir}\\{BeastDefaultModel}.gguf --port 8080 --host 0.0.0.0 > cluster_serve.log 2>&1')";
 
             var psi = new ProcessStartInfo
             {
                 FileName = GlacierConsoleService.ResolveShellExecutable(),
-                Arguments = $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -Target \"{targetHost}\" -Command \"{remoteCmd}\"",
                 WorkingDirectory = _workspaceRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-ExecutionPolicy");
+            psi.ArgumentList.Add("Bypass");
+            psi.ArgumentList.Add("-File");
+            psi.ArgumentList.Add(scriptPath);
+            psi.ArgumentList.Add("-Target");
+            psi.ArgumentList.Add(targetHost);
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(remoteCmd);
+
             using var proc = Process.Start(psi);
-            if (proc != null) await proc.WaitForExitAsync();
+            if (proc != null)
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_healthProbeCts.Token);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw new TimeoutException("Remote cluster launch command timed out after 30s.");
+                }
+            }
 
             for (int i = 0; i < 20; i++)
             {
-                await Task.Delay(1000);
-                if (await ProbeRemoteNodeAsync())
+                if (Volatile.Read(ref _disposed) != 0) break;
+                await Task.Delay(1000, _healthProbeCts.Token).ConfigureAwait(false);
+                if (await ProbeRemoteNodeAsync(_healthProbeCts.Token).ConfigureAwait(false))
                 {
                     _consoleService.AddLog("CLUSTER", $"Cluster Node is ONLINE at {BeastEndpointUrl}");
                     ActivateBeastInStudio();
@@ -1778,21 +2240,52 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             return;
         }
 
+        if (!SafeHostRegex.IsMatch(targetHost))
+        {
+            BeastClusterState = RuntimeHealthState.Offline;
+            BeastClusterStatusDetail = $"Invalid remote host ({endpointLabel})";
+            NotifyChanged();
+            return;
+        }
+
         try
         {
             _consoleService.AddLog("CLUSTER", $"Stopping Glacier processes on cluster node ({targetHost})...");
-            string remoteCmd = "Stop-Process -Name *glacier* -Force -ErrorAction SilentlyContinue";
+            const string remoteCmd = "Stop-Process -Name *glacier* -Force -ErrorAction SilentlyContinue";
 
             var psi = new ProcessStartInfo
             {
                 FileName = GlacierConsoleService.ResolveShellExecutable(),
-                Arguments = $"-ExecutionPolicy Bypass -File \"{scriptPath}\" -Target \"{targetHost}\" -Command \"{remoteCmd}\"",
                 WorkingDirectory = _workspaceRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-ExecutionPolicy");
+            psi.ArgumentList.Add("Bypass");
+            psi.ArgumentList.Add("-File");
+            psi.ArgumentList.Add(scriptPath);
+            psi.ArgumentList.Add("-Target");
+            psi.ArgumentList.Add(targetHost);
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(remoteCmd);
+
             using var proc = Process.Start(psi);
-            if (proc != null) await proc.WaitForExitAsync();
+            if (proc != null)
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_healthProbeCts.Token);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw new TimeoutException("Remote cluster stop command timed out after 30s.");
+                }
+            }
             BeastClusterState = RuntimeHealthState.Offline;
             BeastClusterStatusDetail = $"Stopped ({endpointLabel})";
             _consoleService.AddLog("CLUSTER", "Cluster Node stopped.");
@@ -1982,6 +2475,12 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             return;
 
         try { _healthProbeCts.Cancel(); } catch (ObjectDisposedException) { }
+
+        lock (_processLock)
+        {
+            KillAndDisposeProcess(ref _inferenceProcess);
+            KillAndDisposeProcess(ref _distributedProcess);
+        }
 
         var probeTask = _healthProbeTask;
         if (probeTask != null)

@@ -62,7 +62,14 @@ public sealed class GlacierStudioWorkspaceAndZoomTests : IDisposable
         var graphSvc = new GlacierWorkspaceGraphService(state.ActiveWorkspaceRoot);
         var docSvc = new GlacierDocTreePreviewService();
         var mcpMgr = new GlacierMcpManager(state.ActiveWorkspaceRoot);
-        var launcher = new GlacierRuntimeLauncherService(state, consoleSvc);
+        var launcher = new GlacierRuntimeLauncherService(
+            state,
+            consoleSvc,
+            workspaceRoot: state.ActiveWorkspaceRoot,
+            probeClient: factory.CreateClient("stub"),
+            startBackgroundProber: false,
+            autoDiscover: false,
+            autoProbe: false);
         var agent = new GlacierAgentEngine(factory.CreateClient("stub"), state, consoleSvc, docSvc, mcpMgr, graphSvc, launcher);
 
         ctx.Services.AddSingleton(state);

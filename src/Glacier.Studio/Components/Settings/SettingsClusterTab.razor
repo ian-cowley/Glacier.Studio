@@ -1,0 +1,190 @@
+@using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierRuntimeLauncherService RuntimeLauncher
+
+<div class="gs-settings-section gs-settings-stack">
+    <div>
+        <div class="gs-settings-section-title">Cluster, Distributed Pipeline &amp; Remote Nodes</div>
+        <div class="gs-settings-section-desc">Configure Glacier.Cluster coordinator/worker stages and user-defined remote OpenAI-compatible nodes.</div>
+    </div>
+
+    <!-- Glacier.Cluster Configuration -->
+    <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+        <div class="d-flex align-items-center justify-content-between">
+            <div style="font-weight: 600; font-size: 0.82rem;">Glacier.Cluster / Serve</div>
+            <span class="gs-runtime-status-pill">@RuntimeLauncher.DistributedStatusDetail</span>
+        </div>
+
+        <div class="gs-runtime-config-row">
+            <span class="gs-runtime-param-label" style="min-width: 72px;">Node Role</span>
+            <select class="gs-select" style="flex: 1; font-size: 0.73rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedRole">
+                <option value="coordinator">Coordinator (--role coordinator · HTTP + Stage 0)</option>
+                <option value="worker">Worker Node (--role worker · Tensor TCP Stage)</option>
+            </select>
+        </div>
+
+        @if (RuntimeLauncher.DistributedRole == "coordinator")
+        {
+            <div class="gs-runtime-nodes-box">
+                <div class="gs-runtime-param-label" style="flex-wrap: wrap; gap: 6px;">
+                    <span>Worker Stage Nodes (--stages) · @RuntimeLauncher.GetConfiguredNodes().Count node(s)</span>
+                    <div class="d-flex align-items-center gap-1 flex-wrap">
+                        <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("local-1")'>Local :5056</button>
+                        <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("local-2")'>2x Local</button>
+                        <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("lan-3")'>3-Stage</button>
+                        <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("host-only")'>Host Only</button>
+                    </div>
+                </div>
+
+                <div class="gs-runtime-node-pills">
+                    @{
+                        var configuredNodes = RuntimeLauncher.GetConfiguredNodes();
+                    }
+                    @if (configuredNodes.Count == 0)
+                    {
+                        <span style="font-size: 0.68rem; color: var(--text-muted); font-style: italic;">No remote worker nodes (Host GPU runs all layers)</span>
+                    }
+                    @for (int nIdx = 0; nIdx < configuredNodes.Count; nIdx++)
+                    {
+                        string ep = configuredNodes[nIdx];
+                        <span class="gs-runtime-node-pill">
+                            <span style="color:#60a5fa; font-weight:600;">S@(nIdx + 1)</span>
+                            <span>@ep</span>
+                            <button type="button" class="gs-runtime-node-remove" @onclick="() => RuntimeLauncher.RemoveDistributedNode(ep)" title="Remove node">✕</button>
+                        </span>
+                    }
+                </div>
+
+                <div class="gs-runtime-config-row">
+                    <input class="gs-input" style="width: 170px; font-size: 0.72rem; padding: 4px 7px;"
+                           @bind="RuntimeLauncher.NewNodeEndpointInput"
+                           placeholder="Add host:port (e.g. 127.0.0.1:5056)" />
+                    <button type="button" class="gs-runtime-btn use" style="padding: 4px 10px; font-size: 0.71rem;"
+                            @onclick="() => RuntimeLauncher.AddDistributedNode()">+ Node</button>
+                    <input class="gs-input" style="flex: 1; font-size: 0.72rem; padding: 4px 7px;"
+                           @bind="RuntimeLauncher.DistributedStages"
+                           placeholder="Comma-separated ip:port list (--stages)" />
+                </div>
+            </div>
+
+            <div class="gs-runtime-param-grid">
+                <div class="gs-runtime-param-field">
+                    <div class="gs-runtime-param-label">
+                        <span>Layer Split (--layers)</span>
+                        <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.DistributedLayers = "auto"'>auto</button>
+                    </div>
+                    <input class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedLayers" placeholder="auto or e.g. 8,14,6" />
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">Host GPU (--host-gpu)</label>
+                    <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedHostGpu">
+                        <option value="-1">-1 · Auto (Fastest VRAM)</option>
+                        @foreach (var d in Devices)
+                        {
+                            <option value="@d.Index">Adapter @d.Index · @d.Name (@d.DedicatedVramGb.ToString("F1") GB)</option>
+                        }
+                    </select>
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">HTTP Bind (--host)</label>
+                    <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedHttpHost">
+                        <option value="0.0.0.0">0.0.0.0 (LAN + Local)</option>
+                        <option value="127.0.0.1">127.0.0.1 (Localhost only)</option>
+                    </select>
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">HTTP Port (--http-port)</label>
+                    <input type="number" class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedHttpPort" />
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">Slice Cache (--cache)</label>
+                    <input class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedCacheDir" />
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">Max Tokens (--tokens)</label>
+                    <input type="number" class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedMaxTokens" />
+                </div>
+            </div>
+        }
+        else
+        {
+            <div class="gs-runtime-param-grid">
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">Worker TCP Port (--port)</label>
+                    <input type="number" class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedWorkerPort" />
+                </div>
+                <div class="gs-runtime-param-field">
+                    <label class="gs-runtime-param-label">Slice Cache (--cache)</label>
+                    <input class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.DistributedCacheDir" />
+                </div>
+            </div>
+        }
+
+        <div class="gs-runtime-cli-preview">glacier-cluster @RuntimeLauncher.BuildDistributedCliArgs()</div>
+    </div>
+
+    <!-- Configurable Remote Node Profiles -->
+    <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+        <div style="font-weight: 600; font-size: 0.82rem;">Remote Node Profiles</div>
+        <div style="font-size: 0.73rem; color: var(--text-muted);">Add LAN or remote OpenAI-compatible inference/coder nodes for model switching and <code>/team</code> workflows.</div>
+
+        @foreach (var node in StudioState.RemoteNodes)
+        {
+            <div class="gs-remote-node-row">
+                <div style="min-width: 0; flex: 1;">
+                    <div style="font-size: 0.78rem; font-weight: 600; color: var(--text-primary);">@node.Name <span class="gs-slash-category-tag">@node.Role</span></div>
+                    <div style="font-size: 0.7rem; color: var(--text-muted);" class="text-truncate">@node.EndpointUrl · @node.DefaultModel</div>
+                </div>
+                <div class="d-flex align-items-center gap-2">
+                    <button type="button" class="gs-btn-export" @onclick="() => StudioState.SetActiveRemoteNode(node.Id)">Use</button>
+                    <button type="button" class="gs-btn-danger-outline" @onclick="() => StudioState.RemoveRemoteNode(node.Id)">Remove</button>
+                </div>
+            </div>
+        }
+
+        <div class="gs-modal-form-grid" style="margin-bottom: 0; gap: 8px;">
+            <input class="gs-input" @bind="_newNodeName" placeholder="Node name (e.g. Lab GPU 1)" />
+            <input class="gs-input" @bind="_newNodeUrl" placeholder="Endpoint URL (e.g. http://192.168.1.50:8080/v1)" />
+            <input class="gs-input" @bind="_newNodeModel" placeholder="Model ID (e.g. qwen2.5-coder-14b)" />
+            <div class="d-flex gap-2">
+                <select class="gs-select" @bind="_newNodeRole">
+                    <option value="Cluster">Cluster</option>
+                    <option value="Inference">Inference</option>
+                    <option value="Worker">Worker</option>
+                </select>
+                <button type="button" class="gs-btn-send" style="height: auto; white-space: nowrap;" @onclick="AddRemoteNode">Add Node</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+@code {
+    [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+
+    private string _newNodeName = "";
+    private string _newNodeUrl = "";
+    private string _newNodeModel = "";
+    private string _newNodeRole = "Cluster";
+
+    private void AddRemoteNode()
+    {
+        if (string.IsNullOrWhiteSpace(_newNodeName) || string.IsNullOrWhiteSpace(_newNodeUrl))
+            return;
+
+        StudioState.UpsertRemoteNode(new RemoteNodeProfile
+        {
+            Id = Guid.NewGuid().ToString("N")[..8],
+            Name = _newNodeName.Trim(),
+            EndpointUrl = _newNodeUrl.Trim(),
+            DefaultModel = string.IsNullOrWhiteSpace(_newNodeModel) ? "default" : _newNodeModel.Trim(),
+            CoderModel = string.IsNullOrWhiteSpace(_newNodeModel) ? "default" : _newNodeModel.Trim(),
+            Role = _newNodeRole,
+            IsEnabled = true
+        });
+
+        _newNodeName = "";
+        _newNodeUrl = "";
+        _newNodeModel = "";
+    }
+}

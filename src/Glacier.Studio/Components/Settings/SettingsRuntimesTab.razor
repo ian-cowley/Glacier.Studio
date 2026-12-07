@@ -1,0 +1,119 @@
+@using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierRuntimeLauncherService RuntimeLauncher
+
+<div class="gs-settings-section gs-settings-stack">
+    <div class="d-flex align-items-center justify-content-between">
+        <div>
+            <div class="gs-settings-section-title">Local Inference &amp; NPU Runtimes</div>
+            <div class="gs-settings-section-desc">Configure local GGUF model weights, Glacier.Inference CLI parameters, Sleep Memory, and NPU sidecars.</div>
+        </div>
+        <button type="button" class="gs-btn-export" @onclick="() => RuntimeLauncher.DiscoverLocalGgufModels()">Rescan GGUFs</button>
+    </div>
+
+    <div class="gs-runtime-model-bar" style="margin-bottom: 0;">
+        <span class="gs-runtime-model-label">GGUF Weight</span>
+        <select class="gs-select" style="flex: 1; font-size: 0.74rem;" @bind="RuntimeLauncher.SelectedGgufPath">
+            @if (RuntimeLauncher.AvailableModels.Count == 0)
+            {
+                <option value="">No .gguf models found in configured model directories</option>
+            }
+            @foreach (var m in RuntimeLauncher.AvailableModels)
+            {
+                <option value="@m.FullPath">@m.DisplayName</option>
+            }
+        </select>
+    </div>
+
+    <!-- Glacier.Inference Settings Card -->
+    <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+        <div class="d-flex align-items-center justify-content-between">
+            <div style="font-weight: 600; font-size: 0.82rem;">Glacier.Inference (Single-Node GPU/CPU)</div>
+            <span class="gs-runtime-status-pill">@RuntimeLauncher.InferenceStatusDetail</span>
+        </div>
+
+        <div class="gs-runtime-param-grid">
+            <div class="gs-runtime-param-field">
+                <label class="gs-runtime-param-label">Device (--device)</label>
+                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceDevice">
+                    <option value="auto">auto (Fastest GPU)</option>
+                    @foreach (var d in Devices.Where(d => !d.IsNpu))
+                    {
+                        <option value="@d.Id">@d.Id (@d.DedicatedVramGb.ToString("F1") GB)</option>
+                    }
+                    <option value="cpu">cpu</option>
+                </select>
+            </div>
+            <div class="gs-runtime-param-field">
+                <label class="gs-runtime-param-label">Engine (--engine)</label>
+                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceEngine">
+                    <option value="baremetal">baremetal (CUDA SASS)</option>
+                    <option value="cuda">cuda (Driver PTX)</option>
+                    <option value="vulkan">vulkan (SPIR-V)</option>
+                    <option value="directcompute">directcompute (DX12)</option>
+                    <option value="cpu">cpu (SIMD AVX-512)</option>
+                </select>
+            </div>
+            <div class="gs-runtime-param-field">
+                <label class="gs-runtime-param-label">HTTP Port (--port)</label>
+                <input type="number" class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferencePort" />
+            </div>
+            <div class="gs-runtime-param-field">
+                <label class="gs-runtime-param-label">Context (--ctx)</label>
+                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceContextSize">
+                    <option value="2048">2048 tokens</option>
+                    <option value="4096">4096 tokens</option>
+                    <option value="8192">8192 tokens</option>
+                    <option value="16384">16384 tokens</option>
+                    <option value="32768">32768 tokens</option>
+                </select>
+            </div>
+        </div>
+
+        <div class="gs-runtime-config-row" style="gap: 8px; flex-wrap: wrap;">
+            <label class="d-flex align-items-center gap-1" style="font-size: 0.74rem; cursor: pointer;">
+                <input type="checkbox" @bind="RuntimeLauncher.InferenceEnableSleepMemory" />
+                <span>Sleep Memory (<code>--sleep-memory</code>)</span>
+            </label>
+            @if (RuntimeLauncher.InferenceEnableSleepMemory)
+            {
+                <input type="text"
+                       class="gs-input"
+                       style="flex: 1; min-width: 180px; font-size: 0.72rem; padding: 4px 6px;"
+                       @bind="RuntimeLauncher.InferenceSleepCheckpointPath"
+                       placeholder="Optional --sleep-checkpoint (.gmoe)" />
+            }
+        </div>
+    </div>
+
+    <!-- NPU Sidecar Settings Card -->
+    <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+        <div class="d-flex align-items-center justify-content-between">
+            <div style="font-weight: 600; font-size: 0.82rem;">NPU Sidecar (FastFlowLM / Lemonade)</div>
+            <button type="button" class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeNpuSidecarAsync()">Probe NPU</button>
+        </div>
+
+        <label class="d-flex align-items-center gap-2" style="font-size: 0.75rem; cursor: pointer;">
+            <input type="checkbox" @bind="RuntimeLauncher.AllowNpuOffloadOnBusyGpu" />
+            <span>Offload LocalFastTool turns to NPU when GPU is busy/offline</span>
+        </label>
+
+        <label class="d-flex align-items-center gap-2" style="font-size: 0.75rem; cursor: pointer;">
+            <input type="checkbox" @bind="RuntimeLauncher.PreferNpuForLocalFastTool" />
+            <span>Prefer NPU for lightweight local tool turns</span>
+        </label>
+
+        <div class="gs-form-group">
+            <label class="gs-form-label">CUSTOM NPU SIDECAR URL OVERRIDE</label>
+            <input type="text"
+                   class="gs-input"
+                   @bind="RuntimeLauncher.NpuSidecarCustomEndpointUrl"
+                   placeholder="Optional NPU URL (e.g. http://127.0.0.1:52625)" />
+        </div>
+    </div>
+</div>
+
+@code {
+    [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+}

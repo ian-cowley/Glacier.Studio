@@ -1,1504 +1,182 @@
-@using System.IO
-@using System.Diagnostics
-@using System.Net.Http.Headers
-@using System.Runtime.InteropServices
-@using System.Runtime.Intrinsics
-@using System.Text.RegularExpressions
-@using Glacier.Studio.Services
 @using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
+@using Glacier.Studio.Components.Sidebar
+@using Glacier.Studio.Components.Chat
+@using Glacier.Studio.Components.Drawer
+@using Glacier.Studio.Components.Settings
 @inject GlacierStudioState StudioState
 @inject GlacierAgentEngine AgentEngine
 @inject GlacierConsoleService ConsoleService
 @inject GlacierDocTreePreviewService DocPreviewService
-@inject GlacierMcpManager McpManager
 @inject GlacierWorkspaceGraphService GraphService
 @inject GlacierRuntimeLauncherService RuntimeLauncher
-@inject IGlacierFolderPicker FolderPicker
-@inject IHttpClientFactory HttpClientFactory
 @inject IJSRuntime JS
 @implements IDisposable
 
 <PageTitle>Glacier Agent Studio (Antigravity 2) - Pure .NET 10</PageTitle>
 
-<div class="gs-container" data-ui-zoom="@StudioState.UiZoomPercent">
-    <!-- 1. LEFT SIDEBAR: CONVERSATIONS & WORKSPACE -->
-    <aside class="gs-sidebar">
-        <div class="gs-brand">
-            <div class="gs-brand-mark">G</div>
-            <div>
-                <div class="d-flex align-items-center">
-                    <span class="gs-brand-title">Glacier Studio</span>
-                    <span class="gs-brand-badge">v2.0</span>
-                </div>
-                <div class="gs-brand-subtitle">Autonomous .NET 10 Environment</div>
-            </div>
-        </div>
+<div class="gs-container" data-ui-zoom="@StudioState.UiZoomPercent" data-theme="@StudioState.Theme">
+    <StudioSidebar StateTick="@_stateTick"
+                   IsCollapsed="@_isSidebarCollapsed"
+                   OnToggleCollapse="() => _isSidebarCollapsed = !_isSidebarCollapsed"
+                   OnOpenSettings="OpenSettingsModal"
+                   OnWorkspaceSwitched="SyncWorkspaceServicesToActiveRoot" />
 
-        <button class="gs-new-chat-btn" @onclick="CreateNewChat">
-            <span>+</span> New Thread
-        </button>
+    <ChatPanel @ref="_chatPanel"
+               StateTick="@_stateTick"
+               IsSidebarCollapsed="@_isSidebarCollapsed"
+               IsRightPanelVisible="@_isRightPanelVisible"
+               ActiveTurnElapsedText="@GetActiveTurnElapsedText()"
+               OnToggleSidebar="() => _isSidebarCollapsed = !_isSidebarCollapsed"
+               OnToggleRightPanel="() => _isRightPanelVisible = !_isRightPanelVisible"
+               OnOpenCommandPalette="() => _isCommandPaletteOpen = true"
+               OnOpenSettings="OpenSettingsModal"
+               OnOpenRightTab="OpenRightDrawerTab"
+               OnSendPrompt="SendMessageAsync"
+               OnQuickCommand="ExecuteQuickActionAsync"
+               OnCancelExecution="CancelExecution"
+               OnRegenerateTurn="RegenerateTurnAsync"
+               OnEditAndReplay="EditAndReplayAsync" />
 
-        <!-- Session Search Box -->
-        <div class="gs-session-search-box">
-            <input class="gs-session-search-input" 
-                   placeholder="Filter threads..." 
-                   @bind="StudioState.SessionSearchQuery" 
-                   @bind:event="oninput" />
-            @if (!string.IsNullOrEmpty(StudioState.SessionSearchQuery))
-            {
-                <button class="gs-search-clear-btn" @onclick='() => StudioState.SessionSearchQuery = ""'>✕</button>
-            }
-        </div>
-
-        <!-- Sessions List -->
-        <div class="gs-sessions-section">
-            <div class="gs-section-label">
-                <span>Threads</span>
-                <span class="gs-session-count-badge">@StudioState.Sessions.Count</span>
-            </div>
-
-            @{
-                var filtered = StudioState.FilteredSessions.ToList();
-            }
-
-            @if (filtered.Count == 0)
-            {
-                <div class="gs-no-sessions">No matching threads</div>
-            }
-
-            @foreach (var s in filtered)
-            {
-                <div class="gs-session-item @(s.Id == StudioState.ActiveSession.Id ? "active" : "")"
-                     @onclick="() => SelectSession(s.Id)">
-                    <div style="overflow: hidden;">
-                        <div class="gs-session-title" title="@s.Title">@s.Title</div>
-                        <div class="gs-session-time">@s.UpdatedAt.ToString("HH:mm") · @s.Messages.Count msgs</div>
-                    </div>
-                    @if (StudioState.Sessions.Count > 1)
-                    {
-                        <button class="gs-session-delete" 
-                                @onclick:stopPropagation="true" 
-                                @onclick="() => DeleteSession(s.Id)" 
-                                title="Delete thread">✕</button>
-                    }
-                </div>
-            }
-        </div>
-
-        <!-- Projects / Workspaces Section (Antigravity-style) -->
-        <div class="gs-projects-section">
-            <div class="gs-section-label">
-                <span>Projects</span>
-                <button class="gs-project-add-btn" @onclick="BrowseOrToggleProjectInputAsync" title="Select project folder">+</button>
-            </div>
-            @if (ShowAddProjectInput)
-            {
-                <div class="gs-project-input-row">
-                    <input class="gs-project-path-input"
-                           placeholder="C:\path\to\project"
-                           @bind="NewProjectPath"
-                           @bind:event="oninput"
-                           @onkeydown="HandleNewProjectKeyDown" />
-                    <button class="gs-project-confirm-btn" @onclick="AddAndSwitchProject" title="Set project">Go</button>
-                </div>
-                @if (!string.IsNullOrEmpty(ProjectSwitchError))
-                {
-                    <div class="gs-project-error">@ProjectSwitchError</div>
-                }
-            }
-            <div class="gs-projects-list">
-                @foreach (var proj in StudioState.Projects)
-                {
-                    bool isActiveProj = string.Equals(proj, StudioState.ActiveWorkspaceRoot, StringComparison.OrdinalIgnoreCase);
-                    string projName = Path.GetFileName(proj.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                    if (string.IsNullOrEmpty(projName)) projName = proj;
-                    <div class="gs-project-item @(isActiveProj ? "active" : "")"
-                         @onclick="() => SwitchWorkspaceProject(proj)"
-                         title="@proj">
-                        <span class="gs-status-dot @(isActiveProj ? "online" : "idle")"></span>
-                        <span class="gs-project-name">@projName</span>
-                        @if (StudioState.Projects.Count > 1 && !isActiveProj)
-                        {
-                            <button class="gs-session-delete"
-                                    @onclick:stopPropagation="true"
-                                    @onclick="() => RemoveWorkspaceProject(proj)"
-                                    title="Remove project">✕</button>
-                        }
-                    </div>
-                }
-            </div>
-        </div>
-
-        <div class="gs-sidebar-footer">
-            <div class="gs-workspace-row">
-                <span class="gs-status-dot online"></span>
-                <button class="gs-workspace-pill gs-workspace-btn"
-                        @onclick="BrowseOrToggleProjectInputAsync"
-                        title="@ConsoleService.CurrentWorkingDirectory (click to select project folder)">
-                    @Path.GetFileName(ConsoleService.CurrentWorkingDirectory)
-                </button>
-                <span style="margin-left:auto; color:#6b7280; font-size:0.68rem;">@GraphService.NodeCount symbols</span>
-            </div>
-            <div class="gs-zoom-row" title="UI Zoom">
-                <span class="gs-zoom-label">Zoom</span>
-                <div class="gs-zoom-controls">
-                    <button class="gs-zoom-btn" @onclick="ZoomOutUi" title="Zoom Out (-10%)">-</button>
-                    <button class="gs-zoom-value" @onclick="ResetZoomUi" title="Reset Zoom (100%)">@(StudioState.UiZoomPercent)%</button>
-                    <button class="gs-zoom-btn" @onclick="ZoomInUi" title="Zoom In (+10%)">+</button>
-                </div>
-            </div>
-            <button class="gs-settings-trigger-btn" @onclick='() => OpenSettingsModal("models")' title="Configure Models, Endpoints, and MCP Servers">
-                <span>Settings &amp; Connections</span>
-                <span style="color:#6b7280; font-size:0.75rem;">⚙</span>
-            </button>
-        </div>
-    </aside>
-
-    <!-- 2. MIDDLE CHAT & AGENT CANVAS -->
-    <main class="gs-chat-panel">
-        <header class="gs-chat-header">
-            <div class="gs-chat-header-left">
-                <span class="gs-chat-header-title">@StudioState.ActiveSession.Title</span>
-                <span class="gs-status-badge @StudioState.ExecutionStatus.ToString().ToLowerInvariant()">
-                    @StudioState.StatusText
-                </span>
-                <div class="gs-header-model-picker" title="Switch active inference model on the fly">
-                    <span class="gs-status-dot @GetActiveProviderDotClass()"></span>
-                    <select class="gs-header-model-select" value="@StudioState.Provider.ToString()" @onchange="OnComposerModelChanged" title="Switch active model mid-conversation">
-                        <optgroup label="Heterogeneous Cluster">
-                            <option value="LocalGlacierDistributed">🏔️ Glacier Grandmaster (14B · 4060 + 890M)</option>
-                            <option value="ClusterBeastCoder">⚡ Beast Desktop (Qwen2.5-Coder-14B · RTX 3060)</option>
-                        </optgroup>
-                        <optgroup label="Local Engines">
-                            <option value="LocalGlacierInference">💻 Glacier.Inference (:5055)</option>
-                            <option value="LocalNpuSidecar">🧠 NPU Sidecar (FLM / Lemonade)</option>
-                            <option value="LocalOllama">🦙 Ollama (:11434)</option>
-                            <option value="LocalLMStudio">🧪 LM Studio (:1234)</option>
-                        </optgroup>
-                        <optgroup label="Cloud &amp; Custom">
-                            <option value="RemoteGemini">☁️ Gemini 2.5</option>
-                            <option value="RemoteOpenAI">☁️ OpenAI</option>
-                            <option value="LocalCustom">🌐 Custom Endpoint</option>
-                        </optgroup>
-                    </select>
-                </div>
-            </div>
-            <div class="d-flex align-items-center gap-2">
-                <button class="gs-btn-export" @onclick='() => ExportSession("md")' title="Export thread to Markdown (.md)">
-                    Export .md
-                </button>
-                <button class="gs-btn-export" @onclick='() => ExportSession("json")' title="Export thread to JSON (.json)">
-                    Export .json
-                </button>
-                <button class="gs-btn-export" @onclick="() => IsRightPanelVisible = !IsRightPanelVisible" title="@(IsRightPanelVisible ? "Hide Inspector Panel" : "Show Inspector Panel")">
-                    @(IsRightPanelVisible ? "Hide Panel" : "Show Panel")
-                </button>
-            </div>
-        </header>
-
-        @if (!string.IsNullOrEmpty(ExportNotification))
-        {
-            <div class="gs-export-banner">
-                <span>@ExportNotification</span>
-                <button class="gs-banner-close" @onclick='() => ExportNotification = ""'>✕</button>
-            </div>
-        }
-
-        <div class="gs-chat-messages" id="messagesContainer">
-            @{
-                var displayTurns = GetGroupedDisplayTurns(StudioState.ActiveSession.Messages);
-            }
-            @for (int tIdx = 0; tIdx < displayTurns.Count; tIdx++)
-            {
-                var turn = displayTurns[tIdx];
-                bool isLastTurn = tIdx == displayTurns.Count - 1;
-
-                if (turn.Role == "user")
-                {
-                    var userMsg = turn.Messages[0];
-                    <div class="gs-message-card user">
-                        <div class="gs-message-content-wrapper">
-                            <div class="gs-message-bubble">
-                                @((MarkupString)GlacierMarkdownRenderer.Render(userMsg.Content))
-                            </div>
-                            <div class="gs-msg-footer" style="justify-content: flex-end;">
-                                <span class="gs-msg-footer-timestamp">@userMsg.Timestamp.ToString("HH:mm")</span>
-                                <button class="gs-msg-footer-copy-btn"
-                                        @onclick="() => SetInput(userMsg.Content)"
-                                        title="Load prompt into composer">
-                                    Reuse
-                                </button>
-                                <button class="gs-msg-footer-copy-btn @(_copiedMessageId == userMsg.Id ? "copied" : "")"
-                                        @onclick="() => CopyEntireResponseAsync(userMsg.Content, userMsg.Id)"
-                                        title="Copy prompt">
-                                    @(_copiedMessageId == userMsg.Id ? "Copied" : "Copy")
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                }
-                else
-                {
-                    string turnId = turn.Messages[0].Id;
-                    var lastMsg = turn.Messages[^1];
-                    bool isActiveBuildingTurn = isLastTurn && StudioState.IsExecutingTurn;
-
-                    <div class="gs-message-card assistant">
-                        <div class="gs-message-content-wrapper">
-                            @foreach (var msg in turn.Messages)
-                            {
-                                var (cleanContent, thoughtContent) = ExtractThinking(msg);
-
-                                <!-- Strategic Execution Plan Accordion -->
-                                @if (!string.IsNullOrEmpty(msg.ExecutionPlan))
-                                {
-                                    <div class="gs-plan-card">
-                                        <div class="gs-plan-header" @onclick="() => msg.IsPlanExpanded = !msg.IsPlanExpanded">
-                                            <div class="d-flex align-items-center gap-2">
-                                                <span class="gs-step-chevron">@(msg.IsPlanExpanded ? "▾" : "▸")</span>
-                                                <span class="gs-plan-title">Execution Plan</span>
-                                                <span class="gs-plan-pill">Clavier Policy</span>
-                                            </div>
-                                            <span class="gs-plan-toggle">@(msg.IsPlanExpanded ? "Hide" : "View")</span>
-                                        </div>
-                                        @if (msg.IsPlanExpanded)
-                                        {
-                                            <div class="gs-plan-body">
-                                                @((MarkupString)GlacierMarkdownRenderer.Render(msg.ExecutionPlan))
-                                            </div>
-                                        }
-                                    </div>
-                                }
-
-                                <!-- Collapsible Thinking / Reasoning Block -->
-                                @if (!string.IsNullOrEmpty(thoughtContent))
-                                {
-                                    bool isExpanded = IsThinkingExpanded(msg);
-                                    <div class="gs-thinking-card">
-                                        <div class="gs-thinking-header" @onclick="() => ToggleThinking(msg)">
-                                            <span class="gs-step-chevron">@(isExpanded ? "▾" : "▸")</span>
-                                            <span>Thought process</span>
-                                            <span class="gs-thinking-toggle-btn">
-                                                @(isExpanded ? "Hide" : "Expand")
-                                            </span>
-                                        </div>
-                                        @if (isExpanded)
-                                        {
-                                            <div class="gs-thinking-body">@((MarkupString)GlacierMarkdownRenderer.Render(thoughtContent))</div>
-                                        }
-                                    </div>
-                                }
-
-                                <!-- Tool Execution Steps (Antigravity compact row style) -->
-                                @if (msg.ToolCalls.Count > 0)
-                                {
-                                    @foreach (var tool in msg.ToolCalls)
-                                    {
-                                        <div class="gs-tool-call-card @(tool.IsSuccess ? "success" : "failed")">
-                                            <div class="gs-tool-call-header" @onclick="() => tool.IsExpanded = !tool.IsExpanded">
-                                                <div class="d-flex align-items-center gap-2">
-                                                    <span class="gs-step-chevron">@(tool.IsExpanded ? "▾" : "▸")</span>
-                                                    <span class="gs-tool-status-dot @(tool.IsSuccess ? "success" : "failed")"></span>
-                                                    <span class="gs-tool-call-badge">@tool.ToolName</span>
-                                                    <span class="gs-tool-duration">@tool.Duration.TotalMilliseconds.ToString("F0") ms</span>
-                                                </div>
-                                                <span class="gs-tool-toggle">@(tool.IsExpanded ? "Hide" : "Output")</span>
-                                            </div>
-                                            @if (tool.IsExpanded)
-                                            {
-                                                <div class="gs-tool-call-details">
-                                                    <div class="gs-tool-section-label">Arguments</div>
-                                                    <pre class="gs-tool-call-args"><code>@tool.ArgumentsJson</code></pre>
-                                                    @if (!string.IsNullOrEmpty(tool.ResultOutput))
-                                                    {
-                                                        <div class="gs-tool-section-label">Output</div>
-                                                        <pre class="gs-tool-call-result"><code>@tool.ResultOutput</code></pre>
-                                                    }
-                                                </div>
-                                            }
-                                        </div>
-                                    }
-                                }
-
-                                <!-- Message Body with Live Markdown Rendering -->
-                                @if (!string.IsNullOrEmpty(cleanContent))
-                                {
-                                    <div class="gs-message-bubble">
-                                        @((MarkupString)GlacierMarkdownRenderer.Render(cleanContent))
-                                    </div>
-                                }
-                            }
-
-                            @if (isActiveBuildingTurn)
-                            {
-                                <!-- Live 3-Dot Animation & Elapsed Timer while Response is Being Built -->
-                                <div class="gs-turn-live-bar">
-                                    <span class="gs-typing-dots" aria-hidden="true">
-                                        <span></span>
-                                        <span></span>
-                                        <span></span>
-                                    </span>
-                                    <span class="gs-turn-live-status">@StudioState.StatusText</span>
-                                    <span class="gs-turn-timer-pill">@GetActiveTurnElapsedText()</span>
-                                </div>
-                            }
-
-                            <!-- Single Unified Footer at the Bottom of the Entire Response Turn -->
-                            <div class="gs-msg-footer">
-                                <button class="gs-msg-footer-copy-btn @(_copiedMessageId == turnId ? "copied" : "")"
-                                        @onclick="() => CopyUnifiedTurnAsync(turn.Messages, turnId)"
-                                        title="Copy full response turn to clipboard">
-                                    @(_copiedMessageId == turnId ? "Copied" : "Copy response")
-                                </button>
-                                @if (!isActiveBuildingTurn && lastMsg.DurationSeconds is > 0)
-                                {
-                                    <span class="gs-msg-footer-duration" title="Turn completion time">
-                                        ⏱ @(lastMsg.DurationSeconds.Value.ToString("F1"))s@(lastMsg.TokensPerSecond is > 0 ? $" · {lastMsg.TokensPerSecond.Value:F1} tok/s" : "")
-                                    </span>
-                                }
-                                <span class="gs-msg-footer-timestamp">@lastMsg.Timestamp.ToString("HH:mm")</span>
-                            </div>
-                        </div>
-                    </div>
-                }
-            }
-        </div>
-
-        <!-- Antigravity-Style Unified Composer Box with Slash Command Autocomplete -->
-        <div class="gs-chat-input-bar">
-            <div class="gs-slash-menu-container">
-                @if (_isSlashMenuOpen && _filteredSlashCommands.Count > 0)
-                {
-                    <div class="gs-slash-menu" id="slashMenuPopup">
-                        @for (int i = 0; i < _filteredSlashCommands.Count; i++)
-                        {
-                            var cmd = _filteredSlashCommands[i];
-                            int index = i;
-                            <div class="gs-slash-item @(index == _selectedSlashIndex ? "selected" : "")"
-                                 @onclick="() => SelectSlashCommand(cmd)"
-                                 @onmouseenter="() => _selectedSlashIndex = index">
-                                <span class="gs-slash-icon">
-                                    @((MarkupString)GetSlashIconSvg(cmd.IconType))
-                                </span>
-                                <span class="gs-slash-name">@cmd.Command</span>
-                                <span class="gs-slash-desc">@cmd.Description</span>
-                                @if (!string.IsNullOrEmpty(cmd.Category))
-                                {
-                                    <span class="gs-slash-category-tag">@cmd.Category</span>
-                                }
-                            </div>
-                        }
-                    </div>
-                }
-
-                <div class="gs-composer-box">
-                    <textarea class="gs-textarea" 
-                              placeholder="Ask Glacier Agent to inspect, search, edit, build, test... (type / for commands &amp; tools)"
-                              @bind="CurrentInput"
-                              @bind:event="oninput"
-                              @onkeydown="HandleKeyDown"
-                              rows="2"></textarea>
-
-                    <div class="gs-composer-footer">
-                        <div class="d-flex align-items-center gap-2">
-                            <div class="gs-composer-model-picker" title="Switch active model mid-conversation">
-                                <span class="gs-status-dot @GetActiveProviderDotClass()"></span>
-                                <select class="gs-composer-model-select" value="@StudioState.Provider.ToString()" @onchange="OnComposerModelChanged" title="Switch active model mid-conversation">
-                                    <optgroup label="Heterogeneous Cluster">
-                                        <option value="LocalGlacierDistributed">🏔️ Glacier Grandmaster (14B · 4060 + 890M)</option>
-                                        <option value="ClusterBeastCoder">⚡ Beast Desktop (Qwen2.5-Coder-14B · RTX 3060)</option>
-                                    </optgroup>
-                                    <optgroup label="Local Engines">
-                                        <option value="LocalGlacierInference">💻 Glacier.Inference (:5055)</option>
-                                        <option value="LocalNpuSidecar">🧠 NPU Sidecar (FLM / Lemonade)</option>
-                                        <option value="LocalOllama">🦙 Ollama (:11434)</option>
-                                        <option value="LocalLMStudio">🧪 LM Studio (:1234)</option>
-                                    </optgroup>
-                                    <optgroup label="Cloud &amp; Custom">
-                                        <option value="RemoteGemini">☁️ Gemini 2.5</option>
-                                        <option value="RemoteOpenAI">☁️ OpenAI</option>
-                                        <option value="LocalCustom">🌐 Custom Endpoint</option>
-                                    </optgroup>
-                                </select>
-                            </div>
-                            <button type="button" class="gs-composer-util-btn" @onclick='() => OpenSettingsModal("models")' title="Advanced Model &amp; Endpoint Settings">
-                                ⚙
-                            </button>
-                            @if (StudioState.Provider == ModelServerProvider.LocalGlacierInference && RuntimeLauncher.InferenceState != RuntimeHealthState.Online)
-                            {
-                                <button type="button" class="gs-runtime-quick-btn"
-                                        disabled="@(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting)"
-                                        @onclick="() => RuntimeLauncher.StartInferenceServerAsync()"
-                                        title="Launch local Glacier.Inference server on :5055">
-                                    @(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting ? "Starting :5055..." : "▶ Start :5055")
-                                </button>
-                            }
-                            else if (StudioState.Provider == ModelServerProvider.LocalGlacierDistributed && RuntimeLauncher.DistributedState != RuntimeHealthState.Online)
-                            {
-                                <button type="button" class="gs-runtime-quick-btn"
-                                        disabled="@(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting)"
-                                        @onclick="() => RuntimeLauncher.StartDistributedServerAsync()"
-                                        title="Launch local Glacier.Cluster / Serve on :8080">
-                                    @(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting ? "Starting :8080..." : "▶ Start :8080")
-                                </button>
-                            }
-                            else if (StudioState.Provider == ModelServerProvider.ClusterBeastCoder && RuntimeLauncher.BeastClusterState != RuntimeHealthState.Online)
-                            {
-                                <button type="button" class="gs-runtime-quick-btn"
-                                        disabled="@(RuntimeLauncher.BeastClusterState == RuntimeHealthState.Starting)"
-                                        @onclick="() => RuntimeLauncher.StartBeastRemoteServerAsync()"
-                                        title="Start remote Qwen-Coder daemon on Beast Desktop">
-                                    @(RuntimeLauncher.BeastClusterState == RuntimeHealthState.Starting ? "Starting Beast..." : "▶ Start Beast")
-                                </button>
-                            }
-                            <button type="button" class="gs-composer-util-btn"
-                                    @onclick='() => OpenRightDrawerTab("telemetry")'
-                                    title="Open Local Inference Runtimes &amp; Hardware panel">
-                                Runtimes
-                            </button>
-                            <button type="button" class="gs-composer-util-btn"
-                                    @onclick='() => SetInput("/team ")'
-                                    title="Run Heterogeneous Agent Team (Host Architect + Beast Coder)">
-                                🚀 Team
-                            </button>
-                            @if (StudioState.ActiveSession.Messages.Count > 1)
-                            {
-                                <button type="button" class="gs-composer-util-btn"
-                                        @onclick='() => ExecuteQuickActionAsync("/clear")'
-                                        title="Clear current conversation">
-                                    Clear thread
-                                </button>
-                            }
-                        </div>
-
-                        <div>
-                            @if (StudioState.ExecutionStatus == AgentExecutionStatus.Thinking || 
-                                 StudioState.ExecutionStatus == AgentExecutionStatus.StreamingResponse || 
-                                 StudioState.ExecutionStatus == AgentExecutionStatus.ExecutingTool || 
-                                 StudioState.ExecutionStatus == AgentExecutionStatus.ExecutingTools)
-                            {
-                                <button class="gs-btn-stop" @onclick="CancelExecution">Stop</button>
-                            }
-                            else
-                            {
-                                <button class="gs-btn-send" @onclick="SendMessageAsync">Send ↵</button>
-                            }
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </main>
-
-    <!-- 3. RIGHT AUXILIARY PANEL: DOC PREVIEWS, CONSOLE, KNOWLEDGE GRAPH & TELEMETRY -->
-    @if (IsRightPanelVisible)
+    @if (_isRightPanelVisible)
     {
-        <aside class="gs-aux-panel">
-            <nav class="gs-aux-nav">
-                <button class="gs-aux-tab @(StudioState.ActiveRightTab == "doc" ? "active" : "")"
-                        @onclick='() => StudioState.ActiveRightTab = "doc"'>
-                    Document
-                </button>
-                <button class="gs-aux-tab @(StudioState.ActiveRightTab == "console" ? "active" : "")"
-                        @onclick='() => StudioState.ActiveRightTab = "console"'>
-                    Terminal (@ConsoleService.Logs.Count)
-                </button>
-                <button class="gs-aux-tab @(StudioState.ActiveRightTab == "graph" ? "active" : "")"
-                        @onclick='() => StudioState.ActiveRightTab = "graph"'>
-                    Graph (@GraphService.NodeCount)
-                </button>
-                <button class="gs-aux-tab @(StudioState.ActiveRightTab == "telemetry" ? "active" : "")"
-                        @onclick='() => StudioState.ActiveRightTab = "telemetry"'>
-                    System
-                </button>
-            </nav>
-
-            <div class="gs-aux-body">
-                @if (StudioState.ActiveRightTab == "doc")
-                {
-                    <!-- DOCUMENT PREVIEW WITH GLACIER.DOCTREE AST -->
-                    <div class="gs-doc-header">
-                        <div>
-                            <div class="gs-doc-title">@DocPreviewService.ActiveDocument.Title</div>
-                            <div class="gs-doc-meta">
-                                <span>@DocPreviewService.ActiveDocument.WordCount words</span>
-                                <span>~@DocPreviewService.ActiveDocument.EstimatedTokens tokens</span>
-                            </div>
-                        </div>
-                        <div class="d-flex align-items-center gap-2">
-                            <button class="gs-toggle-btn @(IsDocOutlineVisible ? "active" : "")" 
-                                    @onclick="() => IsDocOutlineVisible = !IsDocOutlineVisible" 
-                                    title="Toggle Document Outline">
-                                Outline
-                            </button>
-                            <div class="gs-view-toggle">
-                                <button class="gs-toggle-btn @(IsDocFormattedView ? "active" : "")" 
-                                        @onclick="() => IsDocFormattedView = true" 
-                                        title="Formatted Preview">Preview</button>
-                                <button class="gs-toggle-btn @(!IsDocFormattedView ? "active" : "")" 
-                                        @onclick="() => IsDocFormattedView = false" 
-                                        title="Raw Markdown">Raw</button>
-                            </div>
-
-                            <select class="gs-select" style="width: 135px;" @onchange="OnWorkspaceFilePicked">
-                                <option value="">Open file...</option>
-                                @foreach (var file in DocPreviewService.GetWorkspaceAvailableFiles())
-                                {
-                                    <option value="@file">@file</option>
-                                }
-                            </select>
-                        </div>
-                    </div>
-
-                    <div class="gs-doc-layout">
-                        @if (IsDocOutlineVisible)
-                        {
-                            <div class="gs-doc-outline">
-                                <div class="gs-outline-header">
-                                    <span>Outline</span>
-                                    <span class="gs-outline-badge">@DocPreviewService.ActiveDocument.Outline.Count</span>
-                                </div>
-                                @if (DocPreviewService.ActiveDocument.Outline.Count == 0)
-                                {
-                                    <div style="font-size: 0.72rem; color: #6b7280; padding: 6px;">No headings</div>
-                                }
-                                @foreach (var item in DocPreviewService.ActiveDocument.Outline)
-                                {
-                                    <div class="gs-outline-item l@(item.Level) @(item.LineNumber == SelectedOutlineLine ? "selected" : "")"
-                                         @onclick="() => NavigateToHeading(item.LineNumber)">
-                                        <span class="gs-outline-line-badge">L@(item.LineNumber)</span>
-                                        <span class="gs-outline-text" title="@item.Title">@item.Title</span>
-                                    </div>
-                                }
-                            </div>
-                        }
-
-                        <div class="gs-doc-viewer-container" id="docViewerContainer">
-                            @if (IsDocFormattedView)
-                            {
-                                <div class="gs-doc-viewer formatted">
-                                    @((MarkupString)DocPreviewService.ActiveDocument.FormattedHtml)
-                                </div>
-                            }
-                            else
-                            {
-                                <pre class="gs-doc-viewer raw"><code>@DocPreviewService.ActiveDocument.RawContent</code></pre>
-                            }
-                        </div>
-                    </div>
-                }
-                else if (StudioState.ActiveRightTab == "console")
-                {
-                    <!-- LIVE INTERACTIVE CONSOLE -->
-                    <div class="gs-console-tab">
-                        <div class="gs-terminal-window" id="consoleLogWindow">
-                            @foreach (var log in ConsoleService.Logs)
-                            {
-                                <div class="gs-console-line">
-                                    <span class="gs-console-time">@log.Timestamp.ToString("HH:mm:ss")</span>
-                                    <span class="gs-console-src @log.Source.ToLowerInvariant()">@log.Source</span>
-                                    <span class="gs-console-msg @(log.IsError ? "error" : "")">@((MarkupString)log.HtmlMessage)</span>
-                                </div>
-                            }
-                        </div>
-
-                        <div class="gs-console-input-bar">
-                            <div class="gs-quick-commands">
-                                <span class="gs-quick-cmd" @onclick='() => RunQuickCommand("git status")'>git status</span>
-                                <span class="gs-quick-cmd" @onclick='() => RunQuickCommand("git log -n 3 --oneline")'>git log</span>
-                                <span class="gs-quick-cmd" @onclick='() => RunQuickCommand("dotnet --version")'>dotnet --version</span>
-                                <span class="gs-quick-cmd" @onclick='() => RunQuickCommand("dir")'>dir</span>
-                                <span class="gs-quick-cmd" @onclick="ClearConsole">clear</span>
-                            </div>
-
-                            <div class="gs-console-cmd-row">
-                                <span class="gs-prompt-prefix" title="@ConsoleService.CurrentWorkingDirectory">
-                                    PS @Path.GetFileName(ConsoleService.CurrentWorkingDirectory)&gt;
-                                </span>
-                                <input class="gs-console-input" 
-                                       placeholder="Run command..." 
-                                       @bind="UserConsoleCommand"
-                                       @onkeydown="HandleConsoleKeyDown" />
-                                <button class="gs-console-btn" @onclick="ExecuteUserConsoleCommand">Run</button>
-                            </div>
-                        </div>
-                    </div>
-                }
-                else if (StudioState.ActiveRightTab == "graph")
-                {
-                    <!-- IN-PROCESS GLACIER.GRAPH KNOWLEDGE GRAPH INSPECTOR -->
-                    <div class="gs-mcp-tab">
-                        <div class="d-flex align-items-center justify-content-between" style="margin-bottom: 4px;">
-                            <div style="font-size: 0.82rem; font-weight: 600; color: #e5e7eb;">
-                                Workspace Knowledge Graph
-                            </div>
-                            <span class="gs-outline-badge">@GraphService.NodeCount nodes · @GraphService.EdgeCount edges · @GraphService.SemanticChunkCount chunks · @GraphService.EmbeddingModeLabel</span>
-                        </div>
-
-                        <div class="gs-console-cmd-row" style="margin-bottom: 8px;">
-                            <input class="gs-console-input"
-                                   placeholder="Filter project or symbol (e.g. Glacier.Gpu, GpuBuffer)..."
-                                   @bind="GraphQueryInput"
-                                   @bind:event="oninput" />
-                        </div>
-
-                        <div class="gs-quick-commands" style="margin-bottom: 10px;">
-                            <span class="gs-quick-cmd" @onclick='() => GraphQueryInput = "Workspace"'>Workspace</span>
-                            <span class="gs-quick-cmd" @onclick='() => GraphQueryInput = "Glacier.Gpu"'>Glacier.Gpu</span>
-                            <span class="gs-quick-cmd" @onclick='() => GraphQueryInput = "Glacier.Clavier"'>Glacier.Clavier</span>
-                            <span class="gs-quick-cmd" @onclick='() => GraphQueryInput = "Glacier.Graph"'>Glacier.Graph</span>
-                            <span class="gs-quick-cmd" @onclick='() => GraphQueryInput = "Glacier.Studio"'>Glacier.Studio</span>
-                        </div>
-
-                        <div class="gs-doc-viewer formatted" style="padding: 12px; border: 1px solid #262932; border-radius: 6px; background: #121318; overflow-y: auto;">
-                            @((MarkupString)GlacierMarkdownRenderer.Render(GraphService.QueryNeighborhoodSummary(string.IsNullOrWhiteSpace(GraphQueryInput) ? "Workspace" : GraphQueryInput, maxEdges: 30)))
-                        </div>
-                    </div>
-                }
-                else if (StudioState.ActiveRightTab == "telemetry")
-                {
-                    <!-- SYSTEM, LOCAL INFERENCE RUNTIMES & HARDWARE TELEMETRY -->
-                    <div class="gs-telemetry-tab">
-                        <!-- LOCAL INFERENCE RUNTIMES (GLACIER.INFERENCE & GLACIER.CLUSTER / SERVE) -->
-                        <div class="gs-section-label" style="margin-bottom: 4px; display:flex; align-items:center; justify-content:space-between;">
-                            <span>Local Inference Runtimes</span>
-                            <button class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeAllRuntimesAsync()" style="padding: 2px 8px; font-size: 0.65rem;">Check Status</button>
-                        </div>
-
-                        <div class="gs-runtime-model-bar">
-                            <span class="gs-runtime-model-label">GGUF Weight</span>
-                            <select class="gs-select" style="flex: 1; font-size: 0.72rem;" @bind="RuntimeLauncher.SelectedGgufPath">
-                                @if (RuntimeLauncher.AvailableModels.Count == 0)
-                                {
-                                    <option value="">No .gguf models found in configured model directories</option>
-                                }
-                                @foreach (var m in RuntimeLauncher.AvailableModels)
-                                {
-                                    <option value="@m.FullPath">@m.DisplayName</option>
-                                }
-                            </select>
-                        </div>
-
-                        <!-- 1. Glacier.Inference (Single-Node Bare-Metal GPU Server) -->
-                        <div class="gs-runtime-card @(RuntimeLauncher.InferenceState == RuntimeHealthState.Online ? "online" : "")">
-                            <div class="gs-runtime-card-header">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-status-dot @GetHealthDotClass(RuntimeLauncher.InferenceState)"></span>
-                                    <div>
-                                        <div class="gs-runtime-name">Glacier.Inference</div>
-                                        <div class="gs-runtime-sub">Single-Node Bare-Metal GPU Server · :@RuntimeLauncher.InferencePort · @(RuntimeLauncher.IsInferenceProjectPresent ? "CLI Ready" : "Missing")</div>
-                                    </div>
-                                </div>
-                                <span class="gs-runtime-status-pill @GetHealthDotClass(RuntimeLauncher.InferenceState)">
-                                    @RuntimeLauncher.InferenceStatusDetail
-                                </span>
-                            </div>
-
-                            <div class="gs-runtime-param-grid">
-                                <div class="gs-runtime-param-field">
-                                    <label class="gs-runtime-param-label">Device (--device)</label>
-                                    <select class="gs-select" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.InferenceDevice">
-                                        <option value="nvidia-rtx-4060">nvidia-rtx-4060</option>
-                                        <option value="auto">auto (Fastest GPU)</option>
-                                        @foreach (var d in _cachedDevices.Where(d => !d.IsNpu))
-                                        {
-                                            @if (!string.Equals(d.Id, "nvidia-rtx-4060", StringComparison.OrdinalIgnoreCase))
-                                            {
-                                                <option value="@d.Id">@d.Id (@d.DedicatedVramGb.ToString("F1") GB)</option>
-                                            }
-                                        }
-                                        <option value="cpu">cpu</option>
-                                    </select>
-                                </div>
-                                <div class="gs-runtime-param-field">
-                                    <label class="gs-runtime-param-label">Engine (--engine)</label>
-                                    <select class="gs-select" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.InferenceEngine">
-                                        <option value="baremetal">baremetal (CUDA SASS)</option>
-                                        <option value="cuda">cuda (Driver PTX)</option>
-                                        <option value="vulkan">vulkan (SPIR-V)</option>
-                                        <option value="directcompute">directcompute (DX12)</option>
-                                        <option value="cpu">cpu (SIMD AVX-512)</option>
-                                    </select>
-                                </div>
-                                <div class="gs-runtime-param-field">
-                                    <label class="gs-runtime-param-label">HTTP Port (--port)</label>
-                                    <input type="number" class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.InferencePort" />
-                                </div>
-                                <div class="gs-runtime-param-field">
-                                    <label class="gs-runtime-param-label">Context (--ctx)</label>
-                                    <select class="gs-select" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.InferenceContextSize">
-                                        <option value="2048">2048 tokens</option>
-                                        <option value="4096">4096 tokens</option>
-                                        <option value="8192">8192 tokens</option>
-                                        <option value="16384">16384 tokens</option>
-                                        <option value="32768">32768 tokens</option>
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div class="gs-runtime-config-row" style="gap: 8px; flex-wrap: wrap;">
-                                <label class="d-flex align-items-center gap-1" style="font-size: 0.7rem; cursor: pointer;">
-                                    <input type="checkbox" @bind="RuntimeLauncher.InferenceEnableSleepMemory" />
-                                    <span>Sleep Memory (<code>--sleep-memory</code>)</span>
-                                </label>
-                                @if (RuntimeLauncher.InferenceEnableSleepMemory)
-                                {
-                                    <input type="text"
-                                           class="gs-input"
-                                           style="flex: 1; min-width: 160px; font-size: 0.7rem; padding: 3px 6px;"
-                                           @bind="RuntimeLauncher.InferenceSleepCheckpointPath"
-                                           placeholder="Optional --sleep-checkpoint (.gmoe)"
-                                           title="Checkpoint path passed as --sleep-checkpoint" />
-                                }
-                            </div>
-
-                            <div class="gs-runtime-actions">
-                                <span class="gs-runtime-meta">
-                                    Device: <code>@RuntimeLauncher.InferenceDevice</code> · Engine: <code>@RuntimeLauncher.InferenceEngine</code> · Ctx: <code>@RuntimeLauncher.InferenceContextSize</code>
-                                </span>
-                                <div class="d-flex align-items-center gap-2">
-                                    @if (RuntimeLauncher.InferenceState == RuntimeHealthState.Online)
-                                    {
-                                        @if (StudioState.Provider != ModelServerProvider.LocalGlacierInference)
-                                        {
-                                            <button class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateInferenceInStudio()">Use Active</button>
-                                        }
-                                        else
-                                        {
-                                            <span class="gs-runtime-active-tag">Active</span>
-                                        }
-                                        <button class="gs-runtime-btn stop" @onclick="() => RuntimeLauncher.StopInferenceServerAsync()">Stop</button>
-                                    }
-                                    else
-                                    {
-                                        <button class="gs-runtime-btn start"
-                                                disabled="@(!RuntimeLauncher.IsInferenceProjectPresent || RuntimeLauncher.InferenceState == RuntimeHealthState.Starting)"
-                                                @onclick="() => RuntimeLauncher.StartInferenceServerAsync()">
-                                            @(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting ? "Starting..." : "Start Server")
-                                        </button>
-                                    }
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- 1b. Sleep Memory (MoE Consolidation Daemon) -->
-                        <div class="gs-runtime-card @(RuntimeLauncher.SleepEnabled ? "online" : "")">
-                            <div class="gs-runtime-card-header">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-status-dot @(RuntimeLauncher.SleepEnabled ? "online" : "offline")"></span>
-                                    <div>
-                                        <div class="gs-runtime-name">Sleep Memory (MoE Consolidation)</div>
-                                        <div class="gs-runtime-sub">@RuntimeLauncher.SleepStatusDetail</div>
-                                    </div>
-                                </div>
-                                <div class="d-flex align-items-center gap-1">
-                                    <button class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeSleepStatusAsync()" style="padding: 2px 8px; font-size: 0.65rem;">Refresh</button>
-                                    <button class="gs-runtime-btn start"
-                                            disabled="@(!RuntimeLauncher.SleepEnabled || RuntimeLauncher.IsTriggeringSleep)"
-                                            @onclick="() => RuntimeLauncher.TriggerSleepConsolidationAsync()">
-                                        @(RuntimeLauncher.IsTriggeringSleep ? "Sleeping..." : "Trigger Sleep")
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- 2. Glacier.Cluster / Glacier.Serve (Multi-Node Cluster Coordinator / Worker) -->
-                        <div class="gs-runtime-card @(RuntimeLauncher.DistributedState == RuntimeHealthState.Online ? "online" : "")">
-                            <div class="gs-runtime-card-header">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-status-dot @GetHealthDotClass(RuntimeLauncher.DistributedState)"></span>
-                                    <div>
-                                        <div class="gs-runtime-name">Glacier.Cluster / Serve</div>
-                                        <div class="gs-runtime-sub">
-                                            Multi-Node Pipeline / Tensor Cluster · @(RuntimeLauncher.DistributedRole == "worker" ? $"TCP :{RuntimeLauncher.DistributedWorkerPort}" : $"HTTP {RuntimeLauncher.DistributedHttpHost}:{RuntimeLauncher.DistributedHttpPort}") · @(RuntimeLauncher.IsDistributedProjectPresent ? "Cluster Ready" : "Missing")
-                                        </div>
-                                    </div>
-                                </div>
-                                <span class="gs-runtime-status-pill @GetHealthDotClass(RuntimeLauncher.DistributedState)">
-                                    @RuntimeLauncher.DistributedStatusDetail
-                                </span>
-                            </div>
-
-                            <!-- Role Selector Row -->
-                            <div class="gs-runtime-config-row">
-                                <span class="gs-runtime-param-label" style="min-width: 72px;">Node Role</span>
-                                <select class="gs-select" style="flex: 1; font-size: 0.71rem; padding: 3px 6px;" @bind="RuntimeLauncher.DistributedRole">
-                                    <option value="coordinator">Coordinator (--role coordinator · HTTP + Stage 0)</option>
-                                    <option value="worker">Worker Node (--role worker · Tensor TCP Stage)</option>
-                                </select>
-                            </div>
-
-                            @if (RuntimeLauncher.DistributedRole == "coordinator")
-                            {
-                                <!-- Worker Nodes / Stages (--stages / --nodes) -->
-                                <div class="gs-runtime-nodes-box">
-                                    <div class="gs-runtime-param-label">
-                                        <span>Worker Stage Nodes (--stages / --nodes) · @RuntimeLauncher.GetConfiguredNodes().Count node(s)</span>
-                                        <div class="d-flex align-items-center gap-1">
-                                            <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("local-1")' title="Single local worker on 127.0.0.1:5056">Local :5056</button>
-                                            <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("local-2")' title="Two local workers on :5056 and :5057">2x Local</button>
-                                            <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("lan-3")' title="3-stage cluster (:5055, :5056, :5057 or GLACIER_CLUSTER_STAGES)">3-Stage</button>
-                                            <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.ApplyDistributedNodesPreset("host-only")' title="Coordinator Host GPU only (no remote worker stages)">Host Only</button>
-                                        </div>
-                                    </div>
-
-                                    <!-- Interactive Node Pills -->
-                                    <div class="gs-runtime-node-pills">
-                                        @{
-                                            var configuredNodes = RuntimeLauncher.GetConfiguredNodes();
-                                        }
-                                        @if (configuredNodes.Count == 0)
-                                        {
-                                            <span style="font-size: 0.66rem; color: #6b7280; font-style: italic;">No remote worker nodes (Coordinator Host GPU runs all layers)</span>
-                                        }
-                                        @for (int nIdx = 0; nIdx < configuredNodes.Count; nIdx++)
-                                        {
-                                            string ep = configuredNodes[nIdx];
-                                            int stageNum = nIdx + 1;
-                                            <span class="gs-runtime-node-pill" title="Worker Stage @stageNum (@ep)">
-                                                <span style="color:#60a5fa; font-weight:600;">S@(stageNum)</span>
-                                                <span>@ep</span>
-                                                <button type="button" class="gs-runtime-node-remove" @onclick="() => RuntimeLauncher.RemoveDistributedNode(ep)" title="Remove node">✕</button>
-                                            </span>
-                                        }
-                                    </div>
-
-                                    <!-- Add Node Input + Comma-Separated Stages Input -->
-                                    <div class="gs-runtime-config-row">
-                                        <input class="gs-input" style="width: 155px; font-size: 0.7rem; padding: 3px 7px;"
-                                               @bind="RuntimeLauncher.NewNodeEndpointInput"
-                                               placeholder="Add host:port (e.g. 127.0.0.1:5056)"
-                                               title="Enter a worker node IP:port and click + Node" />
-                                        <button type="button" class="gs-runtime-btn use" style="padding: 3px 8px; font-size: 0.68rem;"
-                                                @onclick="() => RuntimeLauncher.AddDistributedNode()">
-                                            + Node
-                                        </button>
-                                        <input class="gs-input" style="flex: 1; font-size: 0.7rem; padding: 3px 7px;"
-                                               @bind="RuntimeLauncher.DistributedStages"
-                                               placeholder="Comma-separated ip:port list (--stages)"
-                                               title="Direct comma-separated --stages / --nodes value" />
-                                    </div>
-                                </div>
-
-                                <!-- Coordinator Parameters Grid -->
-                                <div class="gs-runtime-param-grid">
-                                    <div class="gs-runtime-param-field">
-                                        <div class="gs-runtime-param-label">
-                                            <span>Layer Split (--layers)</span>
-                                            <button type="button" class="gs-runtime-preset-chip" @onclick='() => RuntimeLauncher.DistributedLayers = "auto"' title="Reset to VRAM-weighted auto layer allocation">auto</button>
-                                        </div>
-                                        <input class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedLayers"
-                                               placeholder="auto or e.g. 8,14,6"
-                                               title="'auto' for VRAM-weighted layer split across Host GPU + Worker Stages, or comma-separated layer counts (e.g. 8,14,6)" />
-                                    </div>
-
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">Host GPU (--host-gpu)</label>
-                                        <select class="gs-select" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.DistributedHostGpu">
-                                            <option value="-1">-1 · Auto (Fastest VRAM)</option>
-                                            @foreach (var d in _cachedDevices)
-                                            {
-                                                <option value="@d.Index">Adapter @d.Index · @d.Name (@d.DedicatedVramGb.ToString("F1") GB)</option>
-                                            }
-                                        </select>
-                                    </div>
-
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">HTTP Bind (--host)</label>
-                                        <select class="gs-select" style="font-size: 0.7rem; padding: 3px 6px;" @bind="RuntimeLauncher.DistributedHttpHost">
-                                            <option value="0.0.0.0">0.0.0.0 (LAN + Local)</option>
-                                            <option value="127.0.0.1">127.0.0.1 (Localhost only)</option>
-                                        </select>
-                                    </div>
-
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">HTTP Port (--http-port)</label>
-                                        <input type="number" class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedHttpPort" />
-                                    </div>
-
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">Slice Cache (--cache)</label>
-                                        <input class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedCacheDir"
-                                               placeholder="./models/cache" />
-                                    </div>
-
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">Max Tokens (--tokens)</label>
-                                        <input type="number" class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedMaxTokens"
-                                               title="-1 for unlimited" />
-                                    </div>
-                                </div>
-
-                                @if (RuntimeLauncher.DistributedClusterStages.Count > 0)
-                                {
-                                    <div class="gs-runtime-nodes-box">
-                                        <div class="gs-runtime-param-label">
-                                            <span>Active Cluster Pipeline Topology (@RuntimeLauncher.DistributedClusterStages.Count stages)</span>
-                                        </div>
-                                        <div class="gs-runtime-node-pills">
-                                            @foreach (var st in RuntimeLauncher.DistributedClusterStages)
-                                            {
-                                                <span class="gs-runtime-node-pill" title="@st.DeviceName (@st.Endpoint)">
-                                                    <span style="color:#34d399; font-weight:600;">#@st.StageIndex @st.Role</span>
-                                                    <span>L@(st.StartLayer)..@(st.EndLayer) (@st.LayerCount)</span>
-                                                    <span style="color:#9ca3af;">@st.Endpoint</span>
-                                                </span>
-                                            }
-                                        </div>
-                                    </div>
-                                }
-                            }
-                            else
-                            {
-                                <!-- Worker Node Parameters -->
-                                <div class="gs-runtime-param-grid">
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">Worker TCP Port (--port)</label>
-                                        <input type="number" class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedWorkerPort" />
-                                    </div>
-                                    <div class="gs-runtime-param-field">
-                                        <label class="gs-runtime-param-label">Slice Cache (--cache)</label>
-                                        <input class="gs-input" style="font-size: 0.7rem; padding: 3px 6px;"
-                                               @bind="RuntimeLauncher.DistributedCacheDir"
-                                               placeholder="./models/cache" />
-                                    </div>
-                                </div>
-                            }
-
-                            <!-- CLI Preview -->
-                            <div class="gs-runtime-cli-preview" title="Exact cluster arguments generated from current configuration">
-                                glacier-cluster @RuntimeLauncher.BuildDistributedCliArgs()
-                            </div>
-
-                            <div class="gs-runtime-actions">
-                                <span class="gs-runtime-meta">
-                                    Role: <code>@RuntimeLauncher.DistributedRole</code>
-                                    @if (RuntimeLauncher.DistributedRole == "coordinator")
-                                    {
-                                        <span> · Nodes: <code>@RuntimeLauncher.GetConfiguredNodes().Count</code> · Layers: <code>@RuntimeLauncher.DistributedLayers</code></span>
-                                    }
-                                    else
-                                    {
-                                        <span> · TCP: <code>:@RuntimeLauncher.DistributedWorkerPort</code></span>
-                                    }
-                                </span>
-                                <div class="d-flex align-items-center gap-2">
-                                    @if (RuntimeLauncher.DistributedState == RuntimeHealthState.Online)
-                                    {
-                                        @if (RuntimeLauncher.DistributedRole == "coordinator")
-                                        {
-                                            @if (StudioState.Provider != ModelServerProvider.LocalGlacierDistributed)
-                                            {
-                                                <button class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateDistributedInStudio()">Use Active</button>
-                                            }
-                                            else
-                                            {
-                                                <span class="gs-runtime-active-tag">Active</span>
-                                            }
-                                        }
-                                        <button class="gs-runtime-btn stop" @onclick="() => RuntimeLauncher.StopDistributedServerAsync()">Stop</button>
-                                    }
-                                    else
-                                    {
-                                        <button class="gs-runtime-btn start"
-                                                disabled="@(!RuntimeLauncher.IsDistributedProjectPresent || RuntimeLauncher.DistributedState == RuntimeHealthState.Starting)"
-                                                @onclick="() => RuntimeLauncher.StartDistributedServerAsync()">
-                                            @(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting ? "Starting..." : $"Start {(RuntimeLauncher.DistributedRole == "worker" ? "Worker" : "Cluster")}")
-                                        </button>
-                                    }
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Card 3: Local NPU Sidecar (AMD XDNA 2 / FastFlowLM / Lemonade) -->
-                        <div class="gs-runtime-card @(RuntimeLauncher.NpuSidecarState == RuntimeHealthState.Online ? "online" : "")">
-                            <div class="gs-runtime-card-header">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-status-dot @GetHealthDotClass(RuntimeLauncher.NpuSidecarState)"></span>
-                                    <div>
-                                        <div class="gs-runtime-name">NPU Sidecar (FastFlowLM / Lemonade)</div>
-                                        <div class="gs-runtime-sub">
-                                            @(RuntimeLauncher.IsNpuHardwarePresent
-                                                ? $"{RuntimeLauncher.NpuDeviceId} · {RuntimeLauncher.NpuSidecarSharedCapGb:F1} GB NPU Cap"
-                                                : $"No NPU HW · {RuntimeLauncher.NpuSidecarSharedCapGb:F1} GB Default Cap")
-                                            @if (!string.IsNullOrEmpty(RuntimeLauncher.NpuSidecarEndpointUrl))
-                                            {
-                                                <span> · @RuntimeLauncher.NpuSidecarEndpointUrl</span>
-                                            }
-                                        </div>
-                                    </div>
-                                </div>
-                                <span class="gs-runtime-status-pill @GetHealthDotClass(RuntimeLauncher.NpuSidecarState)">
-                                    @RuntimeLauncher.NpuSidecarStatusDetail
-                                </span>
-                            </div>
-
-                            <div class="gs-runtime-config-row" style="gap: 8px; flex-wrap: wrap;">
-                                <label class="d-flex align-items-center gap-1" style="font-size: 0.7rem; cursor: pointer;">
-                                    <input type="checkbox" @bind="RuntimeLauncher.AllowNpuOffloadOnBusyGpu" />
-                                    <span>Offload LocalFastTool turns to NPU when GPU is busy/offline</span>
-                                </label>
-                                <input type="text"
-                                       class="gs-input"
-                                       style="flex: 1; min-width: 170px; font-size: 0.7rem; padding: 3px 6px;"
-                                       @bind="RuntimeLauncher.NpuSidecarCustomEndpointUrl"
-                                       placeholder="Optional NPU URL (e.g. http://127.0.0.1:52625)"
-                                       title="Optional explicit NPU sidecar endpoint override" />
-                            </div>
-
-                            @if (RuntimeLauncher.NpuSidecarModels.Count > 0)
-                            {
-                                <div class="gs-runtime-node-pills">
-                                    @foreach (var npuModel in RuntimeLauncher.NpuSidecarModels)
-                                    {
-                                        <span class="gs-runtime-node-pill">@npuModel</span>
-                                    }
-                                </div>
-                            }
-
-                            <div class="gs-runtime-actions">
-                                <span class="gs-runtime-meta">
-                                    Runtime: <code>@RuntimeLauncher.NpuSidecarRuntimeName</code> · Active: <code>@(string.IsNullOrEmpty(RuntimeLauncher.NpuSidecarActiveModel) ? "none" : RuntimeLauncher.NpuSidecarActiveModel)</code> · Latency: <code>@RuntimeLauncher.NpuSidecarLatencyMs ms</code>
-                                </span>
-                                <div class="d-flex align-items-center gap-2">
-                                    <button class="gs-btn-export" @onclick="() => RuntimeLauncher.ProbeNpuSidecarAsync()" style="padding: 3px 9px; font-size: 0.68rem;">Probe NPU</button>
-                                    @if (RuntimeLauncher.NpuSidecarState == RuntimeHealthState.Online)
-                                    {
-                                        @if (StudioState.Provider != ModelServerProvider.LocalNpuSidecar)
-                                        {
-                                            <button class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateNpuSidecarInStudio()">Use Active</button>
-                                        }
-                                        else
-                                        {
-                                            <span class="gs-runtime-active-tag">Active</span>
-                                        }
-                                    }
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Card 4: Beast Desktop Cluster Node (RTX 3060 12GB - Qwen2.5-Coder-14B) -->
-                        <div class="gs-runtime-card">
-                            <div class="gs-runtime-header">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-runtime-dot @GetHealthDotClass(RuntimeLauncher.BeastClusterState)"></span>
-                                    <span class="gs-runtime-title">Glacier Beast Cluster Node</span>
-                                    <span class="gs-runtime-badge">Remote LAN · RTX 3060 12GB</span>
-                                </div>
-                                <span class="gs-runtime-status-detail">@RuntimeLauncher.BeastClusterStatusDetail</span>
-                            </div>
-                            <div class="gs-runtime-desc">Dedicated remote node on Beast Desktop running Qwen2.5-Coder-14B for high-throughput coding tasks (10–14 tok/s).</div>
-                            <div class="gs-runtime-actions">
-                                <span class="gs-runtime-meta">Endpoint: <code>@RuntimeLauncher.BeastEndpointUrl</code> · Model: <code>@(string.IsNullOrEmpty(RuntimeLauncher.BeastClusterActiveModel) ? "qwen2.5-coder-14b" : RuntimeLauncher.BeastClusterActiveModel)</code></span>
-                                <div class="d-flex align-items-center gap-2">
-                                    @if (RuntimeLauncher.BeastClusterState == RuntimeHealthState.Online)
-                                    {
-                                        @if (StudioState.Provider != ModelServerProvider.ClusterBeastCoder)
-                                        {
-                                            <button class="gs-runtime-btn use" @onclick="() => RuntimeLauncher.ActivateBeastInStudio()">Use Active</button>
-                                        }
-                                        else
-                                        {
-                                            <span class="gs-runtime-active-tag">Active</span>
-                                        }
-                                        <button class="gs-runtime-btn stop" @onclick="() => RuntimeLauncher.StopBeastRemoteServerAsync()">Stop</button>
-                                    }
-                                    else
-                                    {
-                                        <button class="gs-runtime-btn start"
-                                                disabled="@(RuntimeLauncher.BeastClusterState == RuntimeHealthState.Starting)"
-                                                @onclick="() => RuntimeLauncher.StartBeastRemoteServerAsync()">
-                                            @(RuntimeLauncher.BeastClusterState == RuntimeHealthState.Starting ? "Starting..." : "Start Remote Beast")
-                                        </button>
-                                    }
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="gs-section-label" style="margin-top: 8px; margin-bottom: 2px;">Performance &amp; Telemetry</div>
-                        <div class="gs-stat-grid">
-                            <div class="gs-stat-card">
-                                <span class="gs-stat-title">Throughput</span>
-                                <span class="gs-stat-value">@StudioState.LastTokensPerSecond.ToString("F1")</span>
-                                <span class="gs-stat-unit">tokens / sec</span>
-                            </div>
-                            <div class="gs-stat-card">
-                                <span class="gs-stat-title">Turn Latency</span>
-                                <span class="gs-stat-value">@StudioState.LastTurnDuration.TotalSeconds.ToString("F2")s</span>
-                                <span class="gs-stat-unit">end-to-end</span>
-                            </div>
-                            <div class="gs-stat-card">
-                                <span class="gs-stat-title">Accelerators</span>
-                                <span class="gs-stat-value">@_cachedDevices.Count</span>
-                                <span class="gs-stat-unit">detected</span>
-                            </div>
-                            <div class="gs-stat-card">
-                                <span class="gs-stat-title">System Memory</span>
-                                <span class="gs-stat-value">@_cachedTotalRamGb.ToString("F0") GB</span>
-                                <span class="gs-stat-unit">physical RAM</span>
-                            </div>
-                        </div>
-
-                        <div class="gs-section-label" style="margin-top: 10px; margin-bottom: 4px; display:flex; align-items:center; justify-content:space-between;">
-                            <span>Compute Accelerators</span>
-                            <button class="gs-btn-export" @onclick="RefreshHardwareTelemetry" style="padding: 2px 8px; font-size: 0.65rem;">Refresh</button>
-                        </div>
-
-                        @foreach (var dev in _cachedDevices)
-                        {
-                            bool isOptimal = _cachedOptimalDevice != null && dev.Id == _cachedOptimalDevice.Id;
-                            <div class="gs-hw-device-card @(isOptimal ? "optimal" : "")">
-                                <div class="gs-hw-header">
-                                    <div>
-                                        <div class="gs-hw-name">@dev.Name</div>
-                                        <div class="gs-hw-vendor">@dev.Vendor · Index @dev.Index · @(dev.IsDisplayDevice ? "Display" : "Compute")</div>
-                                    </div>
-                                    @if (isOptimal)
-                                    {
-                                        <span class="gs-hw-optimal-badge">Primary</span>
-                                    }
-                                    else if (dev.IsNpu)
-                                    {
-                                        <span class="gs-hw-optimal-badge">NPU</span>
-                                    }
-                                </div>
-
-                                <div class="gs-hw-metrics">
-                                    <div class="gs-hw-metric">
-                                        <span class="gs-hw-metric-label">Dedicated VRAM</span>
-                                        <span class="gs-hw-metric-val">@dev.DedicatedVramGb.ToString("F2") GB</span>
-                                    </div>
-                                    <div class="gs-hw-metric">
-                                        <span class="gs-hw-metric-label">@(dev.IsNpu ? "NPU Cap (50% RAM)" : "Shared Memory")</span>
-                                        <span class="gs-hw-metric-val">@dev.SharedVramGb.ToString("F2") GB</span>
-                                    </div>
-                                    <div class="gs-hw-metric">
-                                        <span class="gs-hw-metric-label">Engine</span>
-                                        <span class="gs-hw-metric-val">@dev.RecommendedEngine</span>
-                                    </div>
-                                </div>
-
-                                <div class="gs-hw-engines">
-                                    <span class="gs-hw-engines-label">Backends:</span>
-                                    @foreach (var engine in dev.SupportedEngines)
-                                    {
-                                        <span class="gs-hw-engine-pill">@engine</span>
-                                    }
-                                </div>
-
-                                @if (!string.IsNullOrEmpty(dev.SafetyNotes))
-                                {
-                                    <div class="gs-hw-notes">@dev.SafetyNotes</div>
-                                }
-                            </div>
-                        }
-
-                        <div class="gs-mcp-card" style="margin-top: 8px;">
-                            <div class="gs-mcp-header">
-                                <span class="gs-mcp-name">Host Runtime &amp; Intrinsics</span>
-                                <span class="gs-mcp-status">Active</span>
-                            </div>
-                            <ul style="font-size: 0.74rem; color: #9ca3af; padding-left: 18px; line-height: 1.75; margin: 0;">
-                                <li><strong>OS</strong>: @RuntimeInformation.OSDescription</li>
-                                <li><strong>Architecture</strong>: @RuntimeInformation.ProcessArchitecture (.NET 10, @Environment.ProcessorCount logical cores)</li>
-                                <li><strong>SIMD</strong>: Vector512 (@(Vector512.IsHardwareAccelerated ? "Hardware" : "Software")), Vector256 (@(Vector256.IsHardwareAccelerated ? "Hardware" : "Software"))</li>
-                            </ul>
-                        </div>
-                    </div>
-                }
-            </div>
-        </aside>
+        <RightInspectorDrawer StateTick="@_stateTick"
+                              Devices="@_cachedDevices"
+                              OptimalDevice="@_cachedOptimalDevice"
+                              TotalRamGb="@_cachedTotalRamGb"
+                              OnRefreshHardware="RefreshHardwareTelemetryAsync"
+                              OnOpenSettings="OpenSettingsModal" />
     }
 
-    <!-- 4. SETTINGS & CONFIGURATION MODAL -->
-    @if (IsSettingsModalOpen)
-    {
-        <div class="gs-modal-backdrop" @onclick="CloseSettingsModal">
-            <div class="gs-modal-card" @onclick:stopPropagation="true">
-                <div class="gs-modal-header">
-                    <span class="gs-modal-title">Settings</span>
-                    <button class="gs-modal-close-btn" @onclick="CloseSettingsModal" title="Close">✕</button>
-                </div>
+    <SettingsModal StateTick="@_stateTick"
+                   Devices="@_cachedDevices"
+                   OnMcpReloaded="HandleMcpReloaded" />
 
-                <div class="gs-modal-body">
-                    <div class="gs-modal-nav">
-                        <button class="gs-modal-nav-item @(ActiveSettingsTab == "models" ? "active" : "")"
-                                @onclick='() => ActiveSettingsTab = "models"'>
-                            <span>Models &amp; Providers</span>
-                        </button>
-                        <button class="gs-modal-nav-item @(ActiveSettingsTab == "mcp" ? "active" : "")"
-                                @onclick='() => ActiveSettingsTab = "mcp"'>
-                            <span>MCP Servers (@McpManager.Servers.Count)</span>
-                        </button>
-                        <button class="gs-modal-nav-item @(ActiveSettingsTab == "engine" ? "active" : "")"
-                                @onclick='() => ActiveSettingsTab = "engine"'>
-                            <span>Agent Execution</span>
-                        </button>
-                        <button class="gs-modal-nav-item @(ActiveSettingsTab == "about" ? "active" : "")"
-                                @onclick='() => ActiveSettingsTab = "about"'>
-                            <span>About</span>
-                        </button>
-                    </div>
-
-                    <div class="gs-modal-content">
-                        @if (ActiveSettingsTab == "models")
-                        {
-                            <div class="gs-settings-section">
-                                <div class="gs-settings-section-title">Model Server &amp; Inference Providers</div>
-                                <div class="gs-settings-section-desc">Configure local inference servers (Glacier.Inference, Glacier.Cluster / Serve, Ollama, LM Studio) or cloud endpoints.</div>
-
-                                <div class="gs-modal-form-grid">
-                                    <div class="gs-form-group">
-                                        <label class="gs-form-label">PROVIDER</label>
-                                        <select class="gs-select" @onchange="OnProviderChanged">
-                                            <option value="LocalGlacierDistributed" selected="@(StudioState.Provider == ModelServerProvider.LocalGlacierDistributed)">Glacier Host Dual-GPU (DeepSeek-R1-14B :8080)</option>
-                                            <option value="ClusterBeastCoder" selected="@(StudioState.Provider == ModelServerProvider.ClusterBeastCoder)">Glacier Beast Cluster (Qwen2.5-Coder-14B · @RuntimeLauncher.BeastEndpointUrl)</option>
-                                            <option value="LocalGlacierInference" selected="@(StudioState.Provider == ModelServerProvider.LocalGlacierInference)">Local Glacier.Inference (5055)</option>
-                                            <option value="LocalNpuSidecar" selected="@(StudioState.Provider == ModelServerProvider.LocalNpuSidecar)">Local NPU Sidecar (FastFlowLM / Lemonade)</option>
-                                            <option value="LocalOllama" selected="@(StudioState.Provider == ModelServerProvider.LocalOllama)">Local Ollama (11434)</option>
-                                            <option value="LocalLMStudio" selected="@(StudioState.Provider == ModelServerProvider.LocalLMStudio)">Local LM Studio (1234)</option>
-                                            <option value="RemoteGemini" selected="@(StudioState.Provider == ModelServerProvider.RemoteGemini)">Cloud Gemini (Google AI)</option>
-                                            <option value="RemoteOpenAI" selected="@(StudioState.Provider == ModelServerProvider.RemoteOpenAI)">Cloud OpenAI</option>
-                                            <option value="LocalCustom" selected="@(StudioState.Provider == ModelServerProvider.LocalCustom)">Custom Endpoint</option>
-                                        </select>
-                                    </div>
-
-                                    <div class="gs-form-group">
-                                        <label class="gs-form-label">MODEL PRESET</label>
-                                        <select class="gs-select" @onchange="OnModelPresetSelected">
-                                            @foreach (var preset in StudioState.GetModelPresetsForProvider(StudioState.Provider))
-                                            {
-                                                <option value="@preset" selected="@(StudioState.SelectedModel == preset)">@preset</option>
-                                            }
-                                        </select>
-                                    </div>
-
-                                    <div class="gs-form-group">
-                                        <label class="gs-form-label">ENDPOINT URL</label>
-                                        <input class="gs-input" @bind="StudioState.EndpointUrl" placeholder="http://127.0.0.1:5055/v1" />
-                                    </div>
-
-                                    <div class="gs-form-group">
-                                        <label class="gs-form-label">ACTIVE MODEL ID</label>
-                                        <input class="gs-input" @bind="StudioState.SelectedModel" placeholder="e.g. qwen3-4b" />
-                                    </div>
-
-                                    @if (StudioState.Provider == ModelServerProvider.RemoteGemini || StudioState.Provider == ModelServerProvider.RemoteOpenAI || StudioState.Provider == ModelServerProvider.RemoteCustom)
-                                    {
-                                        <div class="gs-form-group" style="grid-column: span 2;">
-                                            <label class="gs-form-label">API KEY (In-Memory Session Only · Zero Secrets Policy)</label>
-                                            <input type="password" class="gs-input" @bind="StudioState.ApiKey" placeholder="Loaded from environment or enter session key" />
-                                        </div>
-                                    }
-                                </div>
-
-                                <div class="gs-test-connection-row">
-                                    <button class="gs-btn-test-conn" @onclick="TestEndpointConnectionAsync" disabled="@IsTestingConnection">
-                                        @(IsTestingConnection ? "Testing..." : "Test Connection")
-                                    </button>
-                                    @if (!string.IsNullOrEmpty(ConnectionTestResult))
-                                    {
-                                        <span class="gs-test-result @(ConnectionTestResult.StartsWith("✓") ? "success" : "failed")">
-                                            @ConnectionTestResult
-                                        </span>
-                                    }
-                                </div>
-                            </div>
-                        }
-                        else if (ActiveSettingsTab == "mcp")
-                        {
-                            <div class="gs-settings-section">
-                                <div class="d-flex align-items-center justify-content-between">
-                                    <div>
-                                        <div class="gs-settings-section-title">Model Context Protocol (MCP) Servers</div>
-                                        <div class="gs-settings-section-desc">Servers configured in ~/.gemini/config/mcp_config.json over stdio JSON-RPC 2.0.</div>
-                                    </div>
-                                    <button class="gs-btn-export" @onclick="ReloadMcpServers" style="padding: 6px 12px;">Rescan</button>
-                                </div>
-
-                                <div class="gs-mcp-settings-list" style="margin-top: 14px; display: flex; flex-direction: column; gap: 10px;">
-                                    @if (McpManager.Servers.Count == 0)
-                                    {
-                                        <div class="gs-no-sessions">No MCP servers configured</div>
-                                    }
-                                    @foreach (var server in McpManager.Servers)
-                                    {
-                                        <div class="gs-mcp-card">
-                                            <div class="gs-mcp-header">
-                                                <span class="gs-mcp-name">@server.Name</span>
-                                                <span class="gs-mcp-status">@server.StatusMessage (@server.AvailableTools.Count tools)</span>
-                                            </div>
-                                            <div class="gs-mcp-cmd">@server.Command @string.Join(" ", server.Args)</div>
-                                            <div class="gs-mcp-tools-list">
-                                                @foreach (var t in server.AvailableTools)
-                                                {
-                                                    <span class="gs-mcp-tool-pill">@t</span>
-                                                }
-                                            </div>
-                                        </div>
-                                    }
-                                </div>
-                            </div>
-                        }
-                        else if (ActiveSettingsTab == "engine")
-                        {
-                            <div class="gs-settings-section">
-                                <div class="gs-settings-section-title">Agent Execution Policy</div>
-                                <div class="gs-settings-section-desc">Configure autonomous tool execution, Clavier routing, and step limits.</div>
-
-                                <div class="gs-setting-card">
-                                    <div class="d-flex align-items-center justify-content-between">
-                                        <div>
-                                            <div style="font-weight: 600; font-size: 0.84rem; color: #e5e7eb;">Autonomous Tool Execution</div>
-                                            <div style="font-size: 0.75rem; color: #9ca3af;">Automatically execute gated workspace, graph, and terminal tools during multi-step tasks.</div>
-                                        </div>
-                                        <input type="checkbox" @bind="StudioState.IsAgentMode" style="width: 16px; height: 16px; cursor: pointer;" />
-                                    </div>
-                                </div>
-
-                                <div class="gs-setting-card" style="margin-top: 10px;">
-                                    <div class="d-flex align-items-center justify-content-between">
-                                        <div>
-                                            <div style="font-weight: 600; font-size: 0.84rem; color: #e5e7eb;">Maximum Step Budget</div>
-                                            <div style="font-size: 0.75rem; color: #9ca3af;">Upper bound on tool iterations per turn before synthesis.</div>
-                                        </div>
-                                        <span class="gs-hw-engine-pill">10 steps</span>
-                                    </div>
-                                </div>
-
-                                <div class="gs-setting-card" style="margin-top: 10px;">
-                                    <div class="d-flex align-items-center justify-content-between" style="gap: 12px;">
-                                        <div>
-                                            <div style="font-weight: 600; font-size: 0.84rem; color: #e5e7eb;">Appearance &amp; UI Zoom</div>
-                                            <div style="font-size: 0.75rem; color: #9ca3af;">Scale interface font and layout size (75% - 175%).</div>
-                                        </div>
-                                        <div class="gs-zoom-controls">
-                                            <button class="gs-zoom-btn" @onclick="ZoomOutUi" title="Zoom Out">-</button>
-                                            <button class="gs-zoom-value" @onclick="ResetZoomUi" title="Reset to 100%">@(StudioState.UiZoomPercent)%</button>
-                                            <button class="gs-zoom-btn" @onclick="ZoomInUi" title="Zoom In">+</button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        }
-                        else if (ActiveSettingsTab == "about")
-                        {
-                            <div class="gs-settings-section">
-                                <div class="gs-settings-section-title">Glacier Studio</div>
-                                <div class="gs-settings-section-desc">.NET 10 Native Desktop Agent Environment for the Glacier Ecosystem.</div>
-
-                                <div class="gs-setting-card" style="line-height: 1.75; font-size: 0.8rem; color: #d1d5db;">
-                                    <ul style="padding-left: 18px; margin: 0;">
-                                        <li><strong>Decision Engine</strong>: Glacier.Clavier System-1 intent routing &amp; step supervision</li>
-                                        <li><strong>Knowledge Graph</strong>: Glacier.Graph in-process workspace AST symbol index</li>
-                                        <li><strong>Document AST</strong>: Glacier.DocTree zero-copy Span parser</li>
-                                        <li><strong>Inference</strong>: Glacier.Inference bare-metal GPU / GGUF server &amp; SSE streaming</li>
-                                        <li><strong>Security</strong>: Glacier Zero Secrets Policy enforced</li>
-                                    </ul>
-                                </div>
-                            </div>
-                        }
-                    </div>
-                </div>
-
-                <div class="gs-modal-footer">
-                    <button class="gs-btn-export" @onclick="CloseSettingsModal" style="padding: 6px 16px; font-size: 0.78rem;">Close</button>
-                </div>
-            </div>
-        </div>
-    }
+    <CommandPaletteModal IsOpen="@_isCommandPaletteOpen"
+                         OnClose="() => _isCommandPaletteOpen = false"
+                         OnOpenSettings="OpenSettingsModal"
+                         OnOpenRightTab="OpenRightDrawerTab"
+                         OnToggleRightPanel="() => _isRightPanelVisible = !_isRightPanelVisible"
+                         OnToggleSidebar="() => _isSidebarCollapsed = !_isSidebarCollapsed"
+                         OnNewThread="() => StudioState.CreateNewSession()" />
 </div>
 
 @code {
-    public sealed record SlashOption(
-        string Command,
-        string Description,
-        string IconType,
-        string Category
-    );
+    private static IReadOnlyList<DeviceInfo>? s_initialDevicesCache;
+    private static DeviceInfo? s_initialOptimalDeviceCache;
 
-    private string _currentInput = "";
-    private string CurrentInput
-    {
-        get => _currentInput;
-        set
-        {
-            if (_currentInput != value)
-            {
-                _currentInput = value;
-                UpdateSlashCommandState();
-            }
-        }
-    }
+    private ChatPanel? _chatPanel;
+    private bool _isSidebarCollapsed;
+    private bool _isRightPanelVisible = true;
+    private bool _isCommandPaletteOpen;
+    private long _stateTick;
+    private volatile bool _disposed;
 
-    private bool _isSlashMenuOpen = false;
-    private int _selectedSlashIndex = 0;
-    private string _slashQuery = "";
-    private List<SlashOption> _allSlashCommands = new();
-    private List<SlashOption> _filteredSlashCommands = new();
-    private static readonly Regex SlashQueryRegex = new Regex(@"(?:^|\s)/([a-zA-Z0-9_\-:]*)$", RegexOptions.Compiled);
-
-    private string UserConsoleCommand { get; set; } = "";
-    private string GraphQueryInput { get; set; } = "Workspace";
-    private string ExportNotification { get; set; } = "";
-    private bool IsDocFormattedView { get; set; } = true;
-    private bool IsDocOutlineVisible { get; set; } = true;
-    private bool IsRightPanelVisible { get; set; } = true;
-    private bool IsSettingsModalOpen { get; set; } = false;
-    private string ActiveSettingsTab { get; set; } = "models";
-    private string ConnectionTestResult { get; set; } = "";
-    private bool IsTestingConnection { get; set; } = false;
-    private int SelectedOutlineLine { get; set; } = 1;
-    private HashSet<string> _expandedThinkingMessages = new();
     private IReadOnlyList<DeviceInfo> _cachedDevices = Array.Empty<DeviceInfo>();
     private DeviceInfo? _cachedOptimalDevice;
     private double _cachedTotalRamGb;
     private System.Timers.Timer? _liveTurnTimer;
-    private bool ShowAddProjectInput { get; set; } = false;
-    private string NewProjectPath { get; set; } = "";
-    private string ProjectSwitchError { get; set; } = "";
-    private int _lastAppliedZoom = -1;
+    private DotNetObjectReference<GlacierStudioMain>? _dotNetRef;
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (_lastAppliedZoom != StudioState.UiZoomPercent)
-        {
-            _lastAppliedZoom = StudioState.UiZoomPercent;
-            try
-            {
-                await JS.InvokeVoidAsync("eval", $"document.documentElement.style.zoom = '{StudioState.UiZoomPercent}%';");
-            }
-            catch { }
-        }
-    }
+    private int _lastAppliedZoom = -1;
+    private string _lastAppliedTheme = "";
+    private int _lastAppliedFontSize = -1;
 
     protected override void OnInitialized()
     {
+        StudioState.HasUiApprovalSubscriber = true;
         StudioState.OnStateChanged += HandleStateChanged;
         ConsoleService.OnLogAdded += HandleStateChanged;
         DocPreviewService.OnDocumentChanged += HandleStateChanged;
         RuntimeLauncher.OnRuntimeStateChanged += HandleStateChanged;
 
-        RefreshSlashCommands();
-
         _liveTurnTimer = new System.Timers.Timer(100);
         _liveTurnTimer.Elapsed += (_, _) =>
         {
-            if (StudioState.IsExecutingTurn)
+            if (!_disposed && StudioState.IsExecutingTurn)
             {
                 InvokeAsync(StateHasChanged);
             }
         };
         _liveTurnTimer.Start();
 
-        RefreshHardwareTelemetry();
-        _ = RuntimeLauncher.ProbeAllRuntimesAsync();
+        _cachedTotalRamGb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
+        if (s_initialDevicesCache != null)
+        {
+            _cachedDevices = s_initialDevicesCache;
+            _cachedOptimalDevice = s_initialOptimalDeviceCache;
+        }
+        else
+        {
+            _ = RefreshHardwareTelemetryAsync();
+        }
         _ = GraphService.InitializeEmbeddingsAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            try
+            {
+                _dotNetRef = DotNetObjectReference.Create(this);
+                await JS.InvokeVoidAsync("glacierStudio.registerGlobalShortcuts", _dotNetRef);
+            }
+            catch { }
+        }
+
+        if (_lastAppliedZoom != StudioState.UiZoomPercent)
+        {
+            _lastAppliedZoom = StudioState.UiZoomPercent;
+            try
+            {
+                await JS.InvokeVoidAsync("glacierStudio.setZoom", StudioState.UiZoomPercent);
+            }
+            catch { }
+        }
+
+        if (_lastAppliedTheme != StudioState.Theme || _lastAppliedFontSize != StudioState.FontSizePx)
+        {
+            _lastAppliedTheme = StudioState.Theme;
+            _lastAppliedFontSize = StudioState.FontSizePx;
+            try
+            {
+                await JS.InvokeVoidAsync("glacierStudio.applyAppearance", StudioState.Theme, StudioState.FontSizePx);
+            }
+            catch { }
+        }
+    }
+
+    [JSInvokable]
+    public Task OnGlobalShortcut(string action)
+    {
+        switch (action)
+        {
+            case "command-palette":
+                _isCommandPaletteOpen = !_isCommandPaletteOpen;
+                break;
+            case "settings":
+                OpenSettingsModal("general");
+                break;
+            case "toggle-right-panel":
+                _isRightPanelVisible = !_isRightPanelVisible;
+                break;
+            case "new-thread":
+                StudioState.CreateNewSession();
+                break;
+            case "escape":
+                if (_isCommandPaletteOpen)
+                {
+                    _isCommandPaletteOpen = false;
+                }
+                else if (StudioState.IsSettingsModalOpen)
+                {
+                    StudioState.CloseSettingsModal();
+                }
+                break;
+        }
+        return InvokeAsync(StateHasChanged);
     }
 
     private string GetActiveTurnElapsedText()
@@ -1511,42 +189,23 @@
         return "⏱ 0.0s";
     }
 
-    private string GetHealthDotClass(RuntimeHealthState state) => state switch
-    {
-        RuntimeHealthState.Online => "online",
-        RuntimeHealthState.Starting => "starting",
-        RuntimeHealthState.MissingProject => "missing",
-        _ => "offline"
-    };
-
-    private string GetActiveProviderDotClass()
-    {
-        if (StudioState.Provider == ModelServerProvider.LocalGlacierInference)
-        {
-            return GetHealthDotClass(RuntimeLauncher.InferenceState);
-        }
-        if (StudioState.Provider == ModelServerProvider.LocalGlacierDistributed)
-        {
-            return GetHealthDotClass(RuntimeLauncher.DistributedState);
-        }
-        if (StudioState.Provider == ModelServerProvider.ClusterBeastCoder)
-        {
-            return GetHealthDotClass(RuntimeLauncher.BeastClusterState);
-        }
-        if (StudioState.Provider == ModelServerProvider.LocalNpuSidecar)
-        {
-            return GetHealthDotClass(RuntimeLauncher.NpuSidecarState);
-        }
-        return "online";
-    }
-
-    private void RefreshHardwareTelemetry()
+    private async Task RefreshHardwareTelemetryAsync()
     {
         try
         {
-            _cachedDevices = DeviceManager.GetDevices();
-            _cachedOptimalDevice = DeviceManager.GetOptimalDevice();
+            var devices = await Task.Run(() => DeviceManager.GetDevices());
+            var optimal = await Task.Run(() => DeviceManager.GetOptimalDevice());
+            s_initialDevicesCache = devices;
+            s_initialOptimalDeviceCache = optimal;
+            if (_disposed) return;
+
+            _cachedDevices = devices;
+            _cachedOptimalDevice = optimal;
             _cachedTotalRamGb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
+            if (StudioState.ActiveRightTab == "telemetry" || StudioState.IsSettingsModalOpen)
+            {
+                await InvokeAsync(StateHasChanged);
+            }
         }
         catch (Exception ex)
         {
@@ -1556,610 +215,68 @@
 
     private void HandleStateChanged()
     {
+        if (_disposed) return;
+        Interlocked.Increment(ref _stateTick);
         InvokeAsync(StateHasChanged);
     }
 
-    public void Dispose()
+    private void OpenSettingsModal(string tab)
     {
-        if (_liveTurnTimer != null)
-        {
-            _liveTurnTimer.Stop();
-            _liveTurnTimer.Dispose();
-            _liveTurnTimer = null;
-        }
-        StudioState.OnStateChanged -= HandleStateChanged;
-        ConsoleService.OnLogAdded -= HandleStateChanged;
-        DocPreviewService.OnDocumentChanged -= HandleStateChanged;
-        RuntimeLauncher.OnRuntimeStateChanged -= HandleStateChanged;
+        StudioState.OpenSettingsModal(tab);
     }
 
-    private void CreateNewChat()
+    private void OpenRightDrawerTab(string tabName)
     {
-        StudioState.CreateNewSession();
+        _isRightPanelVisible = true;
+        StudioState.ActiveRightTab = tabName;
+        StudioState.NotifyStateChanged();
     }
 
-    private void SelectSession(string id)
+    private void HandleMcpReloaded()
     {
-        StudioState.SwitchSession(id);
-        SyncWorkspaceServicesToActiveRoot();
-    }
-
-    private async Task BrowseOrToggleProjectInputAsync()
-    {
-        if (FolderPicker.HasNativePicker)
-        {
-            string? selected = await FolderPicker.PickFolderAsync(StudioState.ActiveWorkspaceRoot);
-            if (!string.IsNullOrWhiteSpace(selected) && StudioState.SwitchProject(selected))
-            {
-                SyncWorkspaceServicesToActiveRoot();
-                ShowAddProjectInput = false;
-                ProjectSwitchError = "";
-            }
-            return;
-        }
-
-        ToggleAddProjectInput();
-    }
-
-    private void ToggleAddProjectInput()
-    {
-        ShowAddProjectInput = !ShowAddProjectInput;
-        ProjectSwitchError = "";
-        if (ShowAddProjectInput && string.IsNullOrWhiteSpace(NewProjectPath))
-        {
-            NewProjectPath = StudioState.ActiveWorkspaceRoot;
-        }
-    }
-
-    private void AddAndSwitchProject()
-    {
-        ProjectSwitchError = "";
-        if (!StudioState.SwitchProject(NewProjectPath))
-        {
-            ProjectSwitchError = "Directory not found.";
-            return;
-        }
-        SyncWorkspaceServicesToActiveRoot();
-        ShowAddProjectInput = false;
-    }
-
-    private void HandleNewProjectKeyDown(KeyboardEventArgs e)
-    {
-        if (e.Key == "Enter")
-        {
-            AddAndSwitchProject();
-        }
-        else if (e.Key == "Escape")
-        {
-            ShowAddProjectInput = false;
-            ProjectSwitchError = "";
-        }
-    }
-
-    private void SwitchWorkspaceProject(string projectPath)
-    {
-        if (StudioState.SwitchProject(projectPath))
-        {
-            SyncWorkspaceServicesToActiveRoot();
-        }
-    }
-
-    private void RemoveWorkspaceProject(string projectPath)
-    {
-        StudioState.RemoveProject(projectPath);
+        _chatPanel?.RefreshSlashCommands();
+        StateHasChanged();
     }
 
     private void SyncWorkspaceServicesToActiveRoot()
     {
         string root = StudioState.ActiveWorkspaceRoot;
         ConsoleService.SetWorkingDirectory(root);
+        DocPreviewService.SetWorkspaceRoot(root);
         GraphService.SetWorkspaceRoot(root);
         _ = GraphService.IndexWorkspaceSemanticAsync();
     }
 
-    private void ZoomInUi() => StudioState.ZoomIn();
-    private void ZoomOutUi() => StudioState.ZoomOut();
-    private void ResetZoomUi() => StudioState.ResetZoom();
-
-    private void DeleteSession(string id)
+    private async Task SendMessageAsync(string prompt)
     {
-        StudioState.DeleteSession(id);
-    }
+        if (string.IsNullOrWhiteSpace(prompt)) return;
 
-    private void OnProviderChanged(ChangeEventArgs e)
-    {
-        if (Enum.TryParse<ModelServerProvider>(e.Value?.ToString(), out var provider))
+        if (prompt.Equals("/settings", StringComparison.OrdinalIgnoreCase))
         {
-            StudioState.SetProvider(provider);
-            ConsoleService.AddLog("SYSTEM", $"In-flight model switched to: {StudioState.GetModelDisplayName()} ({StudioState.EndpointUrl})");
-            StateHasChanged();
-        }
-    }
-
-    private void OnComposerModelChanged(ChangeEventArgs e) => OnProviderChanged(e);
-
-    private void OnModelPresetSelected(ChangeEventArgs e)
-    {
-        string? preset = e.Value?.ToString();
-        if (!string.IsNullOrWhiteSpace(preset))
-        {
-            StudioState.SelectedModel = preset;
-            StudioState.ActiveSession.ModelSnapshot = StudioState.GetModelDisplayName();
-            StudioState.SaveActiveSession();
-            StudioState.NotifyStateChanged();
-        }
-    }
-
-    private void ExportSession(string format)
-    {
-        try
-        {
-            string path = StudioState.ExportActiveSessionToDisk(format);
-            ConsoleService.AddLog("SYSTEM", $"Exported active session to: {path}");
-            ExportNotification = $"Session exported successfully to '{Path.GetFileName(path)}'";
-        }
-        catch (Exception ex)
-        {
-            ConsoleService.AddLog("SYSTEM", $"Export failed: {ex.Message}", isError: true);
-            ExportNotification = $"Export failed: {ex.Message}";
-        }
-    }
-
-    private string? _copiedMessageId;
-
-    private sealed record DisplayTurn(string Role, List<ChatMessage> Messages);
-
-    private List<DisplayTurn> GetGroupedDisplayTurns(IReadOnlyList<ChatMessage> messages)
-    {
-        var turns = new List<DisplayTurn>();
-        List<ChatMessage>? currentAssistantGroup = null;
-
-        for (int i = 0; i < messages.Count; i++)
-        {
-            var msg = messages[i];
-            if (msg.Role == "tool") continue;
-
-            if (msg.Role == "user")
-            {
-                // Skip internal Clavier supervision nudges so they don't split the assistant turn
-                if (msg.Content != null && (
-                    msg.Content.StartsWith("[CLAVIER STEP SUPERVISOR]", StringComparison.Ordinal) ||
-                    string.Equals(msg.Content, "Proceed autonomously with your execution plan now.", StringComparison.Ordinal)))
-                {
-                    continue;
-                }
-
-                currentAssistantGroup = null;
-                turns.Add(new DisplayTurn("user", new List<ChatMessage> { msg }));
-            }
-            else if (msg.Role == "assistant")
-            {
-                var (cleanContent, thoughtContent) = ExtractThinking(msg);
-                bool hasAnyCardContent = !string.IsNullOrWhiteSpace(cleanContent)
-                    || !string.IsNullOrWhiteSpace(thoughtContent)
-                    || !string.IsNullOrWhiteSpace(msg.ExecutionPlan)
-                    || msg.ToolCalls.Count > 0;
-
-                bool isLastMessage = i == messages.Count - 1;
-                if (!hasAnyCardContent && (!StudioState.IsExecutingTurn || !isLastMessage))
-                {
-                    continue;
-                }
-
-                if (currentAssistantGroup == null)
-                {
-                    currentAssistantGroup = new List<ChatMessage>();
-                    turns.Add(new DisplayTurn("assistant", currentAssistantGroup));
-                }
-
-                currentAssistantGroup.Add(msg);
-            }
-        }
-
-        if (StudioState.IsExecutingTurn && (turns.Count == 0 || turns[^1].Role != "assistant"))
-        {
-            turns.Add(new DisplayTurn("assistant", new List<ChatMessage> { new ChatMessage { Role = "assistant" } }));
-        }
-
-        return turns;
-    }
-
-    private async Task CopyUnifiedTurnAsync(List<ChatMessage> turnMessages, string turnId)
-    {
-        var sb = new System.Text.StringBuilder();
-
-        foreach (var msg in turnMessages)
-        {
-            var (cleanContent, thoughtContent) = ExtractThinking(msg);
-
-            if (!string.IsNullOrWhiteSpace(msg.ExecutionPlan))
-            {
-                sb.AppendLine(msg.ExecutionPlan.Trim());
-                sb.AppendLine();
-            }
-
-            if (!string.IsNullOrWhiteSpace(thoughtContent))
-            {
-                sb.AppendLine("<think>");
-                sb.AppendLine(thoughtContent.Trim());
-                sb.AppendLine("</think>");
-                sb.AppendLine();
-            }
-
-            if (msg.ToolCalls.Count > 0)
-            {
-                foreach (var tc in msg.ToolCalls)
-                {
-                    sb.AppendLine($"### 🛠️ Tool: `{tc.ToolName}` ({(tc.IsSuccess ? "✓ Success" : "✕ Failed")}, {tc.Duration.TotalMilliseconds:F0} ms)");
-                    sb.AppendLine("```json");
-                    sb.AppendLine(tc.ArgumentsJson);
-                    sb.AppendLine("```");
-                    if (!string.IsNullOrWhiteSpace(tc.ResultOutput))
-                    {
-                        sb.AppendLine("```text");
-                        sb.AppendLine(tc.ResultOutput.Trim());
-                        sb.AppendLine("```");
-                    }
-                    sb.AppendLine();
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(cleanContent))
-            {
-                sb.AppendLine(cleanContent.Trim());
-                sb.AppendLine();
-            }
-        }
-
-        await CopyEntireResponseAsync(sb.ToString().Trim(), turnId);
-    }
-
-    private async Task CopyLatestTurnAsync(string copyId)
-    {
-        var messages = StudioState.ActiveSession.Messages;
-        int lastUserIdx = -1;
-        for (int i = messages.Count - 1; i >= 0; i--)
-        {
-            if (messages[i].Role == "user" && !messages[i].Content.StartsWith("[CLAVIER STEP SUPERVISOR]", StringComparison.Ordinal))
-            {
-                lastUserIdx = i;
-                break;
-            }
-        }
-
-        var sb = new System.Text.StringBuilder();
-        int startIdx = lastUserIdx >= 0 ? lastUserIdx : 0;
-        for (int i = startIdx; i < messages.Count; i++)
-        {
-            var m = messages[i];
-            if (m.Role == "tool") continue;
-            if (m.Role == "user")
-            {
-                if (m.Content.StartsWith("[CLAVIER STEP SUPERVISOR]", StringComparison.Ordinal)) continue;
-                sb.AppendLine($"## 👤 User");
-                sb.AppendLine(m.Content.Trim());
-                sb.AppendLine();
-                continue;
-            }
-
-            var (clean, thought) = ExtractThinking(m);
-            if (string.IsNullOrWhiteSpace(clean) && string.IsNullOrWhiteSpace(thought) && string.IsNullOrWhiteSpace(m.ExecutionPlan) && m.ToolCalls.Count == 0)
-                continue;
-
-            if (!string.IsNullOrWhiteSpace(m.ExecutionPlan))
-            {
-                sb.AppendLine(m.ExecutionPlan.Trim());
-                sb.AppendLine();
-            }
-
-            foreach (var tc in m.ToolCalls)
-            {
-                sb.AppendLine($"### 🛠️ `{tc.ToolName}` ({(tc.IsSuccess ? "✓ Success" : "✕ Failed")}, {tc.Duration.TotalMilliseconds:F0} ms)");
-                sb.AppendLine("```json");
-                sb.AppendLine(tc.ArgumentsJson);
-                sb.AppendLine("```");
-                if (!string.IsNullOrWhiteSpace(tc.ResultOutput))
-                {
-                    sb.AppendLine("```text");
-                    sb.AppendLine(tc.ResultOutput.Trim());
-                    sb.AppendLine("```");
-                }
-                sb.AppendLine();
-            }
-
-            if (!string.IsNullOrWhiteSpace(clean))
-            {
-                sb.AppendLine(clean.Trim());
-                sb.AppendLine();
-            }
-        }
-
-        await CopyEntireResponseAsync(sb.ToString().Trim(), copyId);
-    }
-
-    private async Task CopyEntireResponseAsync(string text, string msgId)
-    {
-        if (string.IsNullOrEmpty(text)) return;
-        try
-        {
-            await JS.InvokeVoidAsync("navigator.clipboard.writeText", text);
-        }
-        catch
-        {
-            try
-            {
-                // Fallback for WebView2 environments where navigator.clipboard requires focus
-                string escaped = System.Text.Json.JsonSerializer.Serialize(text);
-                await JS.InvokeVoidAsync("eval", $"(function(){{const ta=document.createElement('textarea');ta.value={escaped};document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);}})()");
-            }
-            catch (Exception ex)
-            {
-                ConsoleService.AddLog("SYSTEM", $"Clipboard copy failed: {ex.Message}", isError: true);
-                return;
-            }
-        }
-
-        _copiedMessageId = msgId;
-        StateHasChanged();
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(2000);
-            if (_copiedMessageId == msgId)
-            {
-                _copiedMessageId = null;
-                await InvokeAsync(StateHasChanged);
-            }
-        });
-    }
-
-    private void SetInput(string val)
-    {
-        CurrentInput = val;
-    }
-
-    private void OpenRightDrawerTab(string tabName)
-    {
-        if (IsRightPanelVisible && StudioState.ActiveRightTab == tabName)
-        {
-            // Keep visible and focused on the requested tab
-            StudioState.NotifyStateChanged();
+            OpenSettingsModal("general");
             return;
         }
-        IsRightPanelVisible = true;
-        StudioState.ActiveRightTab = tabName;
-        StudioState.NotifyStateChanged();
+
+        await AgentEngine.ProcessUserMessageAsync(prompt);
+        await StudioState.SaveSessionToDiskAsync(StudioState.ActiveSession);
     }
 
     private async Task ExecuteQuickActionAsync(string slashCommand)
     {
         await AgentEngine.ProcessUserMessageAsync(slashCommand);
-        StudioState.SaveActiveSession();
+        await StudioState.SaveSessionToDiskAsync(StudioState.ActiveSession);
     }
 
-    private async Task HandleKeyDown(KeyboardEventArgs e)
+    private async Task RegenerateTurnAsync()
     {
-        if (_isSlashMenuOpen && _filteredSlashCommands.Count > 0)
-        {
-            if (e.Key == "ArrowDown")
-            {
-                _selectedSlashIndex = (_selectedSlashIndex + 1) % _filteredSlashCommands.Count;
-                StateHasChanged();
-                return;
-            }
-            if (e.Key == "ArrowUp")
-            {
-                _selectedSlashIndex = (_selectedSlashIndex - 1 + _filteredSlashCommands.Count) % _filteredSlashCommands.Count;
-                StateHasChanged();
-                return;
-            }
-            if (e.Key == "Enter" || e.Key == "Tab")
-            {
-                SelectSlashCommand(_filteredSlashCommands[_selectedSlashIndex]);
-                return;
-            }
-            if (e.Key == "Escape")
-            {
-                _isSlashMenuOpen = false;
-                StateHasChanged();
-                return;
-            }
-        }
-
-        if (e.Key == "Enter" && !e.ShiftKey)
-        {
-            await SendMessageAsync();
-        }
+        await AgentEngine.RegenerateLastResponseAsync();
+        await StudioState.SaveSessionToDiskAsync(StudioState.ActiveSession);
     }
 
-    private void RefreshSlashCommands()
+    private async Task EditAndReplayAsync((string MessageId, string NewContent) args)
     {
-        var list = new List<SlashOption>
-        {
-            new("btw", "Ask a quick question without interrupting the main conversation", "btw", "General"),
-            new("team", "Run autonomous heterogeneous agent team across Host + Beast", "team", "Cluster"),
-            new("goal", "Run until the specified goal is completely finished", "goal", "Agent"),
-            new("plan", "Plan carefully before executing a task", "plan", "Agent"),
-            new("compact", "Compact the conversation now (summarize history to free up context)", "compact", "Context"),
-            new("terminal", "Directly run a shell command in the interactive terminal", "terminal", "Tools"),
-            new("inspect", "Inspect and preview any workspace file with Glacier.DocTree AST", "inspect", "Tools"),
-            new("graph", "Query the Glacier.Graph Knowledge Graph ontology", "graph", "Knowledge"),
-            new("browser", "Invoke a web inspection & research agent for online tasks", "browser", "Web"),
-            new("schedule", "Run an instruction on a recurring schedule or as a one-time timer", "schedule", "Automation"),
-            new("grill-me", "Interview me through an interactive session to align on a plan", "btw", "Agent"),
-            new("mcp", "List all connected MCP servers and available tools", "mcp", "MCP"),
-            new("settings", "Configure model servers, endpoints, API keys, and MCP tools", "settings", "Settings"),
-            new("runtimes", "Open Local Inference Runtimes & Hardware telemetry panel", "runtimes", "Telemetry"),
-            new("clear", "Clear conversation history and session working memory", "clear", "Session")
-        };
-
-        foreach (var server in McpManager.Servers)
-        {
-            foreach (var tool in server.AvailableTools)
-            {
-                list.Add(new SlashOption(
-                    $"mcp:{server.Name}:{tool}",
-                    $"Execute '{tool}' via {server.Name} MCP server",
-                    "mcp",
-                    server.Name
-                ));
-            }
-        }
-
-        _allSlashCommands = list;
-    }
-
-    private void UpdateSlashCommandState()
-    {
-        if (string.IsNullOrEmpty(_currentInput))
-        {
-            _isSlashMenuOpen = false;
-            return;
-        }
-
-        var match = SlashQueryRegex.Match(_currentInput);
-        if (match.Success)
-        {
-            _slashQuery = match.Groups[1].Value;
-            _filteredSlashCommands = _allSlashCommands
-                .Where(c => c.Command.Contains(_slashQuery, StringComparison.OrdinalIgnoreCase) ||
-                            c.Description.Contains(_slashQuery, StringComparison.OrdinalIgnoreCase) ||
-                            c.Category.Contains(_slashQuery, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(c => c.Command.StartsWith(_slashQuery, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ThenBy(c => c.Command)
-                .ToList();
-
-            _selectedSlashIndex = Math.Clamp(_selectedSlashIndex, 0, Math.Max(0, _filteredSlashCommands.Count - 1));
-            _isSlashMenuOpen = _filteredSlashCommands.Count > 0;
-        }
-        else
-        {
-            _isSlashMenuOpen = false;
-        }
-    }
-
-    private void SelectSlashCommand(SlashOption cmd)
-    {
-        var match = SlashQueryRegex.Match(_currentInput);
-        if (match.Success)
-        {
-            int slashPos = match.Index + (match.Value.StartsWith(" ") ? 1 : 0);
-            _currentInput = _currentInput.Substring(0, slashPos) + "/" + cmd.Command + " ";
-        }
-        else
-        {
-            _currentInput = "/" + cmd.Command + " ";
-        }
-        _isSlashMenuOpen = false;
-        StateHasChanged();
-    }
-
-    private static string GetSlashIconSvg(string iconType) => iconType switch
-    {
-        "team" => @"<svg viewBox=""0 0 24 24""><path d=""M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2""/><circle cx=""9"" cy=""7"" r=""4""/><path d=""M23 21v-2a4 4 0 0 0-3-3.87""/><path d=""M16 3.13a4 4 0 0 1 0 7.75""/></svg>",
-        "goal" => @"<svg viewBox=""0 0 24 24""><circle cx=""12"" cy=""12"" r=""10""/><circle cx=""12"" cy=""12"" r=""6""/><circle cx=""12"" cy=""12"" r=""2""/></svg>",
-        "plan" => @"<svg viewBox=""0 0 24 24""><path d=""M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2""/><rect x=""8"" y=""2"" width=""8"" height=""4"" rx=""1"" ry=""1""/><path d=""M9 14h6""/><path d=""M9 18h6""/><path d=""M9 10h6""/></svg>",
-        "compact" => @"<svg viewBox=""0 0 24 24""><polyline points=""4 14 10 14 10 20""/><polyline points=""20 10 14 10 14 4""/><line x1=""14"" y1=""10"" x2=""21"" y2=""3""/><line x1=""3"" y1=""21"" x2=""10"" y2=""14""/></svg>",
-        "btw" => @"<svg viewBox=""0 0 24 24""><path d=""M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z""/></svg>",
-        "terminal" => @"<svg viewBox=""0 0 24 24""><polyline points=""4 17 10 11 4 5""/><line x1=""12"" y1=""19"" x2=""20"" y2=""19""/></svg>",
-        "inspect" => @"<svg viewBox=""0 0 24 24""><path d=""M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z""/><polyline points=""14 2 14 8 20 8""/><line x1=""16"" y1=""13"" x2=""8"" y2=""13""/><line x1=""16"" y1=""17"" x2=""8"" y2=""17""/></svg>",
-        "graph" => @"<svg viewBox=""0 0 24 24""><circle cx=""6"" cy=""6"" r=""3""/><circle cx=""18"" cy=""18"" r=""3""/><circle cx=""6"" cy=""18"" r=""3""/><line x1=""8.5"" y1=""7.5"" x2=""15.5"" y2=""16.5""/><line x1=""6"" y1=""9"" x2=""6"" y2=""15""/></svg>",
-        "browser" => @"<svg viewBox=""0 0 24 24""><circle cx=""12"" cy=""12"" r=""10""/><line x1=""2"" y1=""12"" x2=""22"" y2=""12""/><path d=""M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z""/></svg>",
-        "schedule" => @"<svg viewBox=""0 0 24 24""><circle cx=""12"" cy=""12"" r=""10""/><polyline points=""12 6 12 12 16 14""/></svg>",
-        "settings" => @"<svg viewBox=""0 0 24 24""><circle cx=""12"" cy=""12"" r=""3""/><path d=""M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z""/></svg>",
-        "runtimes" => @"<svg viewBox=""0 0 24 24"" fill=""none"" stroke=""currentColor"" stroke-width=""2""><polyline points=""22 12 18 12 15 21 9 3 6 12 2 12""/></svg>",
-        "clear" => @"<svg viewBox=""0 0 24 24"" fill=""none"" stroke=""currentColor"" stroke-width=""2""><polyline points=""3 6 5 6 21 6""/><path d=""M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2""/></svg>",
-        _ => @"<svg viewBox=""0 0 24 24""><rect x=""2"" y=""2"" width=""20"" height=""8"" rx=""2"" ry=""2""/><rect x=""2"" y=""14"" width=""20"" height=""8"" rx=""2"" ry=""2""/><line x1=""6"" y1=""6"" x2=""6.01"" y2=""6""/><line x1=""6"" y1=""18"" x2=""6.01"" y2=""18""/></svg>"
-    };
-
-    private void OpenSettingsModal(string tab = "models")
-    {
-        ActiveSettingsTab = tab;
-        IsSettingsModalOpen = true;
-        ConnectionTestResult = "";
-    }
-
-    private void CloseSettingsModal()
-    {
-        IsSettingsModalOpen = false;
-    }
-
-    private void ReloadMcpServers()
-    {
-        McpManager.DiscoverConfiguredServers();
-        RefreshSlashCommands();
-        StateHasChanged();
-    }
-
-    private async Task TestEndpointConnectionAsync()
-    {
-        IsTestingConnection = true;
-        ConnectionTestResult = "";
-        StateHasChanged();
-        try
-        {
-            var sw = Stopwatch.StartNew();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            using var client = HttpClientFactory.CreateClient();
-
-            string url = StudioState.EndpointUrl?.Trim() ?? "";
-            if (string.IsNullOrEmpty(url))
-            {
-                ConnectionTestResult = "⚠️ Endpoint URL is empty";
-                return;
-            }
-
-            if (StudioState.Provider == ModelServerProvider.LocalOllama || StudioState.Provider == ModelServerProvider.LocalGlacierInference)
-            {
-                string pingUrl = url.Replace("/v1", "").TrimEnd('/') + "/api/tags";
-                var resp = await client.GetAsync(pingUrl, cts.Token);
-                sw.Stop();
-                if (resp.IsSuccessStatusCode)
-                {
-                    ConnectionTestResult = $"✓ Success: Connected to engine in {sw.ElapsedMilliseconds} ms ({resp.StatusCode})";
-                }
-                else
-                {
-                    ConnectionTestResult = $"⚠️ Server responded with {resp.StatusCode} in {sw.ElapsedMilliseconds} ms";
-                }
-            }
-            else
-            {
-                var req = new HttpRequestMessage(HttpMethod.Get, url.TrimEnd('/') + "/models");
-                if (!string.IsNullOrEmpty(StudioState.ApiKey))
-                {
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", StudioState.ApiKey);
-                }
-                var resp = await client.SendAsync(req, cts.Token);
-                sw.Stop();
-                ConnectionTestResult = $"✓ Response from server in {sw.ElapsedMilliseconds} ms (Status: {resp.StatusCode})";
-            }
-        }
-        catch (Exception ex)
-        {
-            ConnectionTestResult = $"✕ Connection Failed: {ex.Message}";
-        }
-        finally
-        {
-            IsTestingConnection = false;
-            StateHasChanged();
-        }
-    }
-
-    private async Task SendMessageAsync()
-    {
-        if (string.IsNullOrWhiteSpace(CurrentInput)) return;
-
-        string prompt = CurrentInput.Trim();
-        CurrentInput = "";
-
-        if (prompt.Equals("/settings", StringComparison.OrdinalIgnoreCase))
-        {
-            OpenSettingsModal("models");
-            return;
-        }
-
-        await AgentEngine.ProcessUserMessageAsync(prompt);
-        StudioState.SaveActiveSession();
+        await AgentEngine.EditUserMessageAndReplayAsync(args.MessageId, args.NewContent);
+        await StudioState.SaveSessionToDiskAsync(StudioState.ActiveSession);
     }
 
     private void CancelExecution()
@@ -2167,117 +284,26 @@
         AgentEngine.CancelCurrentExecution();
     }
 
-    private (string CleanContent, string ThoughtContent) ExtractThinking(ChatMessage msg)
+    public void Dispose()
     {
-        string thought = msg.ThinkingContent ?? "";
-        string content = msg.Content ?? "";
-
-        // Strip special tokens like <｜end of sentence｜> or <｜end▁of▁sentence｜>
-        content = Regex.Replace(content, @"<｜[^>]+｜>", "").Trim();
-
-        // Case 1: Both <think> and </think> present
-        if (content.Contains("<think>", StringComparison.OrdinalIgnoreCase))
+        _disposed = true;
+        if (_liveTurnTimer != null)
         {
-            int start = content.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
-            int end = content.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
-
-            if (end > start)
-            {
-                string tagThought = content.Substring(start + 7, end - (start + 7)).Trim();
-                if (string.IsNullOrEmpty(thought))
-                {
-                    thought = tagThought;
-                }
-                content = (content.Substring(0, start) + content.Substring(end + 8)).Trim();
-            }
-            else if (StudioState.ExecutionStatus == AgentExecutionStatus.Thinking)
-            {
-                // Unclosed think tag during live generation
-                string partialThought = content.Substring(start + 7).Trim();
-                if (string.IsNullOrEmpty(thought))
-                {
-                    thought = partialThought;
-                }
-                content = content.Substring(0, start).Trim();
-            }
+            _liveTurnTimer.Stop();
+            _liveTurnTimer.Dispose();
+            _liveTurnTimer = null;
         }
-        // Case 2: DeepSeek-R1 starts in thinking mode and only outputs </think>!
-        else if (content.Contains("</think>", StringComparison.OrdinalIgnoreCase))
+        StudioState.HasUiApprovalSubscriber = false;
+        StudioState.OnStateChanged -= HandleStateChanged;
+        ConsoleService.OnLogAdded -= HandleStateChanged;
+        DocPreviewService.OnDocumentChanged -= HandleStateChanged;
+        RuntimeLauncher.OnRuntimeStateChanged -= HandleStateChanged;
+
+        if (_dotNetRef != null)
         {
-            int end = content.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
-            string tagThought = content.Substring(0, end).Trim();
-            if (string.IsNullOrEmpty(thought))
-            {
-                thought = tagThought;
-            }
-            content = content.Substring(end + 8).Trim();
+            try { _ = JS.InvokeVoidAsync("glacierStudio.unregisterGlobalShortcuts"); } catch { }
+            _dotNetRef.Dispose();
+            _dotNetRef = null;
         }
-
-        return (content, thought);
-    }
-
-    private void ToggleThinking(ChatMessage msg)
-    {
-        if (_expandedThinkingMessages.Contains(msg.Id))
-            _expandedThinkingMessages.Remove(msg.Id);
-        else
-            _expandedThinkingMessages.Add(msg.Id);
-    }
-
-    private bool IsThinkingExpanded(ChatMessage msg)
-    {
-        // Open by default if currently thinking this turn
-        if (StudioState.ExecutionStatus == AgentExecutionStatus.Thinking &&
-            msg == StudioState.ActiveSession.Messages.LastOrDefault())
-        {
-            return true;
-        }
-
-        return _expandedThinkingMessages.Contains(msg.Id);
-    }
-
-    private void OnWorkspaceFilePicked(ChangeEventArgs e)
-    {
-        string? picked = e.Value?.ToString();
-        if (!string.IsNullOrWhiteSpace(picked))
-        {
-            DocPreviewService.LoadFile(picked);
-        }
-    }
-
-    private async Task NavigateToHeading(int lineNumber)
-    {
-        SelectedOutlineLine = lineNumber;
-        try
-        {
-            await JS.InvokeVoidAsync("eval", $"document.getElementById('heading-line-{lineNumber}')?.scrollIntoView({{ behavior: 'smooth', block: 'start' }})");
-        }
-        catch { }
-    }
-
-    private async Task HandleConsoleKeyDown(KeyboardEventArgs e)
-    {
-        if (e.Key == "Enter")
-        {
-            await ExecuteUserConsoleCommand();
-        }
-    }
-
-    private async Task ExecuteUserConsoleCommand()
-    {
-        if (string.IsNullOrWhiteSpace(UserConsoleCommand)) return;
-        string cmd = UserConsoleCommand;
-        UserConsoleCommand = "";
-        await ConsoleService.ExecuteCommandAsync(cmd, "USER");
-    }
-
-    private async Task RunQuickCommand(string cmd)
-    {
-        await ConsoleService.ExecuteCommandAsync(cmd, "USER");
-    }
-
-    private void ClearConsole()
-    {
-        ConsoleService.ClearLogs();
     }
 }

@@ -29,14 +29,15 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     private Task? _stdoutReaderTask;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _stdinLock = new(1, 1);
+    private readonly object _lifecycleLock = new();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pendingRequests = new();
     private readonly StringBuilder _stderrBuffer = new();
     private readonly object _stderrLock = new();
 
     private long _nextRequestId = 0;
-    private bool _isStarted = false;
-    private bool _isInitialized = false;
-    private bool _isDisposed = false;
+    private volatile bool _isStarted = false;
+    private volatile bool _isInitialized = false;
+    private volatile bool _isDisposed = false;
 
     private static readonly string[] SensitiveEnvTokens =
     [
@@ -70,7 +71,16 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         {
             if (_isDisposed) return false;
             if (_inputStream != null && _outputStream != null) return _isStarted;
-            return _process != null && !_process.HasExited;
+            var proc = Volatile.Read(ref _process);
+            if (proc == null) return false;
+            try
+            {
+                return !proc.HasExited;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                return false;
+            }
         }
     }
     public bool IsInitialized => _isInitialized;
@@ -113,80 +123,87 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     /// </summary>
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_isDisposed, this);
-
-        if (IsRunning && _stdoutReaderTask != null)
+        lock (_lifecycleLock)
         {
-            return Task.CompletedTask;
-        }
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
 
-        if (_inputStream != null && _outputStream != null)
-        {
-            _isStarted = true;
-            _streamReader = new StreamReader(_inputStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-            _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
-            return Task.CompletedTask;
-        }
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = _command,
-            WorkingDirectory = _workingDirectory,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardInputEncoding = new UTF8Encoding(false),
-            StandardOutputEncoding = new UTF8Encoding(false),
-            StandardErrorEncoding = new UTF8Encoding(false)
-        };
-
-        foreach (var arg in _args)
-        {
-            psi.ArgumentList.Add(arg);
-        }
-
-        ScrubSensitiveEnvironmentVariables(psi);
-
-        foreach (var (key, value) in _env)
-        {
-            psi.Environment[key] = value;
-        }
-
-        _process = new Process { StartInfo = psi };
-
-        _process.ErrorDataReceived += (s, e) =>
-        {
-            if (e.Data != null)
+            if (IsRunning && _stdoutReaderTask != null)
             {
-                lock (_stderrLock)
+                return Task.CompletedTask;
+            }
+
+            if (_inputStream != null && _outputStream != null)
+            {
+                _isStarted = true;
+                _streamReader = new StreamReader(_inputStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+                _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
+                return Task.CompletedTask;
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = _command,
+                WorkingDirectory = _workingDirectory,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardInputEncoding = new UTF8Encoding(false),
+                StandardOutputEncoding = new UTF8Encoding(false),
+                StandardErrorEncoding = new UTF8Encoding(false)
+            };
+
+            foreach (var arg in _args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            ScrubSensitiveEnvironmentVariables(psi);
+
+            foreach (var (key, value) in _env)
+            {
+                psi.Environment[key] = value;
+            }
+
+            var proc = new Process { StartInfo = psi };
+
+            proc.ErrorDataReceived += (s, e) =>
+            {
+                if (e.Data != null)
                 {
-                    if (_stderrBuffer.Length > 8192)
+                    lock (_stderrLock)
                     {
-                        _stderrBuffer.Remove(0, 2048);
+                        if (_stderrBuffer.Length > 8192)
+                        {
+                            _stderrBuffer.Remove(0, 2048);
+                        }
+                        _stderrBuffer.AppendLine(e.Data);
                     }
-                    _stderrBuffer.AppendLine(e.Data);
+                }
+            };
+
+            try
+            {
+                if (!proc.Start())
+                {
+                    proc.Dispose();
+                    throw new InvalidOperationException($"Failed to launch MCP child process for '{_serverName}'.");
                 }
             }
-        };
-
-        try
-        {
-            if (!_process.Start())
+            catch (Exception ex) when (ex is not InvalidOperationException)
             {
-                throw new InvalidOperationException($"Failed to launch MCP child process for '{_serverName}'.");
+                proc.Dispose();
+                throw new InvalidOperationException($"Failed to spawn MCP server '{_serverName}' with command '{_command}': {ex.Message}", ex);
             }
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException($"Failed to spawn MCP server '{_serverName}' with command '{_command}': {ex.Message}", ex);
-        }
 
-        _process.BeginErrorReadLine();
-        _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
+            _process = proc;
+            proc.BeginErrorReadLine();
+            _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
 
-        return Task.CompletedTask;
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>
@@ -211,7 +228,14 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
                     using var doc = JsonDocument.Parse(line);
                     var root = doc.RootElement;
 
-                    if (root.TryGetProperty("id", out var idElem) && idElem.TryGetInt64(out long id))
+                    if (root.TryGetProperty("method", out var methodElem) &&
+                        root.TryGetProperty("id", out var reqIdElem))
+                    {
+                        string serverMethod = methodElem.GetString() ?? "";
+                        JsonElement clonedId = reqIdElem.Clone();
+                        _ = SendServerMethodNotFoundAsync(clonedId, serverMethod, ct);
+                    }
+                    else if (root.TryGetProperty("id", out var idElem) && idElem.TryGetInt64(out long id))
                     {
                         if (_pendingRequests.TryRemove(id, out var tcs))
                         {
@@ -219,13 +243,18 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
                         }
                     }
                 }
-                catch (JsonException)
+                catch (JsonException ex)
                 {
-                    // Ignore non-JSON lines or diagnostic banners that some servers write to stdout
+                    // Ignore non-JSON diagnostic lines that some servers write to stdout
+                    Trace.TraceInformation($"[GlacierMcpClient:{_serverName}] Ignored non-JSON stdout line: {ex.Message}");
                 }
             }
         }
         catch (OperationCanceledException)
+        {
+            // Expected on disposal
+        }
+        catch (ObjectDisposedException)
         {
             // Expected on disposal
         }
@@ -237,6 +266,49 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         {
             string lastStderr = GetRecentStderr();
             FailAllPendingRequests(new IOException($"MCP server '{_serverName}' process terminated or closed stdout. Recent stderr:\n{lastStderr}"));
+        }
+    }
+
+    private async Task SendServerMethodNotFoundAsync(JsonElement idElem, string method, CancellationToken ct)
+    {
+        if (_isDisposed || !IsRunning) return;
+        try
+        {
+            object? idValue = idElem.ValueKind switch
+            {
+                JsonValueKind.Number when idElem.TryGetInt64(out long l) => l,
+                JsonValueKind.String => idElem.GetString(),
+                _ => null
+            };
+            var errorPayload = new
+            {
+                jsonrpc = "2.0",
+                id = idValue,
+                error = new { code = -32601, message = $"Client does not implement method '{method}'." }
+            };
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(errorPayload) + "\n");
+            await _stdinLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_outputStream != null)
+                {
+                    await _outputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    await _outputStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                else if (_process?.StandardInput != null)
+                {
+                    await _process.StandardInput.BaseStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    await _process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _stdinLock.Release();
+            }
+        }
+        catch
+        {
+            // Best-effort response to server-initiated request
         }
     }
 
@@ -488,9 +560,9 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
             using var argDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson);
             parsedArguments = argDoc.RootElement.Clone();
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
-            parsedArguments = JsonDocument.Parse("{}").RootElement.Clone();
+            throw new ArgumentException($"Invalid JSON arguments for MCP tool '{toolName}': {ex.Message}", nameof(argumentsJson), ex);
         }
 
         var callParams = new Dictionary<string, object?>
@@ -500,6 +572,7 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         };
 
         var result = await SendRequestAsync("tools/call", callParams, ct).ConfigureAwait(false);
+        bool isToolError = result.TryGetProperty("isError", out var errProp) && errProp.ValueKind == JsonValueKind.True;
 
         // Standard MCP tool return format: { content: [ { type: "text", text: "..." } ], isError?: false }
         if (result.TryGetProperty("content", out var contentElem) && contentElem.ValueKind == JsonValueKind.Array)
@@ -516,10 +589,12 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
                     sb.AppendLine(item.ToString());
                 }
             }
-            return sb.ToString().TrimEnd();
+            string output = sb.ToString().TrimEnd();
+            return isToolError && !string.IsNullOrEmpty(output) ? $"[MCP Tool Error] {output}" : output;
         }
 
-        return result.ToString();
+        string raw = result.ToString();
+        return isToolError && !string.IsNullOrEmpty(raw) ? $"[MCP Tool Error] {raw}" : raw;
     }
 
     public string GetRecentStderr()
@@ -530,43 +605,102 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         }
     }
 
+    private (bool ShouldDispose, Process? Proc, Task? ReaderTask) BeginShutdown()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_isDisposed) return (false, null, null);
+            _isDisposed = true;
+            _isStarted = false;
+
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed during teardown
+            }
+
+            var proc = _process;
+            _process = null;
+            var readerTask = _stdoutReaderTask;
+            _stdoutReaderTask = null;
+
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    Trace.TraceWarning($"[GlacierMcpClient] Failed to terminate MCP process '{_serverName}': {ex.Message}");
+                }
+            }
+
+            return (true, proc, readerTask);
+        }
+    }
+
+    private void DisposeManagedResources(Process? proc)
+    {
+        FailAllPendingRequests(new ObjectDisposedException(nameof(GlacierMcpClient)));
+        try { proc?.Dispose(); } catch { }
+        try { _streamReader?.Dispose(); } catch { }
+        try { _stdinLock.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
+    }
+
     public void Dispose()
     {
-        if (_isDisposed) return;
-        _isDisposed = true;
-        _isStarted = false;
-
-        try
+        var (shouldDispose, proc, readerTask) = BeginShutdown();
+        if (!shouldDispose)
         {
-            _cts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Already disposed during teardown
+            return;
         }
 
-        try
+        if (proc != null)
         {
-            if (_process != null && !_process.HasExited)
-            {
-                _process.Kill(entireProcessTree: true);
-                _process.WaitForExit(1000);
-            }
+            try { proc.WaitForExit(200); } catch { }
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        if (readerTask != null)
         {
-            Trace.TraceWarning($"[GlacierMcpClient] Failed to terminate MCP process '{_serverName}': {ex.Message}");
+            try { readerTask.Wait(200); } catch { }
         }
 
-        _process?.Dispose();
-        _streamReader?.Dispose();
-        _stdinLock.Dispose();
-        _cts.Dispose();
+        DisposeManagedResources(proc);
     }
 
     public async ValueTask DisposeAsync()
     {
-        Dispose();
-        await Task.CompletedTask;
+        var (shouldDispose, proc, readerTask) = BeginShutdown();
+        if (!shouldDispose)
+        {
+            return;
+        }
+
+        if (proc != null)
+        {
+            try
+            {
+                using var exitCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await proc.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
+        if (readerTask != null)
+        {
+            try
+            {
+                await readerTask.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        DisposeManagedResources(proc);
     }
 }

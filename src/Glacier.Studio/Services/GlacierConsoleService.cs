@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -9,8 +10,10 @@ using System.Threading.Tasks;
 
 namespace Glacier.Studio.Services;
 
-public class GlacierConsoleService
+public class GlacierConsoleService : IDisposable
 {
+    public const int MaxCommandOutputChars = 512 * 1024;
+    public const int MaxLogMessageChars = 16 * 1024;
     private static readonly string[] DisallowedAgentShellConstructs =
     [
         "$(", "`", "Invoke-Expression", "Invoke-Command", "Start-Process", "&", "||", ";", "|", ">", "<", "\r", "\n", "\0"
@@ -70,10 +73,18 @@ public class GlacierConsoleService
     }
     private readonly List<ConsoleLogEntry> _logs = new();
     private readonly object _lock = new();
-    private readonly string _workspaceRoot;
+    private readonly ConcurrentDictionary<long, Process> _activeProcesses = new();
+    private long _nextProcessToken;
+    private string _workspaceRoot;
+    private string _currentWorkingDirectory;
     private readonly string _shellExecutable;
+    private volatile bool _disposed;
 
-    public string CurrentWorkingDirectory { get; private set; }
+    public string CurrentWorkingDirectory
+    {
+        get { lock (_lock) return _currentWorkingDirectory; }
+        private set { lock (_lock) _currentWorkingDirectory = value; }
+    }
 
     public IReadOnlyList<ConsoleLogEntry> Logs
     {
@@ -91,15 +102,27 @@ public class GlacierConsoleService
     public GlacierConsoleService(string? workspaceRoot = null)
     {
         _workspaceRoot = !string.IsNullOrEmpty(workspaceRoot) && Directory.Exists(workspaceRoot)
-            ? workspaceRoot
+            ? Path.GetFullPath(workspaceRoot)
             : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
 
-        CurrentWorkingDirectory = _workspaceRoot;
+        _currentWorkingDirectory = _workspaceRoot;
         _shellExecutable = ResolveShellExecutable();
 
         AddLog("SYSTEM", "Glacier Antigravity 2 Studio Console Initialized. Ready for User & Agent commands.");
         AddLog("SYSTEM", $"Workspace Root: {_workspaceRoot}");
         AddLog("SYSTEM", $"Active Shell: {_shellExecutable} (CWD: {CurrentWorkingDirectory})");
+    }
+
+    public void SetWorkspaceRoot(string newWorkspaceRoot)
+    {
+        if (string.IsNullOrWhiteSpace(newWorkspaceRoot) || !Directory.Exists(newWorkspaceRoot))
+            return;
+        string normalized = Path.GetFullPath(newWorkspaceRoot);
+        lock (_lock)
+        {
+            _workspaceRoot = normalized;
+            _currentWorkingDirectory = normalized;
+        }
     }
 
     public bool SetWorkingDirectory(string targetDir)
@@ -117,8 +140,23 @@ public class GlacierConsoleService
         if (!Directory.Exists(normalized)) return false;
 
         CurrentWorkingDirectory = normalized;
-        AddLog("SYSTEM", $"Directory changed to: {CurrentWorkingDirectory}");
+        AddLog("SYSTEM", $"Directory changed to: {normalized}");
         return true;
+    }
+
+    private bool IsInsideWorkspaceRoot(string targetDir)
+    {
+        string rootFull;
+        lock (_lock)
+        {
+            rootFull = Path.GetFullPath(_workspaceRoot);
+        }
+        string rootPrefix = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
+        string normalized = Path.GetFullPath(targetDir);
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(normalized, rootFull, cmp) || normalized.StartsWith(rootPrefix, cmp);
     }
 
     public static string ResolveShellExecutable()
@@ -188,6 +226,10 @@ public class GlacierConsoleService
 
     public void AddLog(string source, string message, bool isError = false, string? command = null)
     {
+        string safeMessage = message.Length > MaxLogMessageChars
+            ? message[..MaxLogMessageChars] + "...[truncated]"
+            : message;
+
         lock (_lock)
         {
             if (_logs.Count > 1000)
@@ -198,13 +240,20 @@ public class GlacierConsoleService
             _logs.Add(new ConsoleLogEntry
             {
                 Source = source,
-                Message = message,
+                Message = safeMessage,
                 IsError = isError,
                 Command = command
             });
         }
 
-        OnLogAdded?.Invoke();
+        try
+        {
+            OnLogAdded?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[GlacierConsoleService] OnLogAdded subscriber threw: {ex.Message}");
+        }
     }
 
     public void ClearLogs()
@@ -221,6 +270,8 @@ public class GlacierConsoleService
         string source = "USER", 
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         bool isAgentSource = string.Equals(source, "AGENT", StringComparison.OrdinalIgnoreCase);
         if (isAgentSource && ContainsDisallowedAgentShellConstruct(command, out string rejectReason))
         {
@@ -232,26 +283,41 @@ public class GlacierConsoleService
 
         string trimmed = command.Trim();
 
-        // 1. Interactive working directory tracking across 'cd' / 'Set-Location'
+        // 1. Interactive working directory tracking across pure 'cd' / 'Set-Location' (skip chained shell lines for USER)
         bool isCd = trimmed.StartsWith("cd", StringComparison.OrdinalIgnoreCase);
         bool isSetLocation = trimmed.StartsWith("Set-Location", StringComparison.OrdinalIgnoreCase);
+        bool hasChaining = trimmed.Contains("&&", StringComparison.Ordinal) ||
+                           trimmed.Contains("||", StringComparison.Ordinal) ||
+                           trimmed.Contains(';') ||
+                           trimmed.Contains('|');
 
-        if ((isCd && (trimmed.Length == 2 || char.IsWhiteSpace(trimmed[2]) || trimmed[2] == '.' || trimmed[2] == '\\' || trimmed[2] == '/')) ||
-            (isSetLocation && (trimmed.Length == 12 || char.IsWhiteSpace(trimmed[12]))))
+        if (!hasChaining &&
+            ((isCd && (trimmed.Length == 2 || char.IsWhiteSpace(trimmed[2]) || trimmed[2] == '.' || trimmed[2] == '\\' || trimmed[2] == '/')) ||
+             (isSetLocation && (trimmed.Length == 12 || char.IsWhiteSpace(trimmed[12])))))
         {
             string arg = isCd ? trimmed[2..].Trim() : trimmed[12..].Trim();
             string targetDir;
+            string currentCwd = CurrentWorkingDirectory;
 
             if (string.IsNullOrWhiteSpace(arg) || arg == "~")
             {
-                targetDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                targetDir = isAgentSource
+                    ? _workspaceRoot
+                    : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             }
             else
             {
                 arg = arg.Trim('"', '\'');
                 targetDir = Path.IsPathRooted(arg)
                     ? Path.GetFullPath(arg)
-                    : Path.GetFullPath(Path.Combine(CurrentWorkingDirectory, arg));
+                    : Path.GetFullPath(Path.Combine(currentCwd, arg));
+            }
+
+            if (isAgentSource && !IsInsideWorkspaceRoot(targetDir))
+            {
+                string err = $"Error: AGENT cannot change directory outside workspace root ('{targetDir}').";
+                AddLog("SYSTEM", err, isError: true);
+                return (1, err + Environment.NewLine);
             }
 
             if (Directory.Exists(targetDir))
@@ -270,11 +336,35 @@ public class GlacierConsoleService
         // 2. Child process execution
         var outputBuilder = new StringBuilder();
         var outputLock = new object();
+        bool outputTruncated = false;
         int exitCode = -1;
+        long procToken = Interlocked.Increment(ref _nextProcessToken);
+
+        void AppendCappedOutput(string line)
+        {
+            lock (outputLock)
+            {
+                if (outputTruncated) return;
+                if (outputBuilder.Length + line.Length + 2 > MaxCommandOutputChars)
+                {
+                    int remaining = Math.Max(0, MaxCommandOutputChars - outputBuilder.Length);
+                    if (remaining > 0)
+                    {
+                        outputBuilder.Append(line.AsSpan(0, Math.Min(remaining, line.Length)));
+                    }
+                    outputBuilder.AppendLine();
+                    outputBuilder.AppendLine($"...[output truncated at {MaxCommandOutputChars / 1024} KB]...");
+                    outputTruncated = true;
+                    return;
+                }
+                outputBuilder.AppendLine(line);
+            }
+        }
 
         try
         {
-            string workingDir = Directory.Exists(CurrentWorkingDirectory) ? CurrentWorkingDirectory : _workspaceRoot;
+            string currentCwd = CurrentWorkingDirectory;
+            string workingDir = Directory.Exists(currentCwd) ? currentCwd : _workspaceRoot;
             var (shellArgs, _) = BuildShellInvocation(_shellExecutable, command);
 
             var psi = new ProcessStartInfo
@@ -299,32 +389,33 @@ public class GlacierConsoleService
             }
 
             using var process = new Process { StartInfo = psi };
+            var stdoutDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stderrDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             process.OutputDataReceived += (s, e) =>
             {
-                if (e.Data != null)
+                if (e.Data == null)
                 {
-                    lock (outputLock)
-                    {
-                        outputBuilder.AppendLine(e.Data);
-                    }
-                    AddLog(source, e.Data, isError: false);
+                    stdoutDone.TrySetResult();
+                    return;
                 }
+                AppendCappedOutput(e.Data);
+                AddLog(source, e.Data, isError: false);
             };
 
             process.ErrorDataReceived += (s, e) =>
             {
-                if (e.Data != null)
+                if (e.Data == null)
                 {
-                    lock (outputLock)
-                    {
-                        outputBuilder.AppendLine(e.Data);
-                    }
-                    AddLog(source, e.Data, isError: true);
+                    stderrDone.TrySetResult();
+                    return;
                 }
+                AppendCappedOutput(e.Data);
+                AddLog(source, e.Data, isError: true);
             };
 
             process.Start();
+            _activeProcesses[procToken] = process;
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
@@ -344,7 +435,17 @@ public class GlacierConsoleService
                 }
             });
 
-            await process.WaitForExitAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(stdoutDone.Task, stderrDone.Task)
+                    .WaitAsync(TimeSpan.FromSeconds(2), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Best-effort pipe drain completed timeout
+            }
             exitCode = process.ExitCode;
 
             AddLog("SYSTEM", $"[Process exited with code {exitCode}]", isError: exitCode != 0);
@@ -357,12 +458,43 @@ public class GlacierConsoleService
         catch (Exception ex)
         {
             string err = $"Failed to execute '{command}': {ex.Message}";
-            outputBuilder.AppendLine(err);
+            AppendCappedOutput(err);
             AddLog("SYSTEM", err, isError: true);
             return (-1, err);
         }
+        finally
+        {
+            _activeProcesses.TryRemove(procToken, out _);
+        }
 
-        return (exitCode, outputBuilder.ToString());
+        lock (outputLock)
+        {
+            return (exitCode, outputBuilder.ToString());
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        foreach (var kvp in _activeProcesses)
+        {
+            if (_activeProcesses.TryRemove(kvp.Key, out var proc))
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    Trace.TraceWarning($"[GlacierConsoleService] Failed terminating active process on Dispose: {ex.Message}");
+                }
+            }
+        }
     }
 }
 

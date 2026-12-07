@@ -1,0 +1,103 @@
+@using Glacier.Inference.Hardware
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierMcpManager McpManager
+
+@if (StudioState.IsSettingsModalOpen)
+{
+    <div class="gs-modal-backdrop" @onclick="Close" role="presentation">
+        <div class="gs-modal-card"
+             role="dialog"
+             aria-modal="true"
+             aria-label="Settings"
+             @onclick:stopPropagation="true"
+             @onkeydown="HandleKeyDown">
+            <div class="gs-modal-header">
+                <span class="gs-modal-title">Settings</span>
+                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Settings" title="Close (Esc)">✕</button>
+            </div>
+
+            <div class="gs-modal-body">
+                <nav class="gs-modal-nav" aria-label="Settings Categories">
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "general" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "general"'>
+                        <span>General &amp; Appearance</span>
+                    </button>
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "models" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "models"'>
+                        <span>Providers &amp; Connections</span>
+                    </button>
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "runtimes" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "runtimes"'>
+                        <span>Local Runtimes</span>
+                    </button>
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "cluster" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "cluster"'>
+                        <span>Cluster &amp; Distributed</span>
+                    </button>
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "mcp" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "mcp"'>
+                        <span>Tools &amp; MCP (@McpManager.Servers.Count)</span>
+                    </button>
+                    <button type="button"
+                            class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "security" ? "active" : "")"
+                            @onclick='() => StudioState.ActiveSettingsTab = "security"'>
+                        <span>Security &amp; Keys</span>
+                    </button>
+                </nav>
+
+                <div class="gs-modal-content">
+                    @if (StudioState.ActiveSettingsTab == "general")
+                    {
+                        <SettingsGeneralTab />
+                    }
+                    else if (StudioState.ActiveSettingsTab == "models")
+                    {
+                        <SettingsProvidersTab />
+                    }
+                    else if (StudioState.ActiveSettingsTab == "runtimes")
+                    {
+                        <SettingsRuntimesTab Devices="Devices" />
+                    }
+                    else if (StudioState.ActiveSettingsTab == "cluster")
+                    {
+                        <SettingsClusterTab Devices="Devices" />
+                    }
+                    else if (StudioState.ActiveSettingsTab == "mcp")
+                    {
+                        <SettingsMcpTab OnMcpReloaded="OnMcpReloaded" />
+                    }
+                    else if (StudioState.ActiveSettingsTab == "security")
+                    {
+                        <SettingsSecurityTab />
+                    }
+                </div>
+            </div>
+
+            <div class="gs-modal-footer">
+                <button type="button" class="gs-btn-export" @onclick="Close" style="padding: 6px 16px; font-size: 0.78rem;">Close</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+    [Parameter] public EventCallback OnMcpReloaded { get; set; }
+
+    private void Close() => StudioState.CloseSettingsModal();
+
+    private void HandleKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+        {
+            Close();
+        }
+    }
+}

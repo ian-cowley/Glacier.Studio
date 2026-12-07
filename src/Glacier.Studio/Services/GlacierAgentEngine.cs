@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -13,10 +14,11 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Studio.Serialization;
 
 namespace Glacier.Studio.Services;
 
-public class GlacierAgentEngine
+public class GlacierAgentEngine : IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly GlacierStudioState _state;
@@ -25,9 +27,16 @@ public class GlacierAgentEngine
     private readonly GlacierMcpManager _mcpManager;
     private readonly GlacierWorkspaceGraphService _graphService;
     private GlacierRuntimeLauncherService? _launcherService;
+    private readonly SemaphoreSlim _turnLock = new(1, 1);
+    private readonly object _ctsLock = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _scheduledTimers = new();
     private CancellationTokenSource? _currentCts;
+    private bool _disposed;
 
-    private readonly string _workspaceRoot = GlacierWorkspaceResolver.ResolveWorkspaceRoot();
+    private string ActiveWorkspaceRoot =>
+        !string.IsNullOrWhiteSpace(_state.ActiveWorkspaceRoot)
+            ? _state.ActiveWorkspaceRoot
+            : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
 
     public GlacierWorkspaceGraphService GraphService => _graphService;
     public GlacierRuntimeLauncherService? LauncherService
@@ -50,62 +59,201 @@ public class GlacierAgentEngine
         _consoleService = consoleService;
         _docPreviewService = docPreviewService;
         _mcpManager = mcpManager;
-        _graphService = graphService ?? new GlacierWorkspaceGraphService(_workspaceRoot);
+        _graphService = graphService ?? new GlacierWorkspaceGraphService(ActiveWorkspaceRoot);
         _launcherService = launcherService;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CancelAllScheduledTimers();
+        lock (_ctsLock)
+        {
+            try { _currentCts?.Cancel(); } catch { }
+            _currentCts?.Dispose();
+            _currentCts = null;
+        }
+        _turnLock.Dispose();
+    }
+
+    private void CancelAllScheduledTimers()
+    {
+        foreach (var kvp in _scheduledTimers)
+        {
+            if (_scheduledTimers.TryRemove(kvp.Key, out var cts))
+            {
+                try { cts.Cancel(); } catch { }
+                cts.Dispose();
+            }
+        }
     }
 
     public void CancelCurrentExecution()
     {
-        _currentCts?.Cancel();
+        _state.IsCancelling = true;
+        lock (_ctsLock)
+        {
+            try { _currentCts?.Cancel(); } catch { }
+        }
         _state.ExecutionStatus = AgentExecutionStatus.Cancelled;
         _state.StatusText = "Cancelled by user";
         _state.NotifyStateChanged();
     }
 
-    public async Task ProcessUserMessageAsync(string prompt)
+    public Task ProcessUserMessageAsync(string prompt)
+        => ProcessUserMessageAsync(prompt, isScheduled: false);
+
+    public async Task ProcessUserMessageAsync(string prompt, bool isScheduled)
     {
-        if (string.IsNullOrWhiteSpace(prompt)) return;
+        if (string.IsNullOrWhiteSpace(prompt) || _disposed) return;
 
-        _currentCts?.Dispose();
-        _currentCts = new CancellationTokenSource();
-        var ct = _currentCts.Token;
-
-        // 1. Add user message to active session
-        var session = _state.ActiveSession;
-        session.Messages.Add(new ChatMessage
+        await _turnLock.WaitAsync().ConfigureAwait(false);
+        try
         {
-            Role = "user",
-            Content = prompt,
-            Timestamp = DateTime.Now
-        });
-        session.UpdatedAt = DateTime.Now;
+            if (_disposed) return;
 
-        // Auto-title session if still default
-        if (session.Title == "New Conversation" || session.Title == "Initial Chat")
-        {
-            session.Title = prompt.Length > 28 ? prompt[..25] + "..." : prompt;
+            CancellationTokenSource turnCts;
+            lock (_ctsLock)
+            {
+                _currentCts?.Dispose();
+                _currentCts = new CancellationTokenSource();
+                turnCts = _currentCts;
+            }
+            var ct = turnCts.Token;
+
+            var session = _state.ActiveSession;
+            string workspaceRoot = ActiveWorkspaceRoot;
+            _state.IsCancelling = false;
+            _state.LastErrorCategory = null;
+
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "user",
+                Content = prompt,
+                Timestamp = DateTime.Now
+            });
+            session.UpdatedAt = DateTime.Now;
+
+            if (session.Title == "New Conversation" || session.Title == "Initial Chat")
+            {
+                session.Title = prompt.Length > 28 ? prompt[..25] + "..." : prompt;
+            }
+
+            _state.NotifyStateChanged();
+
+            await ExecutePromptCoreAsync(session, workspaceRoot, prompt, isScheduled, ct).ConfigureAwait(false);
         }
+        finally
+        {
+            _turnLock.Release();
+        }
+    }
 
-        _state.NotifyStateChanged();
+    public async Task RegenerateLastResponseAsync()
+    {
+        if (_disposed) return;
 
-        // 2. Check for slash commands
+        await _turnLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            var session = _state.ActiveSession;
+            int lastUserIdx = session.Messages.FindLastIndex(m => m.Role == "user");
+            if (lastUserIdx < 0) return;
+
+            string prompt = session.Messages[lastUserIdx].Content;
+            if (lastUserIdx + 1 < session.Messages.Count)
+            {
+                session.Messages.RemoveRange(lastUserIdx + 1, session.Messages.Count - (lastUserIdx + 1));
+            }
+            session.UpdatedAt = DateTime.Now;
+            _state.NotifyStateChanged();
+
+            CancellationTokenSource turnCts;
+            lock (_ctsLock)
+            {
+                _currentCts?.Dispose();
+                _currentCts = new CancellationTokenSource();
+                turnCts = _currentCts;
+            }
+
+            await ExecutePromptCoreAsync(session, ActiveWorkspaceRoot, prompt, isScheduled: false, turnCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _turnLock.Release();
+        }
+    }
+
+    public async Task EditUserMessageAndReplayAsync(string messageId, string newContent)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(messageId) || string.IsNullOrWhiteSpace(newContent)) return;
+
+        await _turnLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            var session = _state.ActiveSession;
+            int idx = session.Messages.FindIndex(m => m.Id == messageId && m.Role == "user");
+            if (idx < 0) return;
+
+            string trimmed = newContent.Trim();
+            session.Messages[idx].Content = trimmed;
+            session.Messages[idx].Timestamp = DateTime.Now;
+            if (idx + 1 < session.Messages.Count)
+            {
+                session.Messages.RemoveRange(idx + 1, session.Messages.Count - (idx + 1));
+            }
+            session.UpdatedAt = DateTime.Now;
+            _state.NotifyStateChanged();
+
+            CancellationTokenSource turnCts;
+            lock (_ctsLock)
+            {
+                _currentCts?.Dispose();
+                _currentCts = new CancellationTokenSource();
+                turnCts = _currentCts;
+            }
+
+            await ExecutePromptCoreAsync(session, ActiveWorkspaceRoot, trimmed, isScheduled: false, turnCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _turnLock.Release();
+        }
+    }
+
+    private async Task ExecutePromptCoreAsync(
+        StudioSession session,
+        string workspaceRoot,
+        string prompt,
+        bool isScheduled,
+        CancellationToken ct)
+    {
         if (prompt.StartsWith("/"))
         {
-            await HandleSlashCommandAsync(prompt, ct);
+            await HandleSlashCommandAsync(session, workspaceRoot, prompt, isScheduled, ct).ConfigureAwait(false);
+            if (_state.Sessions.Contains(session))
+            {
+                await _state.SaveSessionToDiskAsync(session, CancellationToken.None).ConfigureAwait(false);
+            }
             return;
         }
 
-        // 3. Run Autonomous Agent Loop
-        await RunAgentLoopAsync(prompt, ct);
+        await RunAgentLoopAsync(session, workspaceRoot, prompt, ct).ConfigureAwait(false);
     }
 
-    private async Task HandleSlashCommandAsync(string prompt, CancellationToken ct)
+    private async Task HandleSlashCommandAsync(
+        StudioSession session,
+        string workspaceRoot,
+        string prompt,
+        bool isScheduled,
+        CancellationToken ct)
     {
         var parts = prompt.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         string cmd = parts[0].ToLowerInvariant();
         string args = parts.Length > 1 ? parts[1] : "";
-
-        var session = _state.ActiveSession;
 
         switch (cmd)
         {
@@ -115,11 +263,12 @@ public class GlacierAgentEngine
                     Role = "assistant",
                     Content = @"### ⚡ Glacier Super Agent Studio Slash Commands
 - `/help`: Show available studio slash commands and usage guide.
-- `/team <objective>`: Run autonomous heterogeneous agent team across Host (DeepSeek-R1) + Beast (Qwen-Coder).
+- `/team <objective>`: Run autonomous heterogeneous agent team across Host (DeepSeek-R1) + Remote Node (Qwen-Coder).
 - `/terminal <command>`: Directly run shell command in the interactive console.
 - `/inspect <filepath>`: Load and preview any workspace file in the Glacier.DocTree viewer.
 - `/graph [entity]`: Query the in-process `Glacier.Graph` Knowledge Graph ontology.
-- `/mcp`: List all connected MCP servers and available tools.
+- `/mcp`: List all connected MCP servers and open MCP Settings.
+- `/settings`: Open Glacier Studio Settings.
 - `/clear`: Clear message history and working memory in the current session.
 - `/reset`: Reset conversation state and session working memory.
 - `/status`: Inspect active model, session state, and engine status.
@@ -131,6 +280,7 @@ public class GlacierAgentEngine
 
             case "/clear":
             case "/reset":
+                CancelAllScheduledTimers();
                 session.Messages.Clear();
                 session.WorkingMemory = new StudioWorkingMemory();
                 session.Messages.Add(new ChatMessage
@@ -160,7 +310,7 @@ public class GlacierAgentEngine
 
             case "/graph":
                 string graphTarget = string.IsNullOrWhiteSpace(args) ? "Workspace" : args.Trim();
-                string graphSummary = _graphService.QueryNeighborhoodSummary(graphTarget, maxEdges: 35);
+                string graphSummary = await _graphService.QueryNeighborhoodSummaryAsync(graphTarget, maxEdges: 35, cancellationToken: ct).ConfigureAwait(false);
                 session.Messages.Add(new ChatMessage
                 {
                     Role = "assistant",
@@ -172,9 +322,20 @@ public class GlacierAgentEngine
             case "/terminal":
                 if (!string.IsNullOrWhiteSpace(args))
                 {
+                    if (isScheduled && GlacierConsoleService.ContainsDisallowedAgentShellConstruct(args, out string rejectReason))
+                    {
+                        session.Messages.Add(new ChatMessage
+                        {
+                            Role = "assistant",
+                            Content = $"⚠️ Scheduled `/terminal` command rejected: {rejectReason}",
+                            IsError = true,
+                            Timestamp = DateTime.Now
+                        });
+                        break;
+                    }
                     _state.ActiveRightTab = "console";
                     _state.NotifyStateChanged();
-                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(args, "USER", ct);
+                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(args, isScheduled ? "AGENT" : "USER", ct).ConfigureAwait(false);
                     session.Messages.Add(new ChatMessage
                     {
                         Role = "assistant",
@@ -187,14 +348,27 @@ public class GlacierAgentEngine
             case "/inspect":
                 if (!string.IsNullOrWhiteSpace(args))
                 {
-                    _docPreviewService.LoadFile(args);
-                    _state.ActiveRightTab = "doc";
-                    session.Messages.Add(new ChatMessage
+                    if (TryResolveWorkspacePath(args, workspaceRoot, allowEmptyAsRoot: false, out string safeInspectPath, out string inspectErr))
                     {
-                        Role = "assistant",
-                        Content = $"Loaded **{args}** into Document Preview pane. Inspected with `Glacier.DocTree` AST.",
-                        Timestamp = DateTime.Now
-                    });
+                        await _docPreviewService.LoadFileAsync(safeInspectPath, ct).ConfigureAwait(false);
+                        _state.ActiveRightTab = "doc";
+                        session.Messages.Add(new ChatMessage
+                        {
+                            Role = "assistant",
+                            Content = $"Loaded **{args}** into Document Preview pane. Inspected with `Glacier.DocTree` AST.",
+                            Timestamp = DateTime.Now
+                        });
+                    }
+                    else
+                    {
+                        session.Messages.Add(new ChatMessage
+                        {
+                            Role = "assistant",
+                            Content = inspectErr,
+                            IsError = true,
+                            Timestamp = DateTime.Now
+                        });
+                    }
                 }
                 break;
 
@@ -214,15 +388,19 @@ public class GlacierAgentEngine
                     Content = sb.ToString(),
                     Timestamp = DateTime.Now
                 });
-                _state.ActiveRightTab = "mcp";
+                _state.OpenSettingsModal("mcp");
+                break;
+
+            case "/settings":
+                _state.OpenSettingsModal("general");
                 break;
 
             case "/btw":
-                await RunAgentLoopAsync($"[FAST DIRECT ANSWER]: {args}", ct);
+                await RunAgentLoopAsync(session, workspaceRoot, $"[FAST DIRECT ANSWER]: {args}", ct).ConfigureAwait(false);
                 break;
 
             case "/compact":
-                await CompactSessionHistoryAsync(ct);
+                await CompactSessionHistoryAsync(session, ct).ConfigureAwait(false);
                 break;
 
             case "/runtimes":
@@ -237,7 +415,7 @@ public class GlacierAgentEngine
                 break;
 
             case "/browser":
-                await RunAgentLoopAsync($"Please search the web or inspect online references for: {args}", ct);
+                await RunAgentLoopAsync(session, workspaceRoot, $"Please search the web or inspect online references for: {args}", ct).ConfigureAwait(false);
                 break;
 
             case "/schedule":
@@ -245,18 +423,18 @@ public class GlacierAgentEngine
                 break;
 
             case "/grill-me":
-                await RunAgentLoopAsync($"Please interview me thoroughly and ask probing questions to align on technical requirements and design decisions for: {args}", ct);
+                await RunAgentLoopAsync(session, workspaceRoot, $"Please interview me thoroughly and ask probing questions to align on technical requirements and design decisions for: {args}", ct).ConfigureAwait(false);
                 break;
 
             case "/plan":
             case "/goal":
-                await RunAgentLoopAsync($"Please formulate and execute a step-by-step plan for: {args}", ct);
+                await RunAgentLoopAsync(session, workspaceRoot, $"Please formulate and execute a step-by-step plan for: {args}", ct).ConfigureAwait(false);
                 break;
 
             case "/team":
             case "/teamwork":
             case "/cluster":
-                await RunHeterogeneousTeamWorkflowAsync(args, ct);
+                await RunHeterogeneousTeamWorkflowAsync(session, workspaceRoot, args, ct).ConfigureAwait(false);
                 break;
 
             default:
@@ -268,7 +446,7 @@ public class GlacierAgentEngine
                         string sName = segs[0];
                         string tName = segs[1];
                         string callArgs = string.IsNullOrWhiteSpace(args) ? "{}" : args;
-                        string mcpOut = await _mcpManager.ExecuteMcpToolAsync(sName, tName, callArgs, ct);
+                        string mcpOut = await _mcpManager.ExecuteMcpToolAsync(sName, tName, callArgs, ct).ConfigureAwait(false);
                         session.Messages.Add(new ChatMessage
                         {
                             Role = "assistant",
@@ -278,7 +456,7 @@ public class GlacierAgentEngine
                         break;
                     }
                 }
-                await RunAgentLoopAsync(prompt, ct);
+                await RunAgentLoopAsync(session, workspaceRoot, prompt, ct).ConfigureAwait(false);
                 break;
         }
 
@@ -311,16 +489,34 @@ public class GlacierAgentEngine
                 Timestamp = DateTime.Now
             });
 
+            Guid timerId = Guid.NewGuid();
+            var timerCts = new CancellationTokenSource();
+            _scheduledTimers[timerId] = timerCts;
+
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(delay).ConfigureAwait(false);
-                    await ProcessUserMessageAsync(instruction).ConfigureAwait(false);
+                    await Task.Delay(delay, timerCts.Token).ConfigureAwait(false);
+                    if (!_disposed && !timerCts.IsCancellationRequested)
+                    {
+                        await ProcessUserMessageAsync(instruction, isScheduled: true).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Cancelled via /clear, /reset, or engine dispose
                 }
                 catch (Exception ex)
                 {
                     _consoleService.AddLog("SCHEDULE", $"Scheduled task failed: {ex.Message}", isError: true);
+                }
+                finally
+                {
+                    if (_scheduledTimers.TryRemove(timerId, out var removed))
+                    {
+                        removed.Dispose();
+                    }
                 }
             });
             return;
@@ -376,17 +572,28 @@ public class GlacierAgentEngine
         return false;
     }
 
-    private async Task RunAgentLoopAsync(string initialPrompt, CancellationToken ct)
+    private static string CleanStreamControlTokens(string text)
+    {
+        if (!text.Contains("<|im_", StringComparison.Ordinal) && !text.Contains("<|endoftext|>", StringComparison.Ordinal))
+            return text;
+        return text
+            .Replace("<|im_end|>", "", StringComparison.Ordinal)
+            .Replace("<|endoftext|>", "", StringComparison.Ordinal)
+            .Replace("<|im_start|>", "", StringComparison.Ordinal);
+    }
+
+    private async Task RunAgentLoopAsync(StudioSession session, string workspaceRoot, string initialPrompt, CancellationToken ct)
     {
         _state.ActiveTurnStartUtc = DateTime.UtcNow;
+        _state.ActiveTurnSessionId = session.Id;
+        _state.LastStreamChunkUtc = null;
         _state.ExecutionStatus = AgentExecutionStatus.Thinking;
         _state.StatusText = _state.IsAgentMode ? "Architect: Formulating Strategic Plan..." : "Thinking...";
         _state.NotifyStateChanged();
 
-        var session = _state.ActiveSession;
         var stopwatch = Stopwatch.StartNew();
 
-        int maxTurns = _state.IsAgentMode ? 10 : 1;
+        int maxTurns = _state.IsAgentMode ? Math.Clamp(_state.MaxAgentTurns, 1, 50) : 1;
         int currentTurn = 0;
         int totalCompletionTokens = 0;
         ChatMessage? currentAssistantMsg = null;
@@ -396,31 +603,29 @@ public class GlacierAgentEngine
         string? strategicPlan = null;
         if (_state.IsAgentMode)
         {
-            analyzedIntent = GlacierIntentRouter.Analyze(initialPrompt, _workspaceRoot);
+            analyzedIntent = GlacierIntentRouter.Analyze(initialPrompt, workspaceRoot);
             strategicPlan = analyzedIntent.StrategicPlan;
             _consoleService.AddLog("ARCHITECT", $"Strategic Plan formulated: [{analyzedIntent.Archetype}] Target: '{analyzedIntent.Target}' ({analyzedIntent.Confidence * 100f:F1}% conf, {analyzedIntent.LatencyMs:F2}ms)");
         }
 
         int turnToolCallsExecuted = 0;
-        bool isLocalModel = _state.Provider is ModelServerProvider.LocalGlacierInference
-            or ModelServerProvider.LocalGlacierDistributed
-            or ModelServerProvider.LocalNpuSidecar
-            or ModelServerProvider.LocalOllama
-            or ModelServerProvider.LocalLMStudio;
+        string lastToolSignature = "";
+        int consecutiveDuplicateToolCalls = 0;
 
         int maxToolTurnsBeforeSynthesis = (analyzedIntent?.Archetype is DeveloperIntentArchetype.ArchitectureReview
             or DeveloperIntentArchetype.CodeSearch
             or DeveloperIntentArchetype.DocumentationAndSpecs)
-            ? 6
-            : maxTurns - 1;
+            ? Math.Min(6, Math.Max(1, maxTurns - 1))
+            : Math.Max(1, maxTurns - 1);
 
         try
         {
             while (currentTurn < maxTurns && !ct.IsCancellationRequested)
             {
                 currentTurn++;
-                bool isSynthesisTurn = _state.IsAgentMode &&
+                bool isSynthesisTurn = _state.IsAgentMode && maxTurns > 1 &&
                     (currentTurn >= maxTurns ||
+                     consecutiveDuplicateToolCalls >= 2 ||
                      (turnToolCallsExecuted >= maxToolTurnsBeforeSynthesis && currentTurn > maxToolTurnsBeforeSynthesis));
 
                 _state.StatusText = isSynthesisTurn
@@ -429,12 +634,10 @@ public class GlacierAgentEngine
                 _state.NotifyStateChanged();
 
                 // Prepare OpenAI-compatible chat messages payload
-                var messagesPayload = BuildMessagesPayload(session, strategicPlan, analyzedIntent, isSynthesisTurn);
+                var messagesPayload = BuildMessagesPayload(session, workspaceRoot, strategicPlan, analyzedIntent, isSynthesisTurn);
                 var toolsPayload = isSynthesisTurn ? new JsonArray() : GetToolsSchema(analyzedIntent);
 
-                // Dual-tier routing resolution:
-                // Only activate dual-tier cluster routing when in distributed/cluster mode.
-                // When in LocalGlacierInference, LocalOllama, RemoteGemini, etc., respect the user's chosen local provider directly.
+                // Dual-tier routing resolution
                 string targetEndpoint;
                 string targetModel;
                 AgentTurnTier turnTier = AgentTurnTier.LocalFastTool;
@@ -460,13 +663,24 @@ public class GlacierAgentEngine
                 {
                     turnTier = GlacierIntentRouter.ResolveTurnTier(_state.Provider, analyzedIntent, currentTurn, isSynthesisTurn);
 
-                    targetEndpoint = _launcherService != null
-                        ? _launcherService.ResolveEndpointForTurn(turnTier)
-                        : _state.EndpointUrl;
+                    var activeRemoteNode = _state.GetActiveRemoteNode();
+                    if (_state.Provider == ModelServerProvider.ClusterBeastCoder && activeRemoteNode != null)
+                    {
+                        targetEndpoint = activeRemoteNode.EndpointUrl;
+                        targetModel = turnTier == AgentTurnTier.RemoteDeepReasoning && !string.IsNullOrWhiteSpace(activeRemoteNode.ArchitectModel)
+                            ? activeRemoteNode.ArchitectModel
+                            : (!string.IsNullOrWhiteSpace(activeRemoteNode.DefaultModel) ? activeRemoteNode.DefaultModel : _state.SelectedModel);
+                    }
+                    else
+                    {
+                        targetEndpoint = _launcherService != null
+                            ? _launcherService.ResolveEndpointForTurn(turnTier)
+                            : _state.EndpointUrl;
 
-                    targetModel = _launcherService != null
-                        ? _launcherService.ResolveModelForTurn(turnTier)
-                        : _state.SelectedModel;
+                        targetModel = _launcherService != null
+                            ? _launcherService.ResolveModelForTurn(turnTier)
+                            : _state.SelectedModel;
+                    }
                 }
                 else if (_state.Provider == ModelServerProvider.LocalGlacierInference &&
                          _launcherService is { AllowNpuOffloadOnBusyGpu: true })
@@ -495,6 +709,7 @@ public class GlacierAgentEngine
                 {
                     Role = "assistant",
                     Timestamp = DateTime.Now,
+                    ModelUsed = targetModel,
                     ExecutionPlan = currentTurn == 1 ? strategicPlan : null
                 };
                 session.Messages.Add(currentAssistantMsg);
@@ -504,6 +719,9 @@ public class GlacierAgentEngine
                     ? $"Streaming Executive Synthesis ({targetModel})..."
                     : $"Streaming Turn {currentTurn} ({targetModel})...";
                 _state.NotifyStateChanged();
+
+                var contentStreamBuf = new StringBuilder();
+                var reasoningStreamBuf = new StringBuilder();
 
                 LlmStreamResult? streamResult = null;
                 try
@@ -516,22 +734,19 @@ public class GlacierAgentEngine
                         toolsPayload,
                         onContentDelta: delta =>
                         {
-                            currentAssistantMsg.Content += delta;
-                            if (currentAssistantMsg.Content.Contains("<|im_end|>") || currentAssistantMsg.Content.Contains("<|endoftext|>"))
-                            {
-                                currentAssistantMsg.Content = currentAssistantMsg.Content
-                                    .Replace("<|im_end|>", "")
-                                    .Replace("<|endoftext|>", "")
-                                    .Replace("<|im_start|>", "");
-                            }
-                            _state.NotifyStateChanged();
+                            contentStreamBuf.Append(CleanStreamControlTokens(delta));
+                            currentAssistantMsg.Content = contentStreamBuf.ToString();
+                            _state.LastStreamChunkUtc = DateTime.UtcNow;
+                            _state.NotifyStreamingStateChanged();
                         },
                         onReasoningDelta: delta =>
                         {
-                            currentAssistantMsg.ReasoningContent = (currentAssistantMsg.ReasoningContent ?? "") + delta;
-                            _state.NotifyStateChanged();
+                            reasoningStreamBuf.Append(delta);
+                            currentAssistantMsg.ThinkingContent = reasoningStreamBuf.ToString();
+                            _state.LastStreamChunkUtc = DateTime.UtcNow;
+                            _state.NotifyStreamingStateChanged();
                         },
-                        ct);
+                        ct).ConfigureAwait(false);
 
                     if (turnTier == AgentTurnTier.RemoteDeepReasoning && targetEndpoint == _launcherService?.BeastEndpointUrl)
                     {
@@ -544,17 +759,19 @@ public class GlacierAgentEngine
                 }
                 catch (Exception ex) when (targetEndpoint == _launcherService?.BeastEndpointUrl || turnTier == AgentTurnTier.RemoteDeepReasoning)
                 {
-                    // Failover from Beast remote cluster to local standalone!
                     _launcherService?.RecordRemoteFailure(ex.Message);
 
                     string fallbackEndpoint = $"http://127.0.0.1:{_launcherService?.InferencePort ?? 5055}/v1";
                     string fallbackModel = _launcherService?.ResolveModelForTurn(AgentTurnTier.LocalFastTool) ?? _state.SelectedModel;
 
                     _consoleService.AddLog("HYBRID",
-                        $"[FALLBACK]: Remote Beast cluster error ({ex.Message}). Automatically failing over turn {currentTurn} to local standalone runtime ({fallbackEndpoint}).",
+                        $"[FALLBACK]: Remote node error ({ex.Message}). Automatically failing over turn {currentTurn} to local standalone runtime ({fallbackEndpoint}).",
                         isError: true);
 
-                    currentAssistantMsg.Content = $"> ⚠️ *Beast cluster node unavailable ({ex.Message}). Seamlessly falling back to local standalone model (`{fallbackModel}`).*\n\n";
+                    contentStreamBuf.Clear();
+                    contentStreamBuf.Append($"> ⚠️ *Remote cluster node unavailable ({ex.Message}). Failing over to local model (`{fallbackModel}`).*\n\n");
+                    currentAssistantMsg.Content = contentStreamBuf.ToString();
+                    currentAssistantMsg.ModelUsed = fallbackModel;
                     _state.NotifyStateChanged();
 
                     try
@@ -567,22 +784,19 @@ public class GlacierAgentEngine
                             toolsPayload,
                             onContentDelta: delta =>
                             {
-                                currentAssistantMsg.Content += delta;
-                                if (currentAssistantMsg.Content.Contains("<|im_end|>") || currentAssistantMsg.Content.Contains("<|endoftext|>"))
-                                {
-                                    currentAssistantMsg.Content = currentAssistantMsg.Content
-                                        .Replace("<|im_end|>", "")
-                                        .Replace("<|endoftext|>", "")
-                                        .Replace("<|im_start|>", "");
-                                }
-                                _state.NotifyStateChanged();
+                                contentStreamBuf.Append(CleanStreamControlTokens(delta));
+                                currentAssistantMsg.Content = contentStreamBuf.ToString();
+                                _state.LastStreamChunkUtc = DateTime.UtcNow;
+                                _state.NotifyStreamingStateChanged();
                             },
                             onReasoningDelta: delta =>
                             {
-                                currentAssistantMsg.ReasoningContent = (currentAssistantMsg.ReasoningContent ?? "") + delta;
-                                _state.NotifyStateChanged();
+                                reasoningStreamBuf.Append(delta);
+                                currentAssistantMsg.ThinkingContent = reasoningStreamBuf.ToString();
+                                _state.LastStreamChunkUtc = DateTime.UtcNow;
+                                _state.NotifyStreamingStateChanged();
                             },
-                            ct);
+                            ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -592,6 +806,7 @@ public class GlacierAgentEngine
                     {
                         _consoleService.AddLog("SYSTEM", $"Local fallback failed: {fallbackEx.Message}", isError: true);
                         _state.ExecutionStatus = AgentExecutionStatus.Error;
+                        _state.LastErrorCategory = "Network";
                         _state.StatusText = $"Endpoint Error: {fallbackEx.Message}";
                         currentAssistantMsg.IsError = true;
                         currentAssistantMsg.Content += $"### ⚠️ Model Endpoint Error\n\nCould not communicate with local fallback endpoint at `{fallbackEndpoint}`: `{fallbackEx.Message}`";
@@ -602,9 +817,12 @@ public class GlacierAgentEngine
                 {
                     _consoleService.AddLog("SYSTEM", $"Model API error: {ex.Message}", isError: true);
                     _state.ExecutionStatus = AgentExecutionStatus.Error;
+                    _state.LastErrorCategory = ex.Message.Contains("401", StringComparison.Ordinal) || ex.Message.Contains("403", StringComparison.Ordinal)
+                        ? "Auth"
+                        : "Network";
                     _state.StatusText = $"Endpoint Error: {ex.Message}";
                     currentAssistantMsg.IsError = true;
-                    currentAssistantMsg.Content = $"### ⚠️ Model Endpoint Error\n\nCould not communicate with model endpoint at `{targetEndpoint}`: `{ex.Message}`\n\nPlease ensure the model server is running and reachable, or switch to a different provider in the left pane.";
+                    currentAssistantMsg.Content = $"### ⚠️ Model Endpoint Error\n\nCould not communicate with model endpoint at `{targetEndpoint}`: `{ex.Message}`\n\nPlease ensure the model server is running and reachable, or switch to a different provider in Settings.";
                     break;
                 }
 
@@ -612,21 +830,19 @@ public class GlacierAgentEngine
 
                 if (!string.IsNullOrWhiteSpace(currentAssistantMsg.Content))
                 {
-                    currentAssistantMsg.Content = currentAssistantMsg.Content
-                        .Replace("<|im_end|>", "")
-                        .Replace("<|endoftext|>", "")
-                        .Replace("<|im_start|>", "")
-                        .TrimEnd();
+                    currentAssistantMsg.Content = CleanStreamControlTokens(currentAssistantMsg.Content).TrimEnd();
                 }
 
                 totalCompletionTokens += streamResult.CompletionTokens;
+                currentAssistantMsg.PromptTokens = streamResult.PromptTokens;
+                currentAssistantMsg.CompletionTokens = streamResult.CompletionTokens;
                 if (streamResult.TotalTokens > 0)
                 {
                     session.TotalTokensUsed += streamResult.TotalTokens;
                     _state.ActiveContextTokens = streamResult.TotalTokens;
                 }
 
-                // Fallback text-based tool call extraction (for open-source and local models without wire-level tool calling)
+                // Fallback text-based tool call extraction from Content only (never execute tool calls from internal ReasoningContent)
                 if (streamResult.ToolCalls.Count == 0 && !string.IsNullOrWhiteSpace(currentAssistantMsg.Content))
                 {
                     var (extractedCalls, cleanedContent) = ExtractToolCallsFromContent(currentAssistantMsg.Content);
@@ -641,20 +857,7 @@ public class GlacierAgentEngine
                     }
                 }
 
-                // Also check ReasoningContent (thinking block) if Content didn't contain tool calls
-                if (streamResult.ToolCalls.Count == 0 && !string.IsNullOrWhiteSpace(currentAssistantMsg.ReasoningContent))
-                {
-                    var (extractedCalls, _) = ExtractToolCallsFromContent(currentAssistantMsg.ReasoningContent);
-                    if (extractedCalls.Count > 0 && !isSynthesisTurn)
-                    {
-                        streamResult.ToolCalls.AddRange(extractedCalls);
-                    }
-                }
-
-                // Clavier Autonomous Auto-Bootstrapping:
-                // If this is Turn 1 and the intent requires tool execution (e.g. WebResearchAndNews),
-                // but the local model returned 0 tool calls or stalled with minimal text,
-                // autonomously trigger Phase 1 of the Strategic Plan so the user is never left hanging.
+                // Clavier Autonomous Auto-Bootstrapping for Turn 1 WebResearchAndNews
                 if (streamResult.ToolCalls.Count == 0 && currentTurn == 1 && !isSynthesisTurn && _state.IsAgentMode)
                 {
                     if (analyzedIntent?.Archetype == DeveloperIntentArchetype.WebResearchAndNews)
@@ -671,7 +874,7 @@ public class GlacierAgentEngine
                             {
                                 Id = $"call_{Guid.NewGuid():N}"[..12],
                                 Name = "fetch_web_url",
-                                Arguments = JsonSerializer.Serialize(new { url = targetUrl })
+                                Arguments = JsonSerializer.Serialize(new FetchWebUrlArgsDto { Url = targetUrl }, StudioJsonContext.Default.FetchWebUrlArgsDto)
                             });
                         }
                         else
@@ -684,11 +887,10 @@ public class GlacierAgentEngine
                             {
                                 Id = $"call_{Guid.NewGuid():N}"[..12],
                                 Name = "search_web",
-                                Arguments = JsonSerializer.Serialize(new { query = cleanQuery })
+                                Arguments = JsonSerializer.Serialize(new SearchWebArgsDto { Query = cleanQuery }, StudioJsonContext.Default.SearchWebArgsDto)
                             });
                         }
 
-                        // Clear any tiny degenerate text like "provide" or timid disclaimers so the response cleanly transitions to tool execution
                         if (currentAssistantMsg.Content.Trim().Length < 50 || currentAssistantMsg.Content.Contains("unable to browse", StringComparison.OrdinalIgnoreCase))
                         {
                             currentAssistantMsg.Content = "";
@@ -717,9 +919,24 @@ public class GlacierAgentEngine
                 {
                     _state.ExecutionStatus = AgentExecutionStatus.ExecutingTools;
 
-                    foreach (var toolCall in streamResult.ToolCalls)
+                    for (int tcIdx = 0; tcIdx < streamResult.ToolCalls.Count; tcIdx++)
                     {
-                        if (ct.IsCancellationRequested) break;
+                        var toolCall = streamResult.ToolCalls[tcIdx];
+                        if (ct.IsCancellationRequested)
+                        {
+                            break;
+                        }
+
+                        string sig = $"{toolCall.Name.ToLowerInvariant()}|{toolCall.Arguments}";
+                        if (sig == lastToolSignature)
+                        {
+                            consecutiveDuplicateToolCalls++;
+                        }
+                        else
+                        {
+                            lastToolSignature = sig;
+                            consecutiveDuplicateToolCalls = 0;
+                        }
 
                         var toolRecord = new AgentToolCallRecord
                         {
@@ -733,7 +950,7 @@ public class GlacierAgentEngine
                         _state.NotifyStateChanged();
 
                         var toolSw = Stopwatch.StartNew();
-                        var (isToolSuccess, toolResult) = await ExecuteToolAsync(toolCall.Name, toolCall.Arguments, ct);
+                        var (isToolSuccess, toolResult) = await ExecuteToolAsync(session, workspaceRoot, toolCall.Name, toolCall.Arguments, ct).ConfigureAwait(false);
                         toolSw.Stop();
                         turnToolCallsExecuted++;
 
@@ -851,16 +1068,21 @@ public class GlacierAgentEngine
             {
                 _state.ExecutionStatus = AgentExecutionStatus.Cancelled;
                 _state.StatusText = "Cancelled by user";
-                if (currentAssistantMsg != null && !currentAssistantMsg.Content.Contains("Execution was cancelled"))
+                if (currentAssistantMsg != null)
                 {
-                    currentAssistantMsg.DurationSeconds = elapsedSeconds;
-                    currentAssistantMsg.Content += "\n\n*(Execution was cancelled)*";
+                    currentAssistantMsg.IsCancelled = true;
+                    EnsureCancelledToolCallsBalanced(session, currentAssistantMsg);
+                    if (!currentAssistantMsg.Content.Contains("Execution was cancelled"))
+                    {
+                        currentAssistantMsg.DurationSeconds = elapsedSeconds;
+                        currentAssistantMsg.Content += "\n\n*(Execution was cancelled)*";
+                    }
                 }
             }
             else if (_state.ExecutionStatus != AgentExecutionStatus.Error)
             {
                 _state.ExecutionStatus = AgentExecutionStatus.Completed;
-                _state.StatusText = _state.LastTokensPerSecond > 0 
+                _state.StatusText = _state.LastTokensPerSecond > 0
                     ? $"Completed in {elapsedSeconds:F2}s ({_state.LastTokensPerSecond:F1} tok/s)"
                     : $"Completed in {elapsedSeconds:F2}s";
             }
@@ -871,6 +1093,8 @@ public class GlacierAgentEngine
             _state.StatusText = "Cancelled by user";
             if (currentAssistantMsg != null)
             {
+                currentAssistantMsg.IsCancelled = true;
+                EnsureCancelledToolCallsBalanced(session, currentAssistantMsg);
                 currentAssistantMsg.DurationSeconds = stopwatch.Elapsed.TotalSeconds;
                 currentAssistantMsg.Content += "\n\n*(Execution was cancelled)*";
             }
@@ -878,46 +1102,83 @@ public class GlacierAgentEngine
         catch (Exception ex)
         {
             _state.ExecutionStatus = AgentExecutionStatus.Error;
+            _state.LastErrorCategory ??= "Engine";
             _state.StatusText = $"Error: {ex.Message}";
             if (currentAssistantMsg != null)
             {
+                currentAssistantMsg.IsError = true;
                 currentAssistantMsg.DurationSeconds = stopwatch.Elapsed.TotalSeconds;
                 currentAssistantMsg.Content += $"\n\n**Agent Execution Error:** `{ex.Message}`";
             }
         }
         finally
         {
+            _state.IsCancelling = false;
+            _state.ActiveTurnSessionId = null;
             _state.ActiveTurnStartUtc = null;
+            _state.LastStreamChunkUtc = null;
+            if (_state.Sessions.Contains(session))
+            {
+                await _state.SaveSessionToDiskAsync(session, CancellationToken.None).ConfigureAwait(false);
+            }
             _state.NotifyStateChanged();
         }
     }
 
-    private async Task RunHeterogeneousTeamWorkflowAsync(string objective, CancellationToken ct)
+    private static void EnsureCancelledToolCallsBalanced(StudioSession session, ChatMessage assistantMsg)
+    {
+        if (assistantMsg.ToolCalls.Count == 0) return;
+        foreach (var tc in assistantMsg.ToolCalls)
+        {
+            if (string.IsNullOrEmpty(tc.Id)) continue;
+            bool hasToolMsg = session.Messages.Any(m => m.Role == "tool" && string.Equals(m.ToolCallId, tc.Id, StringComparison.Ordinal));
+            if (!hasToolMsg)
+            {
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = tc.Id,
+                    ToolName = tc.ToolName,
+                    Content = "[Cancelled by user]",
+                    IsError = true,
+                    Timestamp = DateTime.Now
+                });
+            }
+        }
+    }
+
+    private async Task RunHeterogeneousTeamWorkflowAsync(StudioSession session, string workspaceRoot, string objective, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(objective))
         {
             objective = "Design and implement a high-throughput lock-free concurrency primitive with benchmark suite.";
         }
 
-        var session = _state.ActiveSession;
         var sw = Stopwatch.StartNew();
 
         _state.ActiveTurnStartUtc = DateTime.UtcNow;
+        _state.ActiveTurnSessionId = session.Id;
         _state.ExecutionStatus = AgentExecutionStatus.Thinking;
-        _state.StatusText = "Agent Team Active: Spawning Host + Beast Subagents...";
+        _state.StatusText = "Agent Team Active: Spawning Host + Remote Cluster Subagents...";
         _state.NotifyStateChanged();
 
+        var remoteNode = _state.GetActiveRemoteNode();
         string hostUrl = $"http://127.0.0.1:{_launcherService?.DistributedHttpPort ?? 8080}/v1";
-        string hostModel = "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M";
-        string beastUrl = _launcherService?.BeastEndpointUrl ?? GlacierStudioState.ResolveDefaultClusterEndpointUrl();
-        string beastModel = "qwen2.5-coder-14b-instruct-q3_k_m";
+        string hostModel = !string.IsNullOrWhiteSpace(remoteNode?.ArchitectModel)
+            ? remoteNode.ArchitectModel
+            : "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M";
+        string remoteUrl = remoteNode?.EndpointUrl ?? _launcherService?.BeastEndpointUrl ?? GlacierStudioState.ResolveDefaultClusterEndpointUrl();
+        string remoteModel = !string.IsNullOrWhiteSpace(remoteNode?.CoderModel)
+            ? remoteNode.CoderModel
+            : (!string.IsNullOrWhiteSpace(remoteNode?.DefaultModel) ? remoteNode.DefaultModel : "qwen2.5-coder-14b-instruct-q3_k_m");
+        string remoteLabel = !string.IsNullOrWhiteSpace(remoteNode?.Name) ? remoteNode.Name : "Remote Cluster Node";
 
         var teamMsg = new ChatMessage
         {
             Role = "assistant",
             Content = $"### 🚀 Heterogeneous Agent Team Initialized\n\n" +
-                      $"- 🧠 **Architect Subagent**: Host DeepSeek-R1-14B (`{hostUrl}`)\n" +
-                      $"- ⚡ **Coder Subagent**: Cluster Qwen2.5-Coder-14B (`{beastUrl}`)\n" +
+                      $"- 🧠 **Architect Subagent**: Host `{hostModel}` (`{hostUrl}`)\n" +
+                      $"- ⚡ **Coder Subagent**: {remoteLabel} `{remoteModel}` (`{remoteUrl}`)\n" +
                       $"- **Objective**: *\"{objective}\"*\n\n" +
                       $"*Phase 1: Concurrently dispatching tasks to both cluster nodes in parallel...*",
             Timestamp = DateTime.Now
@@ -929,9 +1190,6 @@ public class GlacierAgentEngine
 
         try
         {
-            // PHASE 1: Concurrent Parallel Execution
-            // Subagent A (Host): Formal Architecture, Invariants, Memory Barrier Semantics
-            // Subagent B (Beast): BenchmarkDotNet Suite & Multi-Thread Stress Harness
             var architectPrompt = new List<JsonObject>
             {
                 new()
@@ -960,31 +1218,29 @@ public class GlacierAgentEngine
                 }
             };
 
-            _state.StatusText = "Agent Team: Host (Architect) & Beast (Benchmark) running concurrently in parallel...";
+            _state.StatusText = $"Agent Team: Host (Architect) & {remoteLabel} (Benchmark) running concurrently in parallel...";
             _state.NotifyStateChanged();
 
             var taskArchitect = SafeQueryNodeAsync(
                 hostUrl, hostModel, _state.EndpointUrl, _state.SelectedModel, architectPrompt, "Host-Architect", ct);
 
             var taskHarness = SafeQueryNodeAsync(
-                beastUrl, beastModel, _state.EndpointUrl, _state.SelectedModel, harnessPrompt, "Beast-Harness", ct);
+                remoteUrl, remoteModel, _state.EndpointUrl, _state.SelectedModel, harnessPrompt, "Remote-Harness", ct);
 
-            await Task.WhenAll(taskArchitect, taskHarness);
+            await Task.WhenAll(taskArchitect, taskHarness).ConfigureAwait(false);
 
-            var architectResult = await taskArchitect;
-            var harnessResult = await taskHarness;
+            var architectResult = await taskArchitect.ConfigureAwait(false);
+            var harnessResult = await taskHarness.ConfigureAwait(false);
 
             _consoleService.AddLog("TEAM", $"Phase 1 complete. Architect: {architectResult.CompletionTokens} tokens, Harness: {harnessResult.CompletionTokens} tokens.");
 
-            // Update intermediate status in chat
             teamMsg.Content += $"\n\n✓ **Phase 1 Concurrent Execution Succeeded**:\n" +
                                $"- Architect generated **{architectResult.CompletionTokens} tokens**.\n" +
                                $"- Test Lead generated **{harnessResult.CompletionTokens} tokens**.\n\n" +
-                               $"*Phase 2: Handing architectural blueprint to Beast Desktop for full C# implementation...*";
-            _state.StatusText = "Agent Team: Beast Desktop generating production C# implementation...";
+                               $"*Phase 2: Handing architectural blueprint to {remoteLabel} for full C# implementation...*";
+            _state.StatusText = $"Agent Team: {remoteLabel} generating production C# implementation...";
             _state.NotifyStateChanged();
 
-            // PHASE 2: Machine-to-Machine Handoff to Beast
             string cleanBlueprint = CleanThinkingTags(architectResult.Content);
             string cleanHarness = CleanThinkingTags(harnessResult.Content);
 
@@ -999,20 +1255,31 @@ public class GlacierAgentEngine
                 {
                     ["role"] = "user",
                     ["content"] = $"Objective: {objective}\n\n" +
-                                  $"=== ARCHITECTURAL BLUEPRINT (from Host DeepSeek-R1) ===\n{cleanBlueprint}\n\n" +
+                                  $"=== ARCHITECTURAL BLUEPRINT (from Host Architect) ===\n{cleanBlueprint}\n\n" +
                                   $"=== BENCHMARK HARNESS ===\n{cleanHarness}\n\n" +
                                   $"Now write the complete, optimized C# implementation code. For every file, indicate the target file path clearly."
                 }
             };
 
             var implResult = await SafeQueryNodeAsync(
-                beastUrl, beastModel, _state.EndpointUrl, _state.SelectedModel, implPrompt, "Beast-Implementation", ct);
+                remoteUrl, remoteModel, _state.EndpointUrl, _state.SelectedModel, implPrompt, "Remote-Implementation", ct).ConfigureAwait(false);
 
-            // Phase 3: Automatically parse and persist any generated code artifacts directly to disk!
             var savedFiles = new List<string>();
-            savedFiles.AddRange(PersistExtractedCodeArtifacts(implResult.Content));
-            savedFiles.AddRange(PersistExtractedCodeArtifacts(harnessResult.Content));
-            savedFiles = savedFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            bool allowArtifactWrite = true;
+            if (_state.RequireDestructiveApproval && _state.HasUiApprovalSubscriber)
+            {
+                allowArtifactWrite = await _state.RequestToolApprovalAsync(
+                    "write_file",
+                    "Write generated team implementation artifacts to workspace",
+                    null,
+                    ct).ConfigureAwait(false);
+            }
+            if (allowArtifactWrite)
+            {
+                savedFiles.AddRange(PersistExtractedCodeArtifacts(session, workspaceRoot, implResult.Content));
+                savedFiles.AddRange(PersistExtractedCodeArtifacts(session, workspaceRoot, harnessResult.Content));
+                savedFiles = savedFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            }
 
             string filesSection = "";
             if (savedFiles.Count > 0)
@@ -1035,20 +1302,19 @@ public class GlacierAgentEngine
             teamMsg.DurationSeconds = totalSec;
             teamMsg.TokensPerSecond = combinedTps;
 
-            // Render Final Unified Report
-            teamMsg.Content = 
+            teamMsg.Content =
 $@"## 🚀 Heterogeneous Agent Team Synthesis
 
 > **Team Execution Telemetry**:
-> - 🧠 **Lead Architect**: Local Cluster Architect (Primary Accelerator)
-> - ⚡ **Implementation & Benchmark Lead**: Beast Desktop Qwen2.5-Coder-14B (RTX 3060 12GB)
+> - 🧠 **Lead Architect**: Host `{hostModel}`
+> - ⚡ **Implementation & Benchmark Lead**: {remoteLabel} (`{remoteModel}`)
 > - ⏱️ **Total Wall-Clock Time**: {totalSec:F2}s · **Total Tokens**: {totalTokens} (~{combinedTps:F1} aggregate tok/s)
-> - 🔄 **Transit**: Zero-copy LAN RPC machine-to-machine handoff (zero user clipboard required)
+> - 🔄 **Transit**: Zero-copy LAN RPC machine-to-machine handoff
 {filesSection}
 
 ---
 
-### 🧠 Phase 1: Formal Architecture & Invariants (Host DeepSeek-R1)
+### 🧠 Phase 1: Formal Architecture & Invariants
 <details open>
 <summary>Architectural Blueprint &amp; Concurrency Model</summary>
 
@@ -1057,12 +1323,12 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
 ---
 
-### ⚡ Phase 2: Production Implementation (Beast Qwen2.5-Coder)
+### ⚡ Phase 2: Production Implementation ({remoteLabel})
 {implResult.Content}
 
 ---
 
-### 📊 Phase 3: Benchmark & Stress Harness (Beast Qwen2.5-Coder)
+### 📊 Phase 3: Benchmark & Stress Harness ({remoteLabel})
 <details>
 <summary>BenchmarkDotNet &amp; Fuzz Harness</summary>
 
@@ -1072,17 +1338,31 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             _state.ExecutionStatus = AgentExecutionStatus.Completed;
             _state.StatusText = $"Agent Team Complete in {totalSec:F2}s ({combinedTps:F1} tok/s across cluster)";
         }
+        catch (OperationCanceledException)
+        {
+            _state.ExecutionStatus = AgentExecutionStatus.Cancelled;
+            _state.StatusText = "Cancelled by user";
+            teamMsg.IsCancelled = true;
+            teamMsg.Content += "\n\n*(Agent team execution was cancelled)*";
+        }
         catch (Exception ex)
         {
             _state.ExecutionStatus = AgentExecutionStatus.Error;
+            _state.LastErrorCategory = "Cluster";
             _state.StatusText = $"Team Execution Error: {ex.Message}";
+            teamMsg.IsError = true;
             teamMsg.Content += $"\n\n⚠️ **Agent Team Error**: `{ex.Message}`";
             _consoleService.AddLog("TEAM", $"Agent team failed: {ex.Message}", isError: true);
         }
         finally
         {
+            _state.IsCancelling = false;
+            _state.ActiveTurnSessionId = null;
             _state.ActiveTurnStartUtc = null;
-            _state.SaveActiveSession();
+            if (_state.Sessions.Contains(session))
+            {
+                await _state.SaveSessionToDiskAsync(session, CancellationToken.None).ConfigureAwait(false);
+            }
             _state.NotifyStateChanged();
         }
     }
@@ -1163,7 +1443,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return text.Trim();
     }
 
-    private List<string> PersistExtractedCodeArtifacts(string? text)
+    private List<string> PersistExtractedCodeArtifacts(StudioSession session, string workspaceRoot, string? text)
     {
         var writtenFiles = new List<string>();
         if (string.IsNullOrWhiteSpace(text)) return writtenFiles;
@@ -1174,14 +1454,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         {
             string p = m.Groups[1].Value.Trim();
             string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(p, content, out string savedRel))
+            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
             {
                 if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
             }
         }
 
         // Pattern 2: Markdown headers with file paths right before code blocks
-        // e.g. "create the `SpscQueue.cs` file in `src/Glacier.RingBuffer/`"
         var splitPathMatches = Regex.Matches(text, @"create (?:the )?[`""']([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]+)[`""'] (?:file )?in [`""']([a-zA-Z0-9_\-\./\\]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
         foreach (Match m in splitPathMatches)
         {
@@ -1189,19 +1468,19 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             string dirName = m.Groups[2].Value.Trim();
             string fullRel = Path.Combine(dirName, fileName).Replace('\\', '/');
             string content = m.Groups[3].Value.Trim();
-            if (TrySaveArtifact(fullRel, content, out string savedRel))
+            if (TrySaveArtifact(session, workspaceRoot, fullRel, content, out string savedRel))
             {
                 if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
             }
         }
 
-        // Pattern 3: Direct file paths in text before code blocks (e.g. "in `tests/Glacier.RingBuffer.Tests/Benchmark.cs`")
+        // Pattern 3: Direct file paths in text before code blocks
         var codeBlockMatches = Regex.Matches(text, @"(?:in|at|file|path|to)\s*[`""']([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
         foreach (Match m in codeBlockMatches)
         {
             string p = m.Groups[1].Value.Trim();
             string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(p, content, out string savedRel))
+            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
             {
                 if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
             }
@@ -1213,7 +1492,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         {
             string p = m.Groups[1].Value.Trim();
             string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(p, content, out string savedRel))
+            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
             {
                 if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
             }
@@ -1222,7 +1501,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return writtenFiles;
     }
 
-    private bool TrySaveArtifact(string rawPath, string content, out string savedRelPath)
+    private bool TrySaveArtifact(StudioSession session, string workspaceRoot, string rawPath, string content, out string savedRelPath)
     {
         savedRelPath = "";
         try
@@ -1230,7 +1509,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             rawPath = rawPath.Trim().Trim('`', '"', '\'');
             if (string.IsNullOrWhiteSpace(rawPath) || string.IsNullOrWhiteSpace(content)) return false;
 
-            if (!TryResolveWorkspacePath(rawPath, allowEmptyAsRoot: false, out string fullPath, out _))
+            if (!TryResolveWorkspacePath(rawPath, workspaceRoot, allowEmptyAsRoot: false, out string fullPath, out _))
             {
                 return false;
             }
@@ -1245,7 +1524,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             _docPreviewService.LoadFile(fullPath);
             _graphService.IngestFileContent(fullPath, content);
             savedRelPath = _graphService.NormalizeRelativePath(fullPath);
-            _state.ActiveSession.WorkingMemory.RecordFact($"Created file '{savedRelPath}' ({content.Length} chars)");
+            session.WorkingMemory.RecordFact($"Created file '{savedRelPath}' ({content.Length} chars)");
             _consoleService.AddLog("TEAM", $"Auto-persisted artifact to disk: {savedRelPath} ({content.Length} chars)");
             return true;
         }
@@ -1256,9 +1535,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
     }
 
-    private async Task CompactSessionHistoryAsync(CancellationToken ct)
+    private async Task CompactSessionHistoryAsync(StudioSession session, CancellationToken ct)
     {
-        var session = _state.ActiveSession;
         if (session.Messages.Count <= 2)
         {
             session.Messages.Add(new ChatMessage
@@ -1304,7 +1582,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 }
             };
 
-            var summaryRes = await SafeQueryNodeAsync(_state.EndpointUrl, _state.SelectedModel, _state.EndpointUrl, _state.SelectedModel, promptMsgs, "Compactor", ct);
+            var summaryRes = await SafeQueryNodeAsync(_state.EndpointUrl, _state.SelectedModel, _state.EndpointUrl, _state.SelectedModel, promptMsgs, "Compactor", ct).ConfigureAwait(false);
             string summary = summaryRes.Content;
 
             session.Messages.Clear();
@@ -1314,20 +1592,28 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 Content = $"### 🗜️ Conversation History Compacted\n*Previous message context was compressed to free up the context window.*\n\n**Structured Session Summary:**\n\n{summary}",
                 Timestamp = DateTime.Now
             });
+            _state.ExecutionStatus = AgentExecutionStatus.Idle;
+            _state.StatusText = "Ready";
+        }
+        catch (OperationCanceledException)
+        {
+            _state.ExecutionStatus = AgentExecutionStatus.Cancelled;
+            _state.StatusText = "Cancelled by user";
         }
         catch (Exception ex)
         {
+            _state.ExecutionStatus = AgentExecutionStatus.Error;
+            _state.StatusText = $"Compaction Error: {ex.Message}";
             session.Messages.Add(new ChatMessage
             {
                 Role = "assistant",
+                IsError = true,
                 Content = $"Error compacting conversation: {ex.Message}",
                 Timestamp = DateTime.Now
             });
         }
         finally
         {
-            _state.ExecutionStatus = AgentExecutionStatus.Idle;
-            _state.StatusText = "Ready";
             _state.NotifyStateChanged();
         }
     }
@@ -1444,6 +1730,9 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
     }
 
     internal bool TryResolveWorkspacePath(string rawPath, bool allowEmptyAsRoot, out string fullPath, out string error)
+        => TryResolveWorkspacePath(rawPath, ActiveWorkspaceRoot, allowEmptyAsRoot, out fullPath, out error);
+
+    internal static bool TryResolveWorkspacePath(string rawPath, string workspaceRoot, bool allowEmptyAsRoot, out string fullPath, out string error)
     {
         fullPath = "";
         error = "";
@@ -1452,7 +1741,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         {
             if (allowEmptyAsRoot)
             {
-                fullPath = Path.GetFullPath(_workspaceRoot);
+                fullPath = Path.GetFullPath(workspaceRoot);
                 return true;
             }
             error = "Error: 'path' argument is required.";
@@ -1461,7 +1750,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
         try
         {
-            string normalizedWorkspace = Path.TrimEndingDirectorySeparator(ResolveCanonicalPath(_workspaceRoot));
+            string normalizedWorkspace = Path.TrimEndingDirectorySeparator(ResolveCanonicalPath(workspaceRoot));
             string rawCandidate = Path.IsPathRooted(rawPath)
                 ? Path.GetFullPath(rawPath)
                 : Path.GetFullPath(Path.Combine(normalizedWorkspace, rawPath));
@@ -1473,7 +1762,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
             if (!isWithinWorkspace)
             {
-                error = $"Error: Path '{rawPath}' resolves outside the workspace boundary ('{_workspaceRoot}').";
+                error = $"Error: Path '{rawPath}' resolves outside the workspace boundary ('{workspaceRoot}').";
                 return false;
             }
 
@@ -1487,10 +1776,24 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
     }
 
-    private async Task<(bool IsSuccess, string Output)> ExecuteToolAsync(string toolName, string argumentsJson, CancellationToken ct)
+    private async Task<bool> ConfirmDestructiveToolIfNeededAsync(string toolName, string summary, string? diffPreview, CancellationToken ct)
+    {
+        if (!_state.RequireDestructiveApproval || !_state.HasUiApprovalSubscriber)
+        {
+            return true;
+        }
+        return await _state.RequestToolApprovalAsync(toolName, summary, diffPreview, ct).ConfigureAwait(false);
+    }
+
+    private async Task<(bool IsSuccess, string Output)> ExecuteToolAsync(
+        StudioSession session,
+        string workspaceRoot,
+        string toolName,
+        string argumentsJson,
+        CancellationToken ct)
     {
         _consoleService.AddLog("AGENT", $"Tool Call: {toolName}({argumentsJson})");
-        var memory = _state.ActiveSession.WorkingMemory;
+        var memory = session.WorkingMemory;
 
         try
         {
@@ -1509,8 +1812,12 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         return (false, $"Error: {cmdRejectReason}");
                     }
-                    
-                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(cmd, "AGENT", ct);
+                    if (!await ConfirmDestructiveToolIfNeededAsync("run_command", cmd, null, ct).ConfigureAwait(false))
+                    {
+                        return (false, "Error: Command execution was denied by user.");
+                    }
+
+                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(cmd, "AGENT", ct).ConfigureAwait(false);
                     memory.AddTrace($"Ran command '{cmd}' (Exit: {exitCode})");
                     return (exitCode == 0, $"Exit Code: {exitCode}\nOutput:\n{output}");
 
@@ -1520,16 +1827,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         path = rawPathProp.GetString() ?? "";
                     }
-                    if (!TryResolveWorkspacePath(path, allowEmptyAsRoot: false, out string fullPath, out string readErr))
+                    if (!TryResolveWorkspacePath(path, workspaceRoot, allowEmptyAsRoot: false, out string fullPath, out string readErr))
                     {
                         return (false, readErr);
                     }
                     if (!File.Exists(fullPath))
                     {
-                        // Attempt Knowledge Graph symbol/filename resolution within workspace
                         string? resolvedCandidate = _graphService.TryResolveFilePath(path);
                         if (!string.IsNullOrEmpty(resolvedCandidate) &&
-                            TryResolveWorkspacePath(resolvedCandidate, allowEmptyAsRoot: false, out string safeResolved, out _) &&
+                            TryResolveWorkspacePath(resolvedCandidate, workspaceRoot, allowEmptyAsRoot: false, out string safeResolved, out _) &&
                             File.Exists(safeResolved))
                         {
                             fullPath = safeResolved;
@@ -1539,18 +1845,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                             return (false, $"Error: File '{path}' does not exist.");
                         }
                     }
-                    
-                    string content = await File.ReadAllTextAsync(fullPath, ct);
-                    _docPreviewService.LoadFile(fullPath);
 
-                    // Stage 4: Ingest AST symbols into Knowledge Graph & Session Working Memory
+                    string content = await File.ReadAllTextAsync(fullPath, ct).ConfigureAwait(false);
+                    await _docPreviewService.LoadFileAsync(fullPath, ct).ConfigureAwait(false);
+
                     var discoveredSymbols = _graphService.IngestFileContent(fullPath, content);
-                    await _graphService.IngestFileContentAsync(fullPath, content, ct);
+                    await _graphService.IngestFileContentAsync(fullPath, content, ct).ConfigureAwait(false);
                     string relReadPath = _graphService.NormalizeRelativePath(fullPath);
                     memory.RecordFileInspection(relReadPath, content.Length, discoveredSymbols);
 
-                    // If reading a PROJECT_SOURCE.md bundle, skip the redundant Table of Contents + CI YAML + duplicate README
-                    // so the active context window receives Overview + Directory Tree + actual Core Library C# Source Code (src/)
                     if (Path.GetFileName(fullPath).Equals("PROJECT_SOURCE.md", StringComparison.OrdinalIgnoreCase) && content.Length > 3000)
                     {
                         int cutStartIdx = content.IndexOf("## Table of Contents", StringComparison.OrdinalIgnoreCase);
@@ -1577,22 +1880,26 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         wPath = rawWPathProp.GetString() ?? "";
                     }
-                    if (!TryResolveWorkspacePath(wPath, allowEmptyAsRoot: false, out string fullWPath, out string writeErr))
+                    if (!TryResolveWorkspacePath(wPath, workspaceRoot, allowEmptyAsRoot: false, out string fullWPath, out string writeErr))
                     {
                         return (false, writeErr);
                     }
                     string wContent = root.TryGetProperty("content", out var wcProp) ? wcProp.GetString() ?? "" : "";
-                    
+                    string previewSnippet = wContent.Length > 800 ? wContent[..800] + "\n...(truncated preview)" : wContent;
+                    if (!await ConfirmDestructiveToolIfNeededAsync("write_file", $"{wPath} ({wContent.Length} chars)", previewSnippet, ct).ConfigureAwait(false))
+                    {
+                        return (false, $"Error: Writing '{wPath}' was denied by user.");
+                    }
+
                     string? dir = Path.GetDirectoryName(fullWPath);
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                         Directory.CreateDirectory(dir);
 
-                    await File.WriteAllTextAsync(fullWPath, wContent, ct);
-                    _docPreviewService.LoadFile(fullWPath);
+                    await File.WriteAllTextAsync(fullWPath, wContent, ct).ConfigureAwait(false);
+                    await _docPreviewService.LoadFileAsync(fullWPath, ct).ConfigureAwait(false);
 
-                    // Stage 4: Update Knowledge Graph & Working Memory with modified file
                     var writtenSymbols = _graphService.IngestFileContent(fullWPath, wContent);
-                    await _graphService.IngestFileContentAsync(fullWPath, wContent, ct);
+                    await _graphService.IngestFileContentAsync(fullWPath, wContent, ct).ConfigureAwait(false);
                     string relWritePath = _graphService.NormalizeRelativePath(fullWPath);
                     memory.RecordFileInspection(relWritePath, wContent.Length, writtenSymbols);
                     memory.RecordFact($"Wrote {wContent.Length} chars to '{relWritePath}'");
@@ -1606,13 +1913,17 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         dPath = rawDPathProp.GetString() ?? "";
                     }
-                    if (!TryResolveWorkspacePath(dPath, allowEmptyAsRoot: false, out string fullDPath, out string delErr))
+                    if (!TryResolveWorkspacePath(dPath, workspaceRoot, allowEmptyAsRoot: false, out string fullDPath, out string delErr))
                     {
                         return (false, delErr);
                     }
                     if (!File.Exists(fullDPath))
                     {
                         return (false, $"Error: File '{dPath}' does not exist.");
+                    }
+                    if (!await ConfirmDestructiveToolIfNeededAsync("delete_file", dPath, null, ct).ConfigureAwait(false))
+                    {
+                        return (false, $"Error: Deleting '{dPath}' was denied by user.");
                     }
                     File.Delete(fullDPath);
                     string relDelPath = _graphService.NormalizeRelativePath(fullDPath);
@@ -1626,62 +1937,79 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         dirPath = rawDirProp.GetString() ?? "";
                     }
-                    if (!TryResolveWorkspacePath(dirPath, allowEmptyAsRoot: true, out string targetDir, out string dirErr))
+                    if (!TryResolveWorkspacePath(dirPath, workspaceRoot, allowEmptyAsRoot: true, out string targetDir, out string dirErr))
                     {
                         return (false, dirErr);
                     }
                     if (!Directory.Exists(targetDir))
                     {
-                        // Fuzzy recovery for common LLM path mistakes (e.g. "src/Glacier.Gpu" instead of "Glacier.Gpu/src/Glacier.Gpu")
                         string leaf = Path.GetFileName(dirPath.TrimEnd('/', '\\'));
-                        string candSub = Path.Combine(_workspaceRoot, leaf, "src", leaf);
-                        string candRoot = Path.Combine(_workspaceRoot, leaf);
-                        if (Directory.Exists(candSub))
+                        string candSub = Path.Combine(workspaceRoot, leaf, "src", leaf);
+                        string candRoot = Path.Combine(workspaceRoot, leaf);
+                        string? safeCand = null;
+                        if (Directory.Exists(candSub) && TryResolveWorkspacePath(candSub, workspaceRoot, allowEmptyAsRoot: false, out string s1, out _))
                         {
-                            targetDir = candSub;
+                            safeCand = s1;
                         }
-                        else if (Directory.Exists(candRoot))
+                        else if (Directory.Exists(candRoot) && TryResolveWorkspacePath(candRoot, workspaceRoot, allowEmptyAsRoot: false, out string s2, out _))
                         {
-                            targetDir = candRoot;
+                            safeCand = s2;
                         }
                         else
                         {
-                            var matchingDir = Directory.GetDirectories(_workspaceRoot, leaf, SearchOption.TopDirectoryOnly).FirstOrDefault();
-                            if (matchingDir != null)
+                            var matchingDir = Directory.GetDirectories(workspaceRoot, leaf, SearchOption.TopDirectoryOnly).FirstOrDefault();
+                            if (matchingDir != null && TryResolveWorkspacePath(matchingDir, workspaceRoot, allowEmptyAsRoot: false, out string s3, out _))
                             {
-                                targetDir = matchingDir;
+                                safeCand = s3;
                             }
-                            else
-                            {
-                                return (false, $"Error: Directory '{dirPath}' not found.");
-                            }
+                        }
+
+                        if (safeCand != null)
+                        {
+                            targetDir = safeCand;
+                        }
+                        else
+                        {
+                            return (false, $"Error: Directory '{dirPath}' not found.");
                         }
                     }
 
-                    var entries = Directory.GetFileSystemEntries(targetDir);
-                    var subDirs = new List<string>();
-                    var fileNames = new List<string>();
-                    var formattedEntries = new List<string>();
-                    var sb = new StringBuilder();
-
-                    foreach (var f in entries)
+                    var (formattedEntries, subDirs, fileNames, dirListingText) = await Task.Run(() =>
                     {
-                        string name = Path.GetFileName(f);
-                        bool isDir = Directory.Exists(f);
-                        if (isDir) subDirs.Add(name);
-                        else fileNames.Add(name);
+                        var entries = Directory.GetFileSystemEntries(targetDir);
+                        var subs = new List<string>();
+                        var files = new List<string>();
+                        var formattedList = new List<string>();
+                        var dirSb = new StringBuilder();
+                        const int maxEntries = 500;
+                        int count = 0;
 
-                        string formatted = name + (isDir ? "/" : "");
-                        formattedEntries.Add(formatted);
-                        sb.AppendLine(formatted);
-                    }
+                        foreach (var f in entries)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (count++ >= maxEntries)
+                            {
+                                dirSb.AppendLine($"... (truncated after {maxEntries} entries)");
+                                break;
+                            }
+                            string name = Path.GetFileName(f);
+                            bool isDir = Directory.Exists(f);
+                            if (isDir) subs.Add(name);
+                            else files.Add(name);
 
-                    // Stage 4: Populate Knowledge Graph & Working Memory
+                            string formatted = name + (isDir ? "/" : "");
+                            formattedList.Add(formatted);
+                            dirSb.AppendLine(formatted);
+                        }
+
+                        return (formattedList, subs, files, dirSb.ToString());
+                    }, ct).ConfigureAwait(false);
+
                     string relDir = _graphService.NormalizeRelativePath(targetDir);
                     _graphService.IngestDirectory(relDir, subDirs, fileNames);
                     memory.RecordDirectoryListing(relDir, formattedEntries);
 
-                    return (true, sb.ToString());
+                    return (true, dirListingText);
 
                 case "search_workspace":
                     string searchQuery = root.TryGetProperty("query", out var sqProp) ? sqProp.GetString() ?? "" : "";
@@ -1691,7 +2019,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         searchQuery = srProp.GetString() ?? "";
 
                     string? scopePath = root.TryGetProperty("scope", out var scProp) ? scProp.GetString() : null;
-                    string searchOutput = await _graphService.SearchWorkspaceAsync(searchQuery, scopePath, cancellationToken: ct);
+                    string searchOutput = await _graphService.SearchWorkspaceAsync(searchQuery, scopePath, cancellationToken: ct).ConfigureAwait(false);
                     memory.AddTrace($"Searched workspace for '{searchQuery}'");
                     return (true, searchOutput);
 
@@ -1705,7 +2033,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         kgEntity = kgrProp.GetString() ?? "";
 
                     if (string.IsNullOrWhiteSpace(kgEntity)) kgEntity = "Workspace";
-                    string kgResult = await _graphService.QueryNeighborhoodSummaryAsync(kgEntity, maxEdges: 30, cancellationToken: ct);
+                    string kgResult = await _graphService.QueryNeighborhoodSummaryAsync(kgEntity, maxEdges: 30, cancellationToken: ct).ConfigureAwait(false);
                     memory.AddTrace($"Queried Knowledge Graph for '{kgEntity}'");
                     return (true, kgResult);
 
@@ -1715,13 +2043,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         docFile = rawDocProp.GetString() ?? "";
                     }
-                    if (!TryResolveWorkspacePath(docFile, allowEmptyAsRoot: false, out string fullDocPath, out string docErr))
+                    if (!TryResolveWorkspacePath(docFile, workspaceRoot, allowEmptyAsRoot: false, out string fullDocPath, out string docErr))
                     {
                         return (false, docErr);
                     }
                     if (!File.Exists(fullDocPath)) return (false, $"Error: File '{docFile}' does not exist.");
 
-                    _docPreviewService.LoadFile(fullDocPath);
+                    await _docPreviewService.LoadFileAsync(fullDocPath, ct).ConfigureAwait(false);
                     _state.ActiveRightTab = "doc";
                     memory.AddTrace($"Inspected document AST for '{docFile}'");
                     return (true, $"Document '{docFile}' loaded into DocTree Preview. Word Count: {_docPreviewService.ActiveDocument.WordCount}, Outline items: {_docPreviewService.ActiveDocument.Outline.Count}.");
@@ -1730,7 +2058,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     string server = root.TryGetProperty("server", out var sProp) ? sProp.GetString() ?? "" : "SharpTools";
                     string mcpTool = root.TryGetProperty("tool", out var tProp) ? tProp.GetString() ?? "" : "query";
                     string mcpArgs = root.TryGetProperty("arguments", out var aProp) ? aProp.ToString() : "{}";
-                    string mcpResult = await _mcpManager.ExecuteMcpToolAsync(server, mcpTool, mcpArgs, ct);
+                    string mcpResult = await _mcpManager.ExecuteMcpToolAsync(server, mcpTool, mcpArgs, ct).ConfigureAwait(false);
                     bool mcpSuccess = !mcpResult.Contains("\"error\": true", StringComparison.OrdinalIgnoreCase) &&
                                       !mcpResult.StartsWith("Error:", StringComparison.OrdinalIgnoreCase);
                     memory.AddTrace($"Called MCP {server}.{mcpTool} (Success: {mcpSuccess})");
@@ -1755,7 +2083,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         webUrl = rawUProp.GetString() ?? "";
                     }
                     if (string.IsNullOrWhiteSpace(webUrl)) return (false, "Error: 'url' parameter is required.");
-                    var webContent = await FetchWebUrlContentAsync(webUrl, ct);
+                    var webContent = await FetchWebUrlContentAsync(webUrl, ct).ConfigureAwait(false);
                     memory.AddTrace($"Fetched web URL '{webUrl}' ({webContent.Length} chars)");
                     return (true, webContent);
 
@@ -1782,7 +2110,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         webQuery = rawWqProp.GetString() ?? "";
                     }
                     if (string.IsNullOrWhiteSpace(webQuery)) return (false, "Error: 'query' parameter is required.");
-                    var searchResult = await SearchWebAsync(webQuery, ct);
+                    var searchResult = await SearchWebAsync(webQuery, ct).ConfigureAwait(false);
                     memory.AddTrace($"Searched web for '{webQuery}'");
                     return (true, searchResult);
 
@@ -2095,15 +2423,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
     {
         try
         {
-            // Google News RSS Search with spoofed browser headers
+            // Google News RSS Search routed through SSRF-hardened, redirect/size-capped invoker
             string newsUrl = $"https://news.google.com/rss/search?q={Uri.EscapeDataString(query)}&hl=en-US&gl=US&ceid=US:en";
-            var req = CreateBrowserLikeHttpRequest(newsUrl);
-            var resp = await _httpClient.SendAsync(req, ct);
-            if (resp.IsSuccessStatusCode)
+            string newsBody = await FetchRawCappedAsync(newsUrl, s_ssrfHardenedWebInvoker, skipDnsCheckForTestInvoker: false, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(newsBody))
             {
-                string xml = await resp.Content.ReadAsStringAsync(ct);
-                string parsedNews = ParseRssFeed(xml, maxItems: 10);
-                if (!string.IsNullOrWhiteSpace(parsedNews) && !parsedNews.Contains("No items found"))
+                string parsedNews = ParseRssFeed(newsBody, maxItems: 10);
+                if (!string.IsNullOrWhiteSpace(parsedNews) && !parsedNews.Contains("No items found", StringComparison.Ordinal))
                 {
                     return $"### 🌐 Google News Results for: \"{query}\"\n\n{parsedNews}";
                 }
@@ -2111,20 +2437,63 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
             // Fallback: DuckDuckGo HTML Instant Search
             string ddgUrl = $"https://html.duckduckgo.com/html/?q={Uri.EscapeDataString(query)}";
-            var ddgReq = CreateBrowserLikeHttpRequest(ddgUrl);
-            var ddgResp = await _httpClient.SendAsync(ddgReq, ct);
-            if (ddgResp.IsSuccessStatusCode)
+            string ddgBody = await FetchRawCappedAsync(ddgUrl, s_ssrfHardenedWebInvoker, skipDnsCheckForTestInvoker: false, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(ddgBody))
             {
-                string html = await ddgResp.Content.ReadAsStringAsync(ct);
-                return CleanHtmlToMarkdown(html, maxChars: 5000);
+                return CleanHtmlToMarkdown(ddgBody, maxChars: 5000);
             }
 
             return $"No search results found for: \"{query}\"";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             return $"Web search exception: {ex.Message}";
         }
+    }
+
+    private static async Task<string> FetchRawCappedAsync(
+        string url,
+        HttpMessageInvoker invoker,
+        bool skipDnsCheckForTestInvoker,
+        CancellationToken ct)
+    {
+        Uri currentUri = ValidateWebFetchUri(url);
+        if (!skipDnsCheckForTestInvoker)
+        {
+            await ValidateAndResolvePublicHostAsync(currentUri.IdnHost, ct).ConfigureAwait(false);
+        }
+
+        for (int hop = 0; hop <= MaxWebRedirects; hop++)
+        {
+            using var req = CreateBrowserLikeHttpRequest(currentUri.AbsoluteUri);
+            using var resp = await invoker.SendAsync(req, ct).ConfigureAwait(false);
+            int status = (int)resp.StatusCode;
+            if (status is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null)
+            {
+                if (hop == MaxWebRedirects)
+                    return "";
+
+                Uri nextUri = resp.Headers.Location.IsAbsoluteUri
+                    ? resp.Headers.Location
+                    : new Uri(currentUri, resp.Headers.Location);
+                currentUri = ValidateWebFetchUri(nextUri.AbsoluteUri);
+                if (!skipDnsCheckForTestInvoker)
+                {
+                    await ValidateAndResolvePublicHostAsync(currentUri.IdnHost, ct).ConfigureAwait(false);
+                }
+                continue;
+            }
+
+            if (!resp.IsSuccessStatusCode)
+                return "";
+
+            return await ReadResponseTextCappedAsync(resp, ct).ConfigureAwait(false);
+        }
+        return "";
     }
 
     private static string ParseRssFeed(string xml, int maxItems)
@@ -2142,19 +2511,22 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             string pubDate = Regex.Match(itemXml, @"<pubDate>(.*?)</pubDate>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value;
             string source = Regex.Match(itemXml, @"<source[^>]*>(.*?)</source>", RegexOptions.Singleline | RegexOptions.IgnoreCase).Groups[1].Value;
 
-            // Strip CDATA
-            title = Regex.Replace(title, @"<!\[CDATA\[(.*?)\]\]>", "$1", RegexOptions.Singleline).Trim();
+            title = System.Net.WebUtility.HtmlDecode(Regex.Replace(title, @"<!\[CDATA\[(.*?)\]\]>", "$1", RegexOptions.Singleline))
+                .Replace("[", "(").Replace("]", ")").Replace("\r", " ").Replace("\n", " ").Trim();
             link = Regex.Replace(link, @"<!\[CDATA\[(.*?)\]\]>", "$1", RegexOptions.Singleline).Trim();
-            source = Regex.Replace(source, @"<!\[CDATA\[(.*?)\]\]>", "$1", RegexOptions.Singleline).Trim();
+            source = System.Net.WebUtility.HtmlDecode(Regex.Replace(source, @"<!\[CDATA\[(.*?)\]\]>", "$1", RegexOptions.Singleline))
+                .Replace("\r", " ").Replace("\n", " ").Trim();
+            pubDate = pubDate.Replace("\r", " ").Replace("\n", " ").Trim();
 
             sb.AppendLine($"{count}. **{title}**");
             if (!string.IsNullOrEmpty(source) || !string.IsNullOrEmpty(pubDate))
             {
                 sb.AppendLine($"   *Source: {source} | Date: {pubDate}*");
             }
-            if (!string.IsNullOrEmpty(link))
+            if (Uri.TryCreate(link, UriKind.Absolute, out var safeLink) &&
+                (safeLink.Scheme == Uri.UriSchemeHttp || safeLink.Scheme == Uri.UriSchemeHttps))
             {
-                sb.AppendLine($"   [Read Article]({link})");
+                sb.AppendLine($"   [Read Article]({safeLink.AbsoluteUri})");
             }
             sb.AppendLine();
         }
@@ -2251,27 +2623,28 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", effectiveKey);
         }
 
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
-            string err = await response.Content.ReadAsStringAsync(ct);
+            string err = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             throw new HttpRequestException($"Model API error {(int)response.StatusCode}: {err}");
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
         if (mediaType.Contains("application/json", StringComparison.OrdinalIgnoreCase))
         {
-            string responseJson = await response.Content.ReadAsStringAsync(ct);
+            string responseJson = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             return ParseNonStreamingResponse(responseJson, onContentDelta, onReasoningDelta);
         }
 
-        using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
 
         var toolAccumulators = new Dictionary<int, StreamingToolCallAccumulator>();
         var fullContent = new StringBuilder();
         var fullReasoning = new StringBuilder();
+        var sseDataBuffer = new StringBuilder();
         int tokenCount = 0;
         int completionTokens = 0;
         int promptTokens = 0;
@@ -2279,123 +2652,98 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         bool inThinkBlock = false;
         string pendingTagBuffer = "";
 
-        while (await reader.ReadLineAsync(ct) is { } line)
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                if (sseDataBuffer.Length > 0)
+                {
+                    TryProcessSsePayload(
+                        sseDataBuffer.ToString(),
+                        toolAccumulators,
+                        fullContent,
+                        fullReasoning,
+                        onContentDelta,
+                        onReasoningDelta,
+                        ref tokenCount,
+                        ref completionTokens,
+                        ref promptTokens,
+                        ref totalTokens,
+                        ref inThinkBlock,
+                        ref pendingTagBuffer);
+                    sseDataBuffer.Clear();
+                }
+                continue;
+            }
             if (line.StartsWith(":")) continue;
 
             string lineTrimmed = line.Trim();
             if (!lineTrimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
 
             string data = lineTrimmed.Substring(5).Trim();
-            if (data == "[DONE]") break;
+            if (data == "[DONE]")
+            {
+                if (sseDataBuffer.Length > 0)
+                {
+                    TryProcessSsePayload(
+                        sseDataBuffer.ToString(),
+                        toolAccumulators,
+                        fullContent,
+                        fullReasoning,
+                        onContentDelta,
+                        onReasoningDelta,
+                        ref tokenCount,
+                        ref completionTokens,
+                        ref promptTokens,
+                        ref totalTokens,
+                        ref inThinkBlock,
+                        ref pendingTagBuffer);
+                    sseDataBuffer.Clear();
+                }
+                break;
+            }
             if (string.IsNullOrEmpty(data)) continue;
 
-            JsonDocument doc;
-            try
+            if (sseDataBuffer.Length > 0)
             {
-                doc = JsonDocument.Parse(data);
+                sseDataBuffer.Append('\n');
             }
-            catch (JsonException)
+            sseDataBuffer.Append(data);
+
+            if (TryProcessSsePayload(
+                    sseDataBuffer.ToString(),
+                    toolAccumulators,
+                    fullContent,
+                    fullReasoning,
+                    onContentDelta,
+                    onReasoningDelta,
+                    ref tokenCount,
+                    ref completionTokens,
+                    ref promptTokens,
+                    ref totalTokens,
+                    ref inThinkBlock,
+                    ref pendingTagBuffer))
             {
-                continue;
+                sseDataBuffer.Clear();
             }
+        }
 
-            using (doc)
-            {
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                if (root.TryGetProperty("usage", out var usageElem) && usageElem.ValueKind == JsonValueKind.Object)
-                {
-                    if (usageElem.TryGetProperty("completion_tokens", out var ctProp) && ctProp.ValueKind == JsonValueKind.Number && ctProp.TryGetInt32(out int ctVal))
-                        completionTokens = ctVal;
-                    if (usageElem.TryGetProperty("prompt_tokens", out var ptProp) && ptProp.ValueKind == JsonValueKind.Number && ptProp.TryGetInt32(out int ptVal))
-                        promptTokens = ptVal;
-                    if (usageElem.TryGetProperty("total_tokens", out var ttProp) && ttProp.ValueKind == JsonValueKind.Number && ttProp.TryGetInt32(out int ttVal))
-                        totalTokens = ttVal;
-                }
-
-                if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
-                {
-                    continue;
-                }
-
-                var firstChoice = choices[0];
-                if (firstChoice.ValueKind != JsonValueKind.Object ||
-                    !firstChoice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                // 1. Check reasoning_content delta (DeepSeek-R1 / Qwen2.5)
-                if (delta.TryGetProperty("reasoning_content", out var rcProp) && rcProp.ValueKind == JsonValueKind.String)
-                {
-                    string rToken = rcProp.GetString() ?? "";
-                    if (!string.IsNullOrEmpty(rToken))
-                    {
-                        tokenCount++;
-                        fullReasoning.Append(rToken);
-                        onReasoningDelta?.Invoke(rToken);
-                    }
-                }
-
-                // 2. Check content delta (with cross-chunk <think> / </think> boundary handling)
-                if (delta.TryGetProperty("content", out var cProp) && cProp.ValueKind == JsonValueKind.String)
-                {
-                    string cToken = cProp.GetString() ?? "";
-                    if (!string.IsNullOrEmpty(cToken))
-                    {
-                        tokenCount++;
-                        ProcessStreamContentChunk(
-                            cToken,
-                            ref inThinkBlock,
-                            ref pendingTagBuffer,
-                            fullContent,
-                            fullReasoning,
-                            onContentDelta,
-                            onReasoningDelta);
-                    }
-                }
-
-                // 3. Tool call streaming deltas
-                if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var tc in toolCalls.EnumerateArray())
-                    {
-                        if (tc.ValueKind != JsonValueKind.Object) continue;
-                        int index = tc.TryGetProperty("index", out var idxProp) && idxProp.ValueKind == JsonValueKind.Number && idxProp.TryGetInt32(out int idx) ? idx : 0;
-                        if (!toolAccumulators.TryGetValue(index, out var acc))
-                        {
-                            acc = new StreamingToolCallAccumulator { Index = index };
-                            toolAccumulators[index] = acc;
-                        }
-
-                        if (tc.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
-                        {
-                            string idVal = idProp.GetString() ?? "";
-                            if (!string.IsNullOrEmpty(idVal)) acc.Id = idVal;
-                        }
-
-                        if (tc.TryGetProperty("function", out var fnProp) && fnProp.ValueKind == JsonValueKind.Object)
-                        {
-                            if (fnProp.TryGetProperty("name", out var nProp) && nProp.ValueKind == JsonValueKind.String)
-                            {
-                                string nVal = nProp.GetString() ?? "";
-                                if (!string.IsNullOrEmpty(nVal)) acc.Name += nVal;
-                            }
-                            if (fnProp.TryGetProperty("arguments", out var aProp) && aProp.ValueKind == JsonValueKind.String)
-                            {
-                                string aVal = aProp.GetString() ?? "";
-                                if (!string.IsNullOrEmpty(aVal)) acc.ArgumentsBuilder.Append(aVal);
-                            }
-                        }
-                    }
-                }
-            }
+        if (sseDataBuffer.Length > 0)
+        {
+            TryProcessSsePayload(
+                sseDataBuffer.ToString(),
+                toolAccumulators,
+                fullContent,
+                fullReasoning,
+                onContentDelta,
+                onReasoningDelta,
+                ref tokenCount,
+                ref completionTokens,
+                ref promptTokens,
+                ref totalTokens,
+                ref inThinkBlock,
+                ref pendingTagBuffer);
+            sseDataBuffer.Clear();
         }
 
         // Flush any remaining partial tag buffer at end of stream
@@ -2415,11 +2763,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
         var finalToolCalls = toolAccumulators.Values
             .OrderBy(a => a.Index)
-            .Select(a => new ToolCallItem
+            .Select(a =>
             {
-                Id = string.IsNullOrEmpty(a.Id) ? $"call_{Guid.NewGuid():N}"[..12] : a.Id,
-                Name = a.Name,
-                Arguments = a.ArgumentsBuilder.ToString()
+                string rawArgs = a.ArgumentsBuilder.ToString().Trim();
+                return new ToolCallItem
+                {
+                    Id = string.IsNullOrEmpty(a.Id) ? $"call_{Guid.NewGuid():N}"[..12] : a.Id,
+                    Name = a.Name,
+                    Arguments = string.IsNullOrEmpty(rawArgs) ? "{}" : rawArgs
+                };
             })
             .Where(tc => !string.IsNullOrEmpty(tc.Name))
             .ToList();
@@ -2433,6 +2785,136 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             CompletionTokens = completionTokens > 0 ? completionTokens : tokenCount,
             PromptTokens = promptTokens
         };
+    }
+
+    private static bool TryProcessSsePayload(
+        string data,
+        Dictionary<int, StreamingToolCallAccumulator> toolAccumulators,
+        StringBuilder fullContent,
+        StringBuilder fullReasoning,
+        Action<string>? onContentDelta,
+        Action<string>? onReasoningDelta,
+        ref int tokenCount,
+        ref int completionTokens,
+        ref int promptTokens,
+        ref int totalTokens,
+        ref bool inThinkBlock,
+        ref string pendingTagBuffer)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(data);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return true;
+            }
+
+            if (root.TryGetProperty("error", out var errorElem))
+            {
+                string errMsg = errorElem.ValueKind == JsonValueKind.Object &&
+                                errorElem.TryGetProperty("message", out var msgProp) &&
+                                msgProp.ValueKind == JsonValueKind.String
+                    ? msgProp.GetString() ?? errorElem.GetRawText()
+                    : errorElem.ToString();
+                throw new HttpRequestException($"Model API stream error: {errMsg}");
+            }
+
+            if (root.TryGetProperty("usage", out var usageElem) && usageElem.ValueKind == JsonValueKind.Object)
+            {
+                if (usageElem.TryGetProperty("completion_tokens", out var ctProp) && ctProp.ValueKind == JsonValueKind.Number && ctProp.TryGetInt32(out int ctVal))
+                    completionTokens = ctVal;
+                if (usageElem.TryGetProperty("prompt_tokens", out var ptProp) && ptProp.ValueKind == JsonValueKind.Number && ptProp.TryGetInt32(out int ptVal))
+                    promptTokens = ptVal;
+                if (usageElem.TryGetProperty("total_tokens", out var ttProp) && ttProp.ValueKind == JsonValueKind.Number && ttProp.TryGetInt32(out int ttVal))
+                    totalTokens = ttVal;
+            }
+
+            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
+            {
+                return true;
+            }
+
+            var firstChoice = choices[0];
+            if (firstChoice.ValueKind != JsonValueKind.Object ||
+                !firstChoice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
+            {
+                return true;
+            }
+
+            if (delta.TryGetProperty("reasoning_content", out var rcProp) && rcProp.ValueKind == JsonValueKind.String)
+            {
+                string rToken = rcProp.GetString() ?? "";
+                if (!string.IsNullOrEmpty(rToken))
+                {
+                    tokenCount++;
+                    fullReasoning.Append(rToken);
+                    onReasoningDelta?.Invoke(rToken);
+                }
+            }
+
+            if (delta.TryGetProperty("content", out var cProp) && cProp.ValueKind == JsonValueKind.String)
+            {
+                string cToken = cProp.GetString() ?? "";
+                if (!string.IsNullOrEmpty(cToken))
+                {
+                    tokenCount++;
+                    ProcessStreamContentChunk(
+                        cToken,
+                        ref inThinkBlock,
+                        ref pendingTagBuffer,
+                        fullContent,
+                        fullReasoning,
+                        onContentDelta,
+                        onReasoningDelta);
+                }
+            }
+
+            if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var tc in toolCalls.EnumerateArray())
+                {
+                    if (tc.ValueKind != JsonValueKind.Object) continue;
+                    int index = tc.TryGetProperty("index", out var idxProp) && idxProp.ValueKind == JsonValueKind.Number && idxProp.TryGetInt32(out int idx) ? idx : 0;
+                    if (!toolAccumulators.TryGetValue(index, out var acc))
+                    {
+                        acc = new StreamingToolCallAccumulator { Index = index };
+                        toolAccumulators[index] = acc;
+                    }
+
+                    if (tc.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
+                    {
+                        string idVal = idProp.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(idVal)) acc.Id = idVal;
+                    }
+
+                    if (tc.TryGetProperty("function", out var fnProp) && fnProp.ValueKind == JsonValueKind.Object)
+                    {
+                        if (fnProp.TryGetProperty("name", out var nProp) && nProp.ValueKind == JsonValueKind.String)
+                        {
+                            string nVal = nProp.GetString() ?? "";
+                            if (!string.IsNullOrEmpty(nVal)) acc.Name += nVal;
+                        }
+                        if (fnProp.TryGetProperty("arguments", out var aProp) && aProp.ValueKind == JsonValueKind.String)
+                        {
+                            string aVal = aProp.GetString() ?? "";
+                            if (!string.IsNullOrEmpty(aVal)) acc.ArgumentsBuilder.Append(aVal);
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
     }
 
     private static void ProcessStreamContentChunk(
@@ -2584,14 +3066,23 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         string raw = contentProp.GetString() ?? "";
 
-                        int thinkStart = raw.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
-                        int thinkEnd = raw.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
-                        if (thinkStart >= 0 && thinkEnd > thinkStart)
+                        while (true)
                         {
+                            int thinkStart = raw.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+                            int thinkEnd = thinkStart >= 0
+                                ? raw.IndexOf("</think>", thinkStart + 7, StringComparison.OrdinalIgnoreCase)
+                                : -1;
+                            if (thinkStart < 0 || thinkEnd <= thinkStart) break;
+
                             string thinkPart = raw.Substring(thinkStart + 7, thinkEnd - (thinkStart + 7)).Trim();
-                            result.Reasoning = (result.Reasoning + "\n" + thinkPart).Trim();
+                            if (!string.IsNullOrEmpty(thinkPart))
+                            {
+                                result.Reasoning = string.IsNullOrEmpty(result.Reasoning)
+                                    ? thinkPart
+                                    : result.Reasoning + "\n" + thinkPart;
+                                onReasoningDelta?.Invoke(thinkPart);
+                            }
                             raw = (raw[..thinkStart] + raw[(thinkEnd + 8)..]).Trim();
-                            onReasoningDelta?.Invoke(thinkPart);
                         }
 
                         result.Content = raw;
@@ -2640,13 +3131,14 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
     private Task<string?> GenerateStrategicPlanAsync(string prompt, CancellationToken ct)
     {
-        var intent = GlacierIntentRouter.Analyze(prompt, _workspaceRoot);
+        var intent = GlacierIntentRouter.Analyze(prompt, ActiveWorkspaceRoot);
         _consoleService.AddLog("ARCHITECT", $"Strategic Mission Plan formulated: [{intent.Archetype}] on '{intent.Target}' ({intent.Confidence * 100f:F1}% conf, {intent.LatencyMs:F2}ms)");
         return Task.FromResult<string?>(intent.StrategicPlan);
     }
 
     private List<JsonObject> BuildMessagesPayload(
         StudioSession session,
+        string workspaceRoot,
         string? strategicPlan = null,
         AnalyzedDeveloperIntent? intent = null,
         bool isSynthesisTurn = false)
@@ -2662,7 +3154,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         // System prompt instructing the Stage 4 Super Agent
         var sbSystem = new StringBuilder();
         sbSystem.AppendLine("You are the Glacier Antigravity Super Agent, an autonomous AI assistant and pair programmer embedded in the Glacier .NET 10 Ecosystem.");
-        sbSystem.AppendLine($"Workspace Directory: {_workspaceRoot}");
+        sbSystem.AppendLine($"Workspace Directory: {workspaceRoot}");
         sbSystem.AppendLine("Operating System: Windows (PowerShell)");
         sbSystem.AppendLine("Zero Secrets Policy: Strictly enforced. Never embed or emit credentials, API keys, or secrets.");
 
@@ -2670,15 +3162,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         {
             string targetEntity = intent?.Target ?? "Workspace";
 
-            // Only inject full Knowledge Graph ontology when using cloud models
-            // For local models, keep prompt ultra-lean (< 300 tokens) for sub-second GPU prefill.
             if (!isLocalModel)
             {
                 if (targetEntity != "Workspace" || intent?.Archetype is DeveloperIntentArchetype.ArchitectureReview or DeveloperIntentArchetype.CodeSearch)
                 {
-                    if (Directory.Exists(_workspaceRoot))
+                    if (Directory.Exists(workspaceRoot))
                     {
-                        var topDirs = Directory.GetDirectories(_workspaceRoot)
+                        var topDirs = Directory.GetDirectories(workspaceRoot)
                             .Select(Path.GetFileName)
                             .Where(d => !string.IsNullOrEmpty(d) && !d.StartsWith(".") && d != "bin" && d != "obj")
                             .Take(16);
@@ -2697,8 +3187,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             {
                 if (targetEntity != "Workspace")
                 {
-                    string candSub = Path.Combine(_workspaceRoot, targetEntity, "src", targetEntity);
-                    string candRoot = Path.Combine(_workspaceRoot, targetEntity);
+                    string candSub = Path.Combine(workspaceRoot, targetEntity, "src", targetEntity);
+                    string candRoot = Path.Combine(workspaceRoot, targetEntity);
                     if (Directory.Exists(candSub))
                     {
                         sbSystem.AppendLine($"Target Scope: `{targetEntity}` (Project Directory: `{targetEntity}/src/{targetEntity}`)");
@@ -2748,7 +3238,6 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
                     if (isLocalModel)
                     {
-                        // Ultra-lean tool signatures for sub-second local GPU prefill
                         sbSystem.AppendLine("- `run_command`: Run PowerShell/CLI. Args: `{\"command\": \"...\"}`");
                         sbSystem.AppendLine("- `read_file`: Read workspace file. Args: `{\"path\": \"...\"}`");
                         sbSystem.AppendLine("- `write_file`: Write workspace file. Args: `{\"path\": \"...\", \"content\": \"...\"}`");
@@ -2805,27 +3294,14 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             ["content"] = sbSystem.ToString().Trim()
         });
 
-        // Stage 4 Rolling Context Compaction: keep recent tool outputs within local KV-cache budget
-        int recentMaxChars = isLocalModel ? 1000 : 6000;
-
-        // For local models, keep conversation history bounded (last 4 messages) to guarantee < 1.5s prefill
-        var rawMessages = session.Messages;
-        var activeMessages = (isLocalModel && rawMessages.Count > 4)
-            ? rawMessages.Skip(rawMessages.Count - 4).ToList()
-            : rawMessages.ToList();
-
-        var toolMessages = activeMessages.Where(m => m.Role == "tool").ToList();
-        int totalToolMessages = toolMessages.Count;
-        int currentToolIdx = 0;
-
-        for (int i = 0; i < activeMessages.Count; i++)
+        // 1. Clean out welcome banner, error cards, empty/cancelled assistant turns, and orphaned user turns
+        var cleanedHistory = new List<ChatMessage>(session.Messages.Count);
+        for (int idx = 0; idx < session.Messages.Count; idx++)
         {
-            var msg = activeMessages[i];
-
-            // Skip static welcome banner, endpoint error cards, and cancelled empty turns so they never poison the model context
+            var msg = session.Messages[idx];
             if (msg.Role == "assistant")
             {
-                if (i == 0 && msg.Content != null && msg.Content.StartsWith("### Glacier Studio", StringComparison.Ordinal))
+                if (idx == 0 && msg.Content != null && msg.Content.StartsWith("### Glacier Studio", StringComparison.Ordinal))
                     continue;
                 if (msg.IsError)
                     continue;
@@ -2834,10 +3310,76 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                      msg.Content.Trim() == "*(Execution was cancelled)*"))
                     continue;
             }
+            else if (msg.Role == "user" && idx < session.Messages.Count - 1)
+            {
+                var nextMsg = session.Messages[idx + 1];
+                if (nextMsg.Role == "assistant" &&
+                    (nextMsg.IsError ||
+                     (nextMsg.ToolCalls.Count == 0 &&
+                      (string.IsNullOrWhiteSpace(nextMsg.Content) || nextMsg.Content.Trim() == "*(Execution was cancelled)*"))))
+                {
+                    continue;
+                }
+            }
+            cleanedHistory.Add(msg);
+        }
+
+        // 2. Context budgeting & turn-boundary slicing (never slice off the assistant message before a tool result)
+        int maxTotalChars = isLocalModel ? 6000 : 48000;
+        int maxMessageCount = isLocalModel ? 6 : cleanedHistory.Count;
+        int startIndex = 0;
+
+        if (cleanedHistory.Count > 0)
+        {
+            int runningChars = 0;
+            int keptCount = 0;
+            startIndex = cleanedHistory.Count;
+
+            for (int k = cleanedHistory.Count - 1; k >= 0; k--)
+            {
+                int msgChars = (cleanedHistory[k].Content?.Length ?? 0) + 128;
+                if (keptCount > 0 && (keptCount >= maxMessageCount || runningChars + msgChars > maxTotalChars))
+                {
+                    break;
+                }
+                runningChars += msgChars;
+                keptCount++;
+                startIndex = k;
+            }
+
+            // Walk backward if startIndex landed on a "tool" message so its parent assistant(tool_calls) is never orphaned
+            while (startIndex > 0 && cleanedHistory[startIndex].Role == "tool")
+            {
+                startIndex--;
+            }
+            // If we stepped back to an assistant message that still has an earlier user prompt right before it, include the user prompt too
+            if (startIndex > 0 && cleanedHistory[startIndex].Role == "assistant" && cleanedHistory[startIndex - 1].Role == "user")
+            {
+                startIndex--;
+            }
+        }
+
+        var activeMessages = cleanedHistory.Skip(startIndex).ToList();
+        int recentMaxChars = isLocalModel ? 1000 : 6000;
+        var toolMessages = activeMessages.Where(m => m.Role == "tool").ToList();
+        int totalToolMessages = toolMessages.Count;
+        int currentToolIdx = 0;
+        var activeToolCallIds = new HashSet<string>(StringComparer.Ordinal);
+
+        for (int i = 0; i < activeMessages.Count; i++)
+        {
+            var msg = activeMessages[i];
 
             if (msg.Role == "tool")
             {
                 currentToolIdx++;
+                string tcId = msg.ToolCallId ?? "call_0";
+                if (activeToolCallIds.Count == 0 || !activeToolCallIds.Contains(tcId))
+                {
+                    // Skip orphaned tool message that has no matching preceding assistant tool_call
+                    continue;
+                }
+
                 bool isRecentTool = (totalToolMessages - currentToolIdx) < 2;
                 string rawToolContent = msg.Content ?? "";
                 if (!isRecentTool && rawToolContent.Length > 1000)
@@ -2854,7 +3396,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 list.Add(new JsonObject
                 {
                     ["role"] = "tool",
-                    ["tool_call_id"] = msg.ToolCallId ?? "call_0",
+                    ["tool_call_id"] = tcId,
                     ["content"] = string.IsNullOrEmpty(msg.ToolName)
                         ? rawToolContent
                         : $"[Tool Result for {msg.ToolName}]:\n{rawToolContent}"
@@ -2862,6 +3404,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             }
             else if (msg.Role == "assistant")
             {
+                activeToolCallIds.Clear();
                 string assistantContent = (msg.Content ?? "").Replace("\n\n*(Execution was cancelled)*", "").Trim();
 
                 if (msg.ToolCalls.Count > 0)
@@ -2901,14 +3444,16 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     var toolCallsArray = new JsonArray();
                     foreach (var tc in msg.ToolCalls)
                     {
+                        string tcId = string.IsNullOrEmpty(tc.Id) ? $"call_{Guid.NewGuid():N}"[..12] : tc.Id;
+                        activeToolCallIds.Add(tcId);
                         toolCallsArray.Add(new JsonObject
                         {
-                            ["id"] = string.IsNullOrEmpty(tc.Id) ? $"call_{Guid.NewGuid():N}"[..12] : tc.Id,
+                            ["id"] = tcId,
                             ["type"] = "function",
                             ["function"] = new JsonObject
                             {
                                 ["name"] = tc.ToolName,
-                                ["arguments"] = tc.ArgumentsJson
+                                ["arguments"] = string.IsNullOrWhiteSpace(tc.ArgumentsJson) ? "{}" : tc.ArgumentsJson
                             }
                         });
                     }
@@ -2919,26 +3464,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             }
             else
             {
-                // If a previous user message was immediately followed by an error or cancelled empty turn,
-                // skip that orphaned user message so we don't create consecutive "User: ... User: ..." turns
-                bool isLastMessage = (i == session.Messages.Count - 1);
-                if (!isLastMessage && msg.Role == "user")
-                {
-                    var nextMsg = session.Messages[i + 1];
-                    if (nextMsg.Role == "assistant" &&
-                        (nextMsg.IsError ||
-                         (nextMsg.ToolCalls.Count == 0 &&
-                          (string.IsNullOrWhiteSpace(nextMsg.Content) || nextMsg.Content.Trim() == "*(Execution was cancelled)*"))))
-                    {
-                        continue;
-                    }
-                }
-
-                string text = msg.Content ?? "";
+                activeToolCallIds.Clear();
                 list.Add(new JsonObject
                 {
                     ["role"] = msg.Role,
-                    ["content"] = text
+                    ["content"] = msg.Content ?? ""
                 });
             }
         }
@@ -2948,7 +3478,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             list.Add(new JsonObject
             {
                 ["role"] = "user",
-                ["content"] = $"All tool executions are now complete. Do NOT call any more tools. Provide your clear, complete response to the user based on the tool outputs above."
+                ["content"] = "All tool executions are now complete. Do NOT call any more tools. Provide your clear, complete response to the user based on the tool outputs above."
             });
         }
 
@@ -3066,7 +3596,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             {
                 Id = $"call_{Guid.NewGuid():N}"[..12],
                 Name = fn,
-                Arguments = JsonSerializer.Serialize(new Dictionary<string, string> { [argKey] = argVal })
+                Arguments = JsonSerializer.Serialize(new Dictionary<string, string> { [argKey] = argVal }, StudioJsonContext.Default.DictionaryStringString)
             });
             working = working.Replace(match.Value, "");
         }
@@ -3103,7 +3633,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 else if (argsProp.ValueKind == JsonValueKind.String)
                 {
                     string str = argsProp.GetString() ?? "{}";
-                    argsJson = str.StartsWith("{") ? str : JsonSerializer.Serialize(new { raw = str });
+                    argsJson = str.StartsWith("{") ? str : JsonSerializer.Serialize(new RawToolArgsDto { Raw = str }, StudioJsonContext.Default.RawToolArgsDto);
                 }
             }
             else if (root.TryGetProperty("parameters", out var paramProp))
@@ -3113,29 +3643,30 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 else if (paramProp.ValueKind == JsonValueKind.String)
                 {
                     string str = paramProp.GetString() ?? "{}";
-                    argsJson = str.StartsWith("{") ? str : JsonSerializer.Serialize(new { raw = str });
+                    argsJson = str.StartsWith("{") ? str : JsonSerializer.Serialize(new RawToolArgsDto { Raw = str }, StudioJsonContext.Default.RawToolArgsDto);
                 }
             }
             else
             {
                 // Fallback: Check if arguments were placed as top-level fields (e.g. {"name": "list_directory", "path": "Glacier.Gpu"})
-                var dict = new Dictionary<string, object?>();
+                var fallbackObj = new JsonObject();
                 foreach (var prop in root.EnumerateObject())
                 {
                     if (prop.NameEquals("name") || prop.NameEquals("tool") || prop.NameEquals("action") || prop.NameEquals("function"))
                         continue;
-                    dict[prop.Name] = prop.Value.ValueKind switch
+                    fallbackObj[prop.Name] = prop.Value.ValueKind switch
                     {
-                        JsonValueKind.String => prop.Value.GetString(),
-                        JsonValueKind.Number => prop.Value.GetInt64(),
-                        JsonValueKind.True => true,
-                        JsonValueKind.False => false,
-                        _ => prop.Value.GetRawText()
+                        JsonValueKind.String => JsonValue.Create(prop.Value.GetString()),
+                        JsonValueKind.Number when prop.Value.TryGetInt64(out long l) => JsonValue.Create(l),
+                        JsonValueKind.Number when prop.Value.TryGetDouble(out double d) => JsonValue.Create(d),
+                        JsonValueKind.True => JsonValue.Create(true),
+                        JsonValueKind.False => JsonValue.Create(false),
+                        _ => JsonValue.Create(prop.Value.GetRawText())
                     };
                 }
-                if (dict.Count > 0)
+                if (fallbackObj.Count > 0)
                 {
-                    argsJson = JsonSerializer.Serialize(dict);
+                    argsJson = fallbackObj.ToJsonString();
                 }
             }
 
@@ -3197,7 +3728,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             "fetch_web_url" => "url",
             _ => "path"
         };
-        return JsonSerializer.Serialize(new Dictionary<string, string> { [key] = rawArgs });
+        return JsonSerializer.Serialize(new Dictionary<string, string> { [key] = rawArgs }, StudioJsonContext.Default.DictionaryStringString);
     }
 
     private static JsonArray GetToolsSchema(AnalyzedDeveloperIntent? intent = null)
