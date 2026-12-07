@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Studio` are documented here.
 
+## v1.4.1
+
+- **Dependency Alignment:** Aligned `Glacier.Cluster` (`1.4.3`), `Glacier.Inference` (`1.12.0`), `Glacier.Rag` (`1.4.6`), and `Glacier.Serve` (`1.9.5`) dependencies.
+
 ## v1.4.0
 
 - **Pro UI Modularization & Decluttering:** Split `GlacierStudioMain.razor` into a `259`-line orchestrator plus focused components across `Components/Sidebar/`, `Components/Chat/`, `Components/Drawer/`, `Components/Settings/`, and `Components/Shared/`; moved runtime/cluster/NPU/sampling/agent-policy forms into a **6-tab Settings modal** (`General & Appearance`, `Providers & Connections`, `Local Runtimes`, `Cluster & Distributed`, `Tools & MCP`, `Security & Keys`) and streamlined **Right Drawer → System** into a `< 1`-screen live cockpit with `Configure...` deep-links.

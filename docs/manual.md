@@ -1,22 +1,39 @@
-# Glacier.Studio User Manual
+# Glacier.Studio User Manual (`v1.4.1`)
 
-`Glacier.Studio` is a native desktop coding IDE and inference control panel arranged into three main panes: **Threads & Projects** (left), **Agent & Chat Canvas** (center), and the **Inspector & Runtime Drawer** (right).
+`Glacier.Studio` is a native desktop coding IDE and inference control panel arranged into three main panes: **Threads & Projects** (`StudioSidebar`), **Agent & Chat Canvas** (`ChatPanel`), and the **Inspector & Runtime Drawer** (`RightInspectorDrawer`), backed by a **Command Palette** (`Ctrl+K`) and a **6-tab Settings modal** (`Ctrl+,`).
 
-## 1. Workspace Layout & Session Controls
+## 1. Workspace Layout, Shortcuts & Session Controls
 
-### Left Sidebar (Threads & Projects)
-- **New Thread / Delete / Filter:** Click `+ New Thread` to start an empty conversation. Use `Filter threads...` to search thread titles and message bodies.
+### Left Sidebar (`StudioSidebar`)
+- **New Thread / Rename / Delete / Filter:** Click `+ New Thread` (`Ctrl+N`) to start an empty conversation. Double-click any thread title to rename it inline, or use `Filter threads...` to search thread titles and message bodies.
 - **Persistence & Export:** Threads, preferences (`studio-prefs.json`), and exports live under `<workspace>/.glacier/studio/sessions/` and `<workspace>/.glacier/studio/exports/`. Export any conversation as Markdown (`.md`) or JSON (`.json`).
-- **Projects:** Click `+` beside **Projects** (or click the bottom-left workspace pill) to select or switch active repository directories. Removing a non-active project only removes it from your recent list in `studio-prefs.json`.
-- **UI Zoom:** Step UI zoom between `75%` and `175%`, or click the percentage button to reset to `100%`.
+- **Projects:** Click `+` beside **Projects** (or click the bottom-left workspace pill) to select or switch active repository directories. `GlacierAgentEngine` resolves `ActiveWorkspaceRoot` dynamically per turn, and removing a non-active project only removes it from your recent list in `studio-prefs.json`.
+- **UI Zoom & Viewport Containment:** Step UI zoom between `75%` and `175%` (or click the percentage button to reset to `100%`). `studioInterop.js` sets `--gs-zoom` with `calc(100vh / var(--gs-zoom, 1))` and `calc(100vw / var(--gs-zoom, 1))` so panes stay contained without horizontal or vertical clipping at high zoom or `1080×720` minimum window size.
+
+### Keyboard Shortcuts & Command Palette (`CommandPaletteModal`)
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+K` / `Cmd+K` | Open or close the Command Palette (jump to tabs, Settings sections, threads, or zoom controls) |
+| `Ctrl+,` / `Cmd+,` | Open **Settings** (`General & Appearance`) |
+| `Ctrl+B` / `Cmd+B` | Toggle the right **Inspector & Runtime Drawer** |
+| `Ctrl+N` / `Cmd+N` | Create a new conversation thread |
+| `Esc` | Close the open modal, Command Palette, or inline edit |
 
 ---
 
-## 2. Slash Commands & Agent Tools
+## 2. Chat Canvas, Turn Actions & Approval Gate
+
+### Turn Replay & Editing (`MessageTurnCard`)
+- **Regenerate:** Re-runs the last user prompt on the active model and replaces the trailing assistant response.
+- **Edit & Replay:** Click **Edit** on any completed user message, revise the prompt inline, and click **Save & Replay** to truncate subsequent messages and execute from the edited turn.
+- **Reuse & Copy:** Load any past prompt back into `ChatComposer` or copy message markdown to the clipboard via `glacierStudio.copyText`.
+
+### Inline Tool Approval Gate (`ToolApprovalBanner`)
+When **Require Approval for Mutating Tools** is enabled in **Settings → Providers & Connections**, invoking `write_file`, `delete_file`, or `run_command` pauses execution and opens `ToolApprovalBanner` above the composer showing the tool name, arguments summary, and diff preview (when present) with **Deny** and **Approve & Run** buttons.
 
 ### Slash Commands
 
-Type any command directly in the chat box:
+Type any command directly in `ChatComposer`:
 
 | Command | Action |
 | :--- | :--- |
@@ -33,7 +50,7 @@ Type any command directly in the chat box:
 
 ### Built-In Agent Tools
 
-When **Agent Mode** (`IsAgentMode = true`) is enabled, the active model can invoke workspace, knowledge-graph, MCP, shell, and web tools:
+When **Autonomous Tool Execution** (`IsAgentMode = true`) is enabled, the active model can invoke workspace, knowledge-graph, MCP, shell, and web tools:
 
 | Tool | Required / Main Arguments | Behavior |
 | :--- | :--- | :--- |
@@ -46,28 +63,37 @@ When **Agent Mode** (`IsAgentMode = true`) is enabled, the active model can invo
 | `query_knowledge_graph` | `{"entity": "..."}` | Queries symbol and project dependencies in `Glacier.Graph` (`maxEdges: 30`) |
 | `inspect_document` | `{"path": "..."}` | Opens a file in the right **Document** tab and reports word/outline counts |
 | `call_mcp_tool` | `{"server": "...", "tool": "...", "arguments": {...}}` | Invokes a tool on a connected stdio MCP server |
-| `fetch_web_url` | `{"url": "..."}` | Fetches an HTTP URL, strips HTML, and returns clean readable text |
-| `search_web` | `{"query": "..."}` | Runs web/news search and returns summarized matches |
+| `fetch_web_url` | `{"url": "..."}` | Fetches a public HTTP(S) URL via `s_ssrfHardenedWebInvoker` (redirects off, private/loopback ranges blocked) and strips HTML |
+| `search_web` | `{"query": "..."}` | Runs web/news search through `s_ssrfHardenedWebInvoker` and returns summarized matches |
 
-All file operations validate resolved paths against the active workspace boundary (`TryResolveWorkspacePath`).
+All file operations resolve paths dynamically against the active workspace boundary (`TryResolveWorkspacePath`).
 
 ---
 
 ## 3. Inspector & Runtime Drawer (Right Pane)
 
-1. **Document (`doc`):** Displays the active Markdown or source file parsed by `Glacier.DocTree`, showing live word count, estimated token count, interactive outline headings with 1-based line click-to-scroll, and a **Preview / Raw** toggle.
-2. **Terminal (`console`):** Persistent shared PowerShell/shell console tied to the active project working directory.
-3. **Graph (`graph`):** Inspects the in-memory `Glacier.Graph` AST index of projects, files, types, and methods.
-4. **System / Runtimes (`telemetry`):** Launch and inspect inference backends:
-   - **GGUF Discovery:** Automatically scans `$GLACIER_MODELS_DIR`, `~/.glacier/models`, `$LMSTUDIO_MODELS_DIR`, `~/.lmstudio/models`, `<workspace>/Glacier.Inference/models`, `<workspace>/models`, and `<workspace>/*.gguf`. Models sized within the detected discrete VRAM budget (`StandaloneVramBudgetGb`, defaulting to `75%` of discrete VRAM or `4.8 GB` fallback) are prioritized for single-node local startup.
-   - **Single-Node `Glacier.Inference` (`glacier-ai` on `:5055`):** Configure `--device`, `--engine` (`baremetal`, `cuda`, `vulkan`, `directcompute`, `cpu`), `--port`, `--ctx`, and optional Sleep Memory (`sleep.gmoe` checkpoint). `GetInferenceExePath()` resolves `glacier-ai.exe` (or `glacier-ai`) first and falls back to legacy `glacier.exe` / `glacier` if built previously.
-   - **Sleep Memory Card:** Refreshes `/api/sleep/status` telemetry and triggers consolidation manually (`Trigger Sleep`).
-   - **Multi-Node `Glacier.Cluster / Serve` (`glacier-cluster` on `:8080` / `:5056`):** Switch between `coordinator` (`--stages`, `--layers`, `--host-gpu`, `--host`, `--http-port`, `--cache`, `--tokens`) and `worker` (`--port`, `--cache`), apply presets (`Local :5056`, `2x Local`, `3-Stage`, `Host Only`), view live `/v1/cluster/status` stage layer ranges, and inspect the exact generated CLI preview.
-   - **AMD XDNA 2 NPU Sidecar:** Probes FastFlowLM / Lemonade / custom OpenAI-compatible sidecars and displays shared UMA cap telemetry.
+1. **Document (`DocumentPreviewTab`):** Displays the active Markdown or source file parsed by `Glacier.DocTree`, showing live word count, estimated token count, interactive outline headings with 1-based line click-to-scroll, a **Preview / Raw** toggle, and workspace-contained `data:image/` rendering for local relative images inside Markdown.
+2. **Terminal (`TerminalTab`):** Persistent shared PowerShell/shell console (`GlacierConsoleService`) tied to the active project working directory.
+3. **Graph (`KnowledgeGraphTab`):** Inspects the in-memory `Glacier.Graph` AST index of projects, files, types, and methods built asynchronously in the background.
+4. **System (`SystemCockpitTab`):** Compact `< 1`-screen **Local Inference & Cluster Cockpit** showing live status pills, Start/Stop/Use Active controls, throughput (`tok/sec`), turn latency, detected accelerators, and `Configure...` / `Configure Cluster...` / `Configure NPU...` / `Manage Nodes...` deep-links into `SettingsModal`:
+   - `Glacier.Inference` (`:5055`, engine, context size)
+   - `Sleep Memory (MoE Consolidation)` (`Refresh` and `Trigger Sleep`)
+   - `Glacier.Cluster / Serve` (role, port, active stage layer pills)
+   - `NPU Sidecar` (FastFlowLM / Lemonade probe and shared UMA cap)
+   - Configured `RemoteNodeProfile` cards with per-node **Probe** and **Use Active** actions
 
 ---
 
-## 4. MCP Integration & Secret Storage
+## 4. 6-Tab Settings Modal (`SettingsModal`)
 
-- **MCP Servers (`GlacierMcpManager`):** Reads `~/.gemini/config/mcp_config.json` (`mcpServers` object with `command`, `args`, `env`, `disabled`, `disabledTools`). If no config file is present, built-in ecosystem presets (`GlacierVectorEngine`, `GlacierGraphEngine`, `SharpTools`) appear in the list.
-- **API Keys & Secrets (`StudioSecretProtector`):** Reads `GEMINI_API_KEY` from environment variables on startup when set. Encrypted local secrets in `<workspace>/.glacier/studio/secrets.enc.json` use Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`) on Windows, and AES-256-GCM (`"GST\x02"` header) backed by a `0600` local key file on Linux and macOS.
+Open via `Ctrl+,`, the bottom-left settings button, the top-bar model pill, or any `Configure...` link in `SystemCockpitTab`:
+
+1. **General & Appearance (`SettingsGeneralTab`):** Select `dark`, `light`, or `system` theme (`data-theme`), choose base font size (`12 px–16 px`, stored via `--studio-font-size`), adjust UI zoom (`75%–175%`), and set default expansion for `<think>` blocks and tool cards.
+2. **Providers & Connections (`SettingsProvidersTab`):** Choose the active `ModelServerProvider`, select model presets, edit endpoint URL and active model ID, test connectivity, tune `Temperature`, `RepetitionPenalty`, `MaxTokens`, and `MaxAgentTurns`, and toggle `IsAgentMode` or `RequireDestructiveApproval`. Switching providers isolates per-provider session API keys in `GlacierStudioState.SetProvider`.
+3. **Local Runtimes (`SettingsRuntimesTab`):** Rescan GGUF directories (`$GLACIER_MODELS_DIR`, `~/.glacier/models`, `$LMSTUDIO_MODELS_DIR`, `~/.lmstudio/models`, `<workspace>/Glacier.Inference/models`, `<workspace>/models`, `<workspace>/*.gguf`), pick `--device`, `--engine` (`baremetal`, `cuda`, `vulkan`, `directcompute`, `cpu`), `--port`, `--ctx`, `--sleep-memory` / `--sleep-checkpoint`, and NPU sidecar offload preferences (`AllowNpuOffloadOnBusyGpu`, `PreferNpuForLocalFastTool`, custom endpoint override).
+4. **Cluster & Distributed (`SettingsClusterTab`):** Configure `glacier-cluster` `coordinator` (`--stages`, `--layers`, `--host-gpu`, `--host`, `--http-port`, `--cache`, `--tokens`) or `worker` (`--port`, `--cache`) with presets (`Local :5056`, `2x Local`, `3-Stage`, `Host Only`) and live CLI preview, plus add/activate/remove user-defined `RemoteNodeProfile` entries (`Name`, `EndpointUrl`, `DefaultModel`, `Role`) for model switching and `/team` workflows.
+5. **Tools & MCP (`SettingsMcpTab`):** Inspect and rescan stdio MCP servers loaded from `~/.gemini/config/mcp_config.json` (`GlacierVectorEngine`, `GlacierGraphEngine`, `SharpTools` presets appear when no config file exists).
+6. **Security & Keys (`SettingsSecurityTab`):** Save or clear encrypted local keys per cloud/custom provider in `<workspace>/.glacier/studio/secrets.enc.json` via `StudioSecretProtector`:
+   - **Windows:** DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`).
+   - **Linux / macOS (and DPAPI fallback):** AES-256-GCM V3 (`"GST\x03"` header bound as Additional Authenticated Data) backed by a `0600` CSPRNG keyfile, preserving read compatibility with legacy `"GST\x02"` blobs.
+   - **Environment variables:** Reads `GEMINI_API_KEY` and `OPENAI_API_KEY` from process environment on provider load when no encrypted vault key is saved.
