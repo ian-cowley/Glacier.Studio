@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Studio` are documented here.
 
+## v1.4.3 (2026-12-09)
+
+- **Dependency Alignment:** Aligned `Glacier.Inference` (`1.13.1`), `Glacier.Cluster` (`1.4.4`), `Glacier.Rag` (`1.5.1`), and `Glacier.Serve` (`1.9.8`) dependencies.
+
 ## v1.4.1
 
 - **Dependency Alignment:** Aligned `Glacier.Cluster` (`1.4.3`), `Glacier.Inference` (`1.12.0`), `Glacier.Rag` (`1.4.6`), and `Glacier.Serve` (`1.9.5`) dependencies.
