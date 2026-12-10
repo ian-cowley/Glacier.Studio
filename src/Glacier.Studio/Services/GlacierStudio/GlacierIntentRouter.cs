@@ -39,6 +39,8 @@ public sealed record AnalyzedDeveloperIntent
     public required string StrategicPlan { get; init; }
     public required string NudgeDirective { get; init; }
     public required string SystemInstructionHint { get; init; }
+    public IReadOnlyList<SkillMatchResult> MatchedSkills { get; init; } = Array.Empty<SkillMatchResult>();
+    public StudioSkillDescriptor? AutoActiveSkill { get; init; }
 }
 
 public sealed record StepSupervisionDecision
@@ -77,8 +79,26 @@ public static class GlacierIntentRouter
         "inspect_document",
         "call_mcp_tool",
         "fetch_web_url",
-        "search_web"
+        "search_web",
+        "search_past_sessions"
     ];
+
+    private static readonly string[] s_readOnlyTools =
+    [
+        "read_file",
+        "list_directory",
+        "search_workspace",
+        "query_knowledge_graph",
+        "inspect_document",
+        "call_mcp_tool",
+        "fetch_web_url",
+        "search_web",
+        "search_past_sessions"
+    ];
+
+    private static readonly Regex s_explicitMutationVerbRegex = new(
+        @"\b(write|edit|modify|update|fix|patch|refactor|implement|create|add|delete|remove|rename|apply|scaffold|change|build|run\s+tests?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly (DeveloperIntentArchetype Archetype, string SemanticPrototype)[] s_archetypePrototypes =
     [
@@ -97,7 +117,34 @@ public static class GlacierIntentRouter
         (DeveloperIntentArchetype.WebResearchAndNews, "Search web, browse internet, Google News, latest news, read URL, fetch webpage, online headlines, current events, web articles")
     ];
 
+    public static IReadOnlyList<SkillMatchResult> MatchSkills(
+        string prompt,
+        StudioSkillsService? skillsService,
+        int maxResults = 6)
+    {
+        if (skillsService == null || string.IsNullOrWhiteSpace(prompt) || skillsService.Skills.Count == 0)
+            return Array.Empty<SkillMatchResult>();
+
+        return skillsService.MatchSkills(
+            prompt,
+            semanticScorer: (p, desc) =>
+            {
+                lock (s_clavierLock)
+                {
+                    return s_clavier.Score(p.AsSpan(), desc.AsSpan(), min: 0.0f, max: 1.0f).Value;
+                }
+            },
+            maxResults: maxResults);
+    }
+
     public static AnalyzedDeveloperIntent Analyze(string prompt, string workspaceRoot)
+        => Analyze(prompt, workspaceRoot, skillsService: null, explicitSkill: null);
+
+    public static AnalyzedDeveloperIntent Analyze(
+        string prompt,
+        string workspaceRoot,
+        StudioSkillsService? skillsService,
+        StudioSkillDescriptor? explicitSkill = null)
     {
         var sw = Stopwatch.StartNew();
         string trimmed = prompt.Trim();
@@ -142,9 +189,23 @@ public static class GlacierIntentRouter
             _ => Math.Clamp(clavierScore.Value, 2.0f, 9.0f)
         };
 
-        // 4. Unified Skill Availability: Always provide core tools (including run_command)
-        // so the model itself can decide whether to answer directly, run a CLI command (e.g. Get-Date), or inspect files.
-        var allowedTools = GetDynamicSkillsForArchetype(archetype);
+        // 4. Dynamic Skill Gating & SKILL.md hybrid matching (0.60 overlap + 0.40 Clavier score)
+        IReadOnlyList<SkillMatchResult> matchedSkills = MatchSkills(trimmed, skillsService);
+        StudioSkillDescriptor? activeSkill = explicitSkill ?? matchedSkills.FirstOrDefault(m => m.ShouldAutoInjectTier2)?.Skill;
+
+        var allowedToolsList = GetDynamicSkillsForArchetype(archetype, trimmed).ToList();
+        if (skillsService != null && skillsService.Skills.Count > 0)
+        {
+            if (!allowedToolsList.Contains("load_skill", StringComparer.OrdinalIgnoreCase))
+                allowedToolsList.Add("load_skill");
+            if (!allowedToolsList.Contains("read_skill_resource", StringComparer.OrdinalIgnoreCase))
+                allowedToolsList.Add("read_skill_resource");
+        }
+
+        IReadOnlyList<string> allowedTools = StudioSkillsService.NarrowAllowedTools(
+            allowedToolsList,
+            activeSkill,
+            PromptExplicitlyRequestsMutation(trimmed));
 
         sw.Stop();
         double latencyMs = sw.Elapsed.TotalMilliseconds;
@@ -170,7 +231,9 @@ public static class GlacierIntentRouter
             AllowedTools = allowedTools,
             StrategicPlan = plan,
             NudgeDirective = nudge,
-            SystemInstructionHint = hint
+            SystemInstructionHint = hint,
+            MatchedSkills = matchedSkills,
+            AutoActiveSkill = activeSkill
         };
     }
 
@@ -463,10 +526,21 @@ public static class GlacierIntentRouter
         return list;
     }
 
-    private static IReadOnlyList<string> GetDynamicSkillsForArchetype(DeveloperIntentArchetype archetype)
+    internal static bool PromptExplicitlyRequestsMutation(string prompt)
+        => !string.IsNullOrWhiteSpace(prompt) && s_explicitMutationVerbRegex.IsMatch(prompt);
+
+    private static IReadOnlyList<string> GetDynamicSkillsForArchetype(DeveloperIntentArchetype archetype, string prompt)
     {
-        // Always include run_command and core workspace tools so the model can autonomously decide
-        // whether to run a shell command (e.g. Get-Date, system info, git, dotnet), read a file, or answer directly.
+        if (archetype is DeveloperIntentArchetype.ArchitectureReview
+            or DeveloperIntentArchetype.CodeSearch
+            or DeveloperIntentArchetype.SecurityAudit
+            or DeveloperIntentArchetype.WebResearchAndNews
+            && !PromptExplicitlyRequestsMutation(prompt))
+        {
+            return s_readOnlyTools;
+        }
+
+        // For coding, build/test, or explicit change requests, provide full core tools.
         return s_allCoreTools;
     }
 
@@ -548,7 +622,7 @@ public static class GlacierIntentRouter
   1. **Phase 1: Structure Discovery**: Inspect `{target}` directory and documentation.
   2. **Phase 2: Source Code Analysis**: Read key source files in `{target}` and synthesize findings.",
                 $"Proceed autonomously with the review of `{target}`.",
-                $"Review `{target}` using `list_directory` and `read_file` before writing your synthesis."
+                $"Review `{target}` in read-only mode using `list_directory`, `read_file`, and `search_workspace`, then write a concise review synthesis. Do NOT call `write_file` or modify files unless the user explicitly asks you to make changes."
             ),
 
             DeveloperIntentArchetype.WebResearchAndNews => (

@@ -12,6 +12,8 @@ public sealed class StudioPreferencesPayload
     public string? ActiveWorkspaceRoot { get; set; }
     public List<string>? Projects { get; set; }
     public string Theme { get; set; } = "dark";
+    public string AccentPreset { get; set; } = StudioThemeService.DefaultAccentPresetId;
+    public bool IsCompactHudMode { get; set; } = false;
     public int FontSizePx { get; set; } = 14;
     public bool ShowThinkingByDefault { get; set; } = false;
     public bool AutoExpandToolCards { get; set; } = false;
@@ -19,6 +21,7 @@ public sealed class StudioPreferencesPayload
     public bool RequireDestructiveApproval { get; set; } = true;
     public List<RemoteNodeProfile> RemoteNodes { get; set; } = new();
     public string? ActiveRemoteNodeId { get; set; }
+    public StrixTeamConfig? StrixTeam { get; set; }
 }
 
 public sealed class StudioEncryptedSecretsPayload
@@ -271,6 +274,8 @@ public sealed class FallbackToolArgumentsDto
 [JsonSerializable(typeof(StudioEncryptedSecretsPayload))]
 [JsonSerializable(typeof(RemoteNodeProfile))]
 [JsonSerializable(typeof(List<RemoteNodeProfile>))]
+[JsonSerializable(typeof(StrixTeamConfig))]
+[JsonSerializable(typeof(StrixTeamTaskInput))]
 [JsonSerializable(typeof(PendingToolApproval))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(List<string>))]

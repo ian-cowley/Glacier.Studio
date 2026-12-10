@@ -7,15 +7,36 @@ window.glacierStudio = (() => {
         document.documentElement.style.setProperty("--gs-zoom", (clamped / 100).toString());
     }
 
-    function applyAppearance(theme, fontSizePx) {
+    const ALLOWED_ACCENT_VARS = new Set([
+        "--accent-primary",
+        "--accent-hover",
+        "--accent-text",
+        "--accent-subtle"
+    ]);
+    const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+
+    function applyAppearance(theme, fontSizePx, accentVars) {
         const root = document.documentElement;
         let resolved = theme || "dark";
         if (resolved === "system" && window.matchMedia) {
             resolved = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
         }
-        root.setAttribute("data-theme", resolved === "light" ? "light" : "dark");
+        const resolvedTheme = resolved === "light" ? "light" : "dark";
+        root.setAttribute("data-theme", resolvedTheme);
         const size = Math.max(11, Math.min(22, Number(fontSizePx) || 14));
         root.style.setProperty("--studio-font-size", `${size}px`);
+
+        if (accentVars && typeof accentVars === "object") {
+            const palette = accentVars[resolvedTheme] && typeof accentVars[resolvedTheme] === "object"
+                ? accentVars[resolvedTheme]
+                : accentVars;
+            for (const varName of ALLOWED_ACCENT_VARS) {
+                const value = palette[varName];
+                if (typeof value === "string" && SAFE_HEX_COLOR_RE.test(value)) {
+                    root.style.setProperty(varName, value);
+                }
+            }
+        }
     }
 
     async function copyText(text) {
@@ -96,6 +117,9 @@ window.glacierStudio = (() => {
             } else if (mod && key === "b") {
                 e.preventDefault();
                 dotNetRef.invokeMethodAsync("OnGlobalShortcut", "toggle-right-panel");
+            } else if (mod && e.shiftKey && key === "h") {
+                e.preventDefault();
+                dotNetRef.invokeMethodAsync("OnGlobalShortcut", "toggle-compact-hud");
             } else if (mod && key === "n" && !e.shiftKey) {
                 e.preventDefault();
                 dotNetRef.invokeMethodAsync("OnGlobalShortcut", "new-thread");

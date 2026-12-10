@@ -3,17 +3,19 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Agent.Llm;
 using Glacier.Studio.Serialization;
 using Glacier.Studio.Services;
 
 namespace Glacier.Studio.Services;
 
-public class GlacierStudioState
+public class GlacierStudioState : IDisposable
 {
     private static readonly Regex ValidSessionIdRegex = new(@"^[a-zA-Z0-9_-]{1,64}$", RegexOptions.Compiled);
 
@@ -36,6 +38,32 @@ public class GlacierStudioState
     private bool _autoExpandToolCards = false;
     private int _maxAgentTurns = 10;
     private bool _requireDestructiveApproval = true;
+
+    private bool _strixTeamEnabled = true;
+    private string _strixTeamEndpoint = "http://192.168.1.200:8085";
+    private string _strixNeuraleseMode = "shorthand";
+    private string _strixSynthesizer = "fastest";
+    private int _strixHedgeMs = 0;
+    private bool _allowAutonomousTeamDispatch = true;
+
+    private bool _isRightPanelOpen = false;
+    private bool _showAdvancedDrawerTabs = false;
+    private string _activeRightTab = "agents";
+    private readonly List<string> _touchedFiles = new();
+
+    private readonly StudioMemoryService _memoryService;
+    private readonly bool _ownsMemoryService;
+    private readonly StudioSkillsService _skillsService;
+    private readonly StudioRoutinesService _routinesService;
+    private readonly StudioDiffService _diffService;
+
+    private string _accentPreset = StudioThemeService.DefaultAccentPresetId;
+    private bool _isCompactHudMode = false;
+    private string _activeMemoryModalTab = "curated";
+
+    private HttpClient? _strixHttpClient;
+    private StrixTeamClient? _strixTeamClient;
+    private bool _disposed;
 
     private TaskCompletionSource<bool>? _approvalTcs;
     private long _lastStreamNotifyTickMs;
@@ -67,6 +95,55 @@ public class GlacierStudioState
     // Settings modal & UX preferences
     public bool IsSettingsModalOpen { get; private set; }
     public string ActiveSettingsTab { get; set; } = "general";
+
+    public StudioMemoryService MemoryService => _memoryService;
+    public StudioSkillsService SkillsService => _skillsService;
+    public StudioRoutinesService RoutinesService => _routinesService;
+    public StudioDiffService DiffService => _diffService;
+
+    public bool IsMemoryModalOpen { get; private set; }
+
+    public string ActiveMemoryModalTab
+    {
+        get => _activeMemoryModalTab;
+        set
+        {
+            string norm = string.IsNullOrWhiteSpace(value) ? "curated" : value.Trim().ToLowerInvariant();
+            if (norm is not ("curated" or "traces" or "sessions")) norm = "curated";
+            if (_activeMemoryModalTab == norm) return;
+            _activeMemoryModalTab = norm;
+            NotifyStateChanged();
+        }
+    }
+
+    public bool IsRoutinesModalOpen { get; private set; }
+
+    public string AccentPreset
+    {
+        get => _accentPreset;
+        set
+        {
+            string normalized = StudioThemeService.NormalizePresetId(value);
+            if (_accentPreset == normalized) return;
+            _accentPreset = normalized;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public bool IsCompactHudMode
+    {
+        get => _isCompactHudMode;
+        set
+        {
+            if (_isCompactHudMode == value) return;
+            _isCompactHudMode = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public void ToggleCompactHudMode() => IsCompactHudMode = !IsCompactHudMode;
 
     public string Theme
     {
@@ -234,13 +311,227 @@ public class GlacierStudioState
     public TimeSpan LastTurnDuration { get; set; } = TimeSpan.Zero;
     public int ActiveContextTokens { get; set; } = 0;
 
-    // Active tab on right auxiliary pane: "doc", "console", "graph", "telemetry"
-    public string ActiveRightTab { get; set; } = "doc";
+    // Minimalist Right Inspector Drawer state (collapsed by default)
+    public bool IsRightPanelOpen
+    {
+        get => _isRightPanelOpen;
+        set
+        {
+            if (_isRightPanelOpen == value) return;
+            _isRightPanelOpen = value;
+            NotifyStateChanged();
+        }
+    }
+
+    public bool ShowAdvancedDrawerTabs
+    {
+        get => _showAdvancedDrawerTabs;
+        set
+        {
+            if (_showAdvancedDrawerTabs == value) return;
+            _showAdvancedDrawerTabs = value;
+            NotifyStateChanged();
+        }
+    }
+
+    // Active tab on right auxiliary pane: "agents", "doc", "console", "graph", "telemetry"
+    public string ActiveRightTab
+    {
+        get => _activeRightTab;
+        set
+        {
+            string normalized = string.IsNullOrWhiteSpace(value) ? "agents" : value.Trim().ToLowerInvariant();
+            if (normalized is not ("agents" or "doc" or "console" or "graph" or "telemetry"))
+                normalized = "agents";
+            if (_activeRightTab == normalized) return;
+            _activeRightTab = normalized;
+            NotifyStateChanged();
+        }
+    }
+
+    public void OpenRightPanel(string? tab = null)
+    {
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(tab))
+        {
+            string normalized = tab.Trim().ToLowerInvariant();
+            if (normalized is "agents" or "doc" or "console" or "graph" or "telemetry" && _activeRightTab != normalized)
+            {
+                _activeRightTab = normalized;
+                changed = true;
+            }
+            if (normalized is "graph" or "telemetry" && !_showAdvancedDrawerTabs)
+            {
+                _showAdvancedDrawerTabs = true;
+                changed = true;
+            }
+        }
+        if (!_isRightPanelOpen)
+        {
+            _isRightPanelOpen = true;
+            changed = true;
+        }
+        if (changed) NotifyStateChanged();
+    }
+
+    public void CloseRightPanel() => IsRightPanelOpen = false;
+    public void ToggleRightPanel() => IsRightPanelOpen = !_isRightPanelOpen;
+
+    // Session touched files (most recent first)
+    public List<string> TouchedFiles
+    {
+        get { lock (_stateLock) return _touchedFiles.ToList(); }
+    }
+
+    public void RecordTouchedFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string normalized = path.Replace('\\', '/').Trim();
+        lock (_stateLock)
+        {
+            int existingIdx = _touchedFiles.FindIndex(f => string.Equals(f, normalized, StringComparison.OrdinalIgnoreCase));
+            if (existingIdx >= 0)
+            {
+                _touchedFiles.RemoveAt(existingIdx);
+            }
+            _touchedFiles.Insert(0, normalized);
+            if (_touchedFiles.Count > 50)
+            {
+                _touchedFiles.RemoveRange(50, _touchedFiles.Count - 50);
+            }
+        }
+        NotifyStateChanged();
+    }
+
+    public void ClearTouchedFiles()
+    {
+        bool hadAny;
+        lock (_stateLock)
+        {
+            hadAny = _touchedFiles.Count > 0;
+            _touchedFiles.Clear();
+        }
+        if (hadAny) NotifyStateChanged();
+    }
+
+    // Persisted Strix Team Settings
+    public bool StrixTeamEnabled
+    {
+        get => _strixTeamEnabled;
+        set
+        {
+            if (_strixTeamEnabled == value) return;
+            _strixTeamEnabled = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public string StrixTeamEndpoint
+    {
+        get => _strixTeamEndpoint;
+        set
+        {
+            string normalized = string.IsNullOrWhiteSpace(value)
+                ? "http://192.168.1.200:8085"
+                : value.Trim().TrimEnd('/');
+            if (string.Equals(_strixTeamEndpoint, normalized, StringComparison.Ordinal)) return;
+            _strixTeamEndpoint = normalized;
+            lock (_stateLock)
+            {
+                _strixTeamClient?.UpdateEndpoint(normalized);
+            }
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public string StrixNeuraleseMode
+    {
+        get => _strixNeuraleseMode;
+        set
+        {
+            string normalized = string.IsNullOrWhiteSpace(value) ? "shorthand" : value.Trim().ToLowerInvariant();
+            if (normalized is not ("shorthand" or "auto" or "off")) normalized = "shorthand";
+            if (_strixNeuraleseMode == normalized) return;
+            _strixNeuraleseMode = normalized;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public string StrixSynthesizer
+    {
+        get => _strixSynthesizer;
+        set
+        {
+            string normalized = string.IsNullOrWhiteSpace(value) ? "fastest" : value.Trim();
+            if (string.Equals(_strixSynthesizer, normalized, StringComparison.Ordinal)) return;
+            _strixSynthesizer = normalized;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public int StrixHedgeMs
+    {
+        get => _strixHedgeMs;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 30000);
+            if (_strixHedgeMs == clamped) return;
+            _strixHedgeMs = clamped;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public bool AllowAutonomousTeamDispatch
+    {
+        get => _allowAutonomousTeamDispatch;
+        set
+        {
+            if (_allowAutonomousTeamDispatch == value) return;
+            _allowAutonomousTeamDispatch = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public StrixTeamConfig StrixTeam => new()
+    {
+        StrixTeamEnabled = _strixTeamEnabled,
+        StrixTeamEndpoint = _strixTeamEndpoint,
+        StrixNeuraleseMode = _strixNeuraleseMode,
+        StrixSynthesizer = _strixSynthesizer,
+        StrixHedgeMs = _strixHedgeMs,
+        AllowAutonomousTeamDispatch = _allowAutonomousTeamDispatch
+    };
+
+    // Live Strix Team State
+    public StrixTeamStatus? TeamStatus { get; private set; }
+    public bool IsProbingTeam { get; private set; }
+    public bool IsTeamDispatchActive { get; private set; }
+    public string? ActiveDispatchSummary { get; private set; }
+    public StrixTeamDispatchResponse? LastTeamDispatch { get; private set; }
+    public string? LastTeamError { get; private set; }
+    public DateTimeOffset? LastTeamProbeUtc { get; private set; }
+
+    public int OnlineTeamNodeCount => TeamStatus?.HealthyCount ?? 0;
+    public int TotalTeamNodeCount => TeamStatus?.EnabledCount ?? 0;
+    public bool HasPostQuantumTransport => TeamStatus?.HasPostQuantumTransport ?? false;
 
     public event Action? OnStateChanged;
 
-    public GlacierStudioState(string? workspaceRoot = null)
+    public GlacierStudioState(
+        string? workspaceRoot = null,
+        HttpClient? strixHttpClient = null,
+        StudioMemoryService? memoryService = null,
+        StudioSkillsService? skillsService = null,
+        StudioRoutinesService? routinesService = null,
+        StudioDiffService? diffService = null)
     {
+        _strixHttpClient = strixHttpClient;
         _workspaceRoot = workspaceRoot ?? GlacierWorkspaceResolver.ResolveWorkspaceRoot();
         ActiveWorkspaceRoot = _workspaceRoot;
         _projects.Add(_workspaceRoot);
@@ -281,6 +572,289 @@ public class GlacierStudioState
         // Load existing persisted sessions & studio preferences from disk
         LoadSessionsFromDisk();
         LoadPreferencesFromDisk();
+
+        if (memoryService != null)
+        {
+            _memoryService = memoryService;
+            _memoryService.SetWorkspaceRoot(ActiveWorkspaceRoot);
+            _ownsMemoryService = false;
+        }
+        else
+        {
+            _memoryService = new StudioMemoryService(ActiveWorkspaceRoot);
+            _ownsMemoryService = true;
+        }
+
+        if (skillsService != null)
+        {
+            _skillsService = skillsService;
+            _skillsService.Reload(ActiveWorkspaceRoot);
+        }
+        else
+        {
+            _skillsService = new StudioSkillsService(ActiveWorkspaceRoot);
+        }
+
+        _routinesService = routinesService ?? new StudioRoutinesService();
+        _diffService = diffService ?? new StudioDiffService();
+    }
+
+    public void ConfigureStrixHttpClient(HttpClient httpClient)
+    {
+        if (httpClient == null) throw new ArgumentNullException(nameof(httpClient));
+        StrixTeamClient? previous;
+        lock (_stateLock)
+        {
+            _strixHttpClient = httpClient;
+            previous = _strixTeamClient;
+            _strixTeamClient = new StrixTeamClient(_strixHttpClient, _strixTeamEndpoint);
+        }
+        previous?.Dispose();
+    }
+
+    internal StrixTeamClient GetOrCreateStrixTeamClient()
+    {
+        lock (_stateLock)
+        {
+            if (_strixTeamClient == null)
+            {
+                _strixTeamClient = new StrixTeamClient(_strixHttpClient, _strixTeamEndpoint);
+            }
+            else
+            {
+                _strixTeamClient.UpdateEndpoint(_strixTeamEndpoint);
+            }
+            return _strixTeamClient;
+        }
+    }
+
+    public void UpdateTeamDispatchActivity(
+        bool isActive,
+        string? summary = null,
+        StrixTeamDispatchResponse? response = null,
+        string? error = null)
+    {
+        IsTeamDispatchActive = isActive;
+        ActiveDispatchSummary = summary;
+        if (response != null)
+        {
+            LastTeamDispatch = response;
+        }
+        LastTeamError = error;
+        NotifyStateChanged();
+    }
+
+    public async Task<StrixTeamStatus?> RefreshStrixTeamAsync(bool probe = false, CancellationToken ct = default)
+    {
+        if (!_strixTeamEnabled)
+        {
+            IsProbingTeam = false;
+            LastTeamError = "Strix Team is disabled.";
+            NotifyStateChanged();
+            return null;
+        }
+
+        IsProbingTeam = true;
+        LastTeamError = null;
+        NotifyStateChanged();
+
+        try
+        {
+            var client = GetOrCreateStrixTeamClient();
+            var status = await client.GetTeamStatusAsync(probe, ct).ConfigureAwait(false);
+            LastTeamProbeUtc = DateTimeOffset.UtcNow;
+
+            if (status.Ok)
+            {
+                TeamStatus = status;
+                LastTeamError = null;
+                return status;
+            }
+
+            TeamStatus = status.Members.Count > 0 ? status : null;
+            LastTeamError = !string.IsNullOrWhiteSpace(status.Error)
+                ? status.Error
+                : $"Strix coordinator returned HTTP {status.StatusCode}.";
+            return status;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            LastTeamError = "Team probe cancelled.";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            LastTeamProbeUtc = DateTimeOffset.UtcNow;
+            LastTeamError = ex.Message;
+            return null;
+        }
+        finally
+        {
+            IsProbingTeam = false;
+            NotifyStateChanged();
+        }
+    }
+
+    public async Task<bool> ReloadStrixTeamAsync(CancellationToken ct = default)
+    {
+        if (!_strixTeamEnabled)
+        {
+            LastTeamError = "Strix Team is disabled.";
+            NotifyStateChanged();
+            return false;
+        }
+
+        IsProbingTeam = true;
+        LastTeamError = null;
+        NotifyStateChanged();
+
+        try
+        {
+            var client = GetOrCreateStrixTeamClient();
+            var reload = await client.ReloadTeamAsync(ct).ConfigureAwait(false);
+            if (!reload.Ok)
+            {
+                LastTeamError = !string.IsNullOrWhiteSpace(reload.Error)
+                    ? reload.Error
+                    : $"Reload failed (HTTP {reload.StatusCode}).";
+                return false;
+            }
+
+            var status = await client.GetTeamStatusAsync(probe: true, ct).ConfigureAwait(false);
+            LastTeamProbeUtc = DateTimeOffset.UtcNow;
+            if (status.Ok)
+            {
+                TeamStatus = status;
+                LastTeamError = null;
+            }
+            else
+            {
+                LastTeamError = status.Error;
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            LastTeamError = "Team reload cancelled.";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LastTeamError = ex.Message;
+            return false;
+        }
+        finally
+        {
+            IsProbingTeam = false;
+            NotifyStateChanged();
+        }
+    }
+
+    public async Task<StrixTeamDispatchResponse?> RunManualTeamDispatchAsync(
+        IReadOnlyList<StrixTeamTaskInput> tasks,
+        string? synthesisPrompt = null,
+        CancellationToken ct = default)
+    {
+        if (!_strixTeamEnabled)
+        {
+            LastTeamError = "Strix Team is disabled.";
+            NotifyStateChanged();
+            return null;
+        }
+
+        if (tasks == null || tasks.Count == 0)
+        {
+            LastTeamError = "At least one task is required for Strix Team dispatch.";
+            NotifyStateChanged();
+            return null;
+        }
+
+        var toolInputs = new List<StrixTeamToolTaskInput>(tasks.Count);
+        for (int i = 0; i < tasks.Count; i++)
+        {
+            var t = tasks[i];
+            if (t == null || string.IsNullOrWhiteSpace(t.Prompt)) continue;
+            toolInputs.Add(new StrixTeamToolTaskInput
+            {
+                Id = string.IsNullOrWhiteSpace(t.Id) ? $"task_{i + 1}" : t.Id.Trim(),
+                Prompt = t.Prompt.Trim(),
+                System = t.SystemPrompt,
+                Member = string.IsNullOrWhiteSpace(t.Member) ? "auto" : t.Member.Trim(),
+                MaxTokens = t.MaxTokens,
+                Temperature = t.Temperature
+            });
+        }
+
+        if (toolInputs.Count == 0)
+        {
+            LastTeamError = "No valid tasks with prompts were supplied for Strix Team dispatch.";
+            NotifyStateChanged();
+            return null;
+        }
+
+        var request = StrixTeamDispatchRequest.FromTaskInputs(
+            toolInputs,
+            synthesize: true,
+            synthesizer: _strixSynthesizer,
+            synthesisPrompt: synthesisPrompt,
+            neuralese: _strixNeuraleseMode,
+            hedgeMs: _strixHedgeMs > 0 ? _strixHedgeMs : null,
+            defaultMaxTokens: 220);
+        request.SynthesisMaxTokens = 650;
+
+        UpdateTeamDispatchActivity(
+            isActive: true,
+            summary: $"Dispatching {toolInputs.Count} parallel task(s) (neuralese: {_strixNeuraleseMode}, synth: {_strixSynthesizer})...",
+            error: null);
+
+        try
+        {
+            var client = GetOrCreateStrixTeamClient();
+            var response = await client.DispatchAsync(request, ct).ConfigureAwait(false);
+
+            if (response.Ok)
+            {
+                int okCount = response.Tasks.Count(t => t.Ok);
+                string doneSummary = $"Completed {okCount}/{response.Tasks.Count} task(s) in {response.TotalWallMs:F0}ms ({response.Speedup:F2}x speedup)";
+                UpdateTeamDispatchActivity(isActive: false, summary: doneSummary, response: response, error: null);
+            }
+            else
+            {
+                string err = !string.IsNullOrWhiteSpace(response.Error)
+                    ? response.Error
+                    : $"Strix dispatch failed (HTTP {response.StatusCode}).";
+                UpdateTeamDispatchActivity(isActive: false, summary: $"Dispatch failed: {err}", response: response, error: err);
+            }
+
+            return response;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            UpdateTeamDispatchActivity(isActive: false, summary: "Dispatch cancelled.", error: "Cancelled.");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            UpdateTeamDispatchActivity(isActive: false, summary: $"Dispatch error: {ex.Message}", error: ex.Message);
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        StrixTeamClient? client;
+        lock (_stateLock)
+        {
+            client = _strixTeamClient;
+            _strixTeamClient = null;
+        }
+        client?.Dispose();
+        if (_ownsMemoryService)
+        {
+            _memoryService.Dispose();
+        }
     }
 
     public bool SwitchProject(string path)
@@ -306,6 +880,8 @@ public class GlacierStudioState
             }
             ActiveWorkspaceRoot = normalized;
         }
+        _memoryService.SetWorkspaceRoot(normalized);
+        _skillsService.Reload(normalized);
         SavePreferencesToDisk();
         NotifyStateChanged();
         return true;
@@ -316,6 +892,8 @@ public class GlacierStudioState
     public bool RemoveProject(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
+        bool workspaceChanged = false;
+        string newRoot = "";
         lock (_stateLock)
         {
             int idx = _projects.FindIndex(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
@@ -326,7 +904,14 @@ public class GlacierStudioState
             if (string.Equals(ActiveWorkspaceRoot, removed, StringComparison.OrdinalIgnoreCase))
             {
                 ActiveWorkspaceRoot = _projects[0];
+                newRoot = ActiveWorkspaceRoot;
+                workspaceChanged = true;
             }
+        }
+        if (workspaceChanged)
+        {
+            _memoryService.SetWorkspaceRoot(newRoot);
+            _skillsService.Reload(newRoot);
         }
         SavePreferencesToDisk();
         NotifyStateChanged();
@@ -343,6 +928,33 @@ public class GlacierStudioState
     public void CloseSettingsModal()
     {
         IsSettingsModalOpen = false;
+        NotifyStateChanged();
+    }
+
+    public void OpenMemoryModal(string tab = "curated")
+    {
+        string norm = string.IsNullOrWhiteSpace(tab) ? "curated" : tab.Trim().ToLowerInvariant();
+        if (norm is not ("curated" or "traces" or "sessions")) norm = "curated";
+        _activeMemoryModalTab = norm;
+        IsMemoryModalOpen = true;
+        NotifyStateChanged();
+    }
+
+    public void CloseMemoryModal()
+    {
+        IsMemoryModalOpen = false;
+        NotifyStateChanged();
+    }
+
+    public void OpenRoutinesModal()
+    {
+        IsRoutinesModalOpen = true;
+        NotifyStateChanged();
+    }
+
+    public void CloseRoutinesModal()
+    {
+        IsRoutinesModalOpen = false;
         NotifyStateChanged();
     }
 
@@ -452,6 +1064,8 @@ public class GlacierStudioState
                 IsDestructive = toolName.Equals("delete_file", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("run_command", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("write_file", StringComparison.OrdinalIgnoreCase)
+                    || toolName.Equals("save_skill", StringComparison.OrdinalIgnoreCase)
+                    || toolName.Equals("write_memory", StringComparison.OrdinalIgnoreCase)
             };
         }
 
@@ -511,11 +1125,27 @@ public class GlacierStudioState
 
             UiZoomPercent = Math.Clamp(payload.UiZoomPercent == 0 ? 100 : payload.UiZoomPercent, 75, 175);
             _theme = string.IsNullOrWhiteSpace(payload.Theme) ? "dark" : payload.Theme.Trim().ToLowerInvariant();
+            _accentPreset = StudioThemeService.NormalizePresetId(payload.AccentPreset);
+            _isCompactHudMode = payload.IsCompactHudMode;
             _fontSizePx = payload.FontSizePx == 0 ? 14 : Math.Clamp(payload.FontSizePx, 11, 22);
             _showThinkingByDefault = payload.ShowThinkingByDefault;
             _autoExpandToolCards = payload.AutoExpandToolCards;
             _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 10 : Math.Clamp(payload.MaxAgentTurns, 1, 50);
             _requireDestructiveApproval = payload.RequireDestructiveApproval;
+
+            if (payload.StrixTeam != null)
+            {
+                _strixTeamEnabled = payload.StrixTeam.StrixTeamEnabled;
+                if (!string.IsNullOrWhiteSpace(payload.StrixTeam.StrixTeamEndpoint))
+                    _strixTeamEndpoint = payload.StrixTeam.StrixTeamEndpoint.Trim().TrimEnd('/');
+                string mode = (payload.StrixTeam.StrixNeuraleseMode ?? "shorthand").Trim().ToLowerInvariant();
+                _strixNeuraleseMode = mode is "shorthand" or "auto" or "off" ? mode : "shorthand";
+                _strixSynthesizer = string.IsNullOrWhiteSpace(payload.StrixTeam.StrixSynthesizer)
+                    ? "fastest"
+                    : payload.StrixTeam.StrixSynthesizer.Trim();
+                _strixHedgeMs = Math.Clamp(payload.StrixTeam.StrixHedgeMs, 0, 30000);
+                _allowAutonomousTeamDispatch = payload.StrixTeam.AllowAutonomousTeamDispatch;
+            }
 
             lock (_stateLock)
             {
@@ -565,13 +1195,24 @@ public class GlacierStudioState
                     ActiveWorkspaceRoot = ActiveWorkspaceRoot,
                     Projects = _projects.ToList(),
                     Theme = _theme,
+                    AccentPreset = _accentPreset,
+                    IsCompactHudMode = _isCompactHudMode,
                     FontSizePx = _fontSizePx,
                     ShowThinkingByDefault = _showThinkingByDefault,
                     AutoExpandToolCards = _autoExpandToolCards,
                     MaxAgentTurns = _maxAgentTurns,
                     RequireDestructiveApproval = _requireDestructiveApproval,
                     RemoteNodes = _remoteNodes.ToList(),
-                    ActiveRemoteNodeId = _activeRemoteNodeId
+                    ActiveRemoteNodeId = _activeRemoteNodeId,
+                    StrixTeam = new StrixTeamConfig
+                    {
+                        StrixTeamEnabled = _strixTeamEnabled,
+                        StrixTeamEndpoint = _strixTeamEndpoint,
+                        StrixNeuraleseMode = _strixNeuraleseMode,
+                        StrixSynthesizer = _strixSynthesizer,
+                        StrixHedgeMs = _strixHedgeMs,
+                        AllowAutonomousTeamDispatch = _allowAutonomousTeamDispatch
+                    }
                 };
             }
             string json = JsonSerializer.Serialize(payload, StudioJsonContext.Indented.StudioPreferencesPayload);
@@ -868,6 +1509,8 @@ public class GlacierStudioState
             _sessions.Insert(0, session);
             _activeSessionId = session.Id;
         }
+        ActiveContextTokens = 0;
+        _diffService.ClearSessionBaselines();
         SaveSessionToDisk(session);
         NotifyStateChanged();
         return session;
@@ -877,6 +1520,7 @@ public class GlacierStudioState
     {
         StudioSession? target;
         bool prefsChanged = false;
+        string? switchedWorkspaceRoot = null;
         lock (_stateLock)
         {
             target = _sessions.FirstOrDefault(s => s.Id == sessionId);
@@ -885,6 +1529,10 @@ public class GlacierStudioState
                 _activeSessionId = target.Id;
                 if (!string.IsNullOrWhiteSpace(target.WorkspaceRoot) && Directory.Exists(target.WorkspaceRoot))
                 {
+                    if (!string.Equals(ActiveWorkspaceRoot, target.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        switchedWorkspaceRoot = target.WorkspaceRoot;
+                    }
                     ActiveWorkspaceRoot = target.WorkspaceRoot;
                     if (!_projects.Any(p => string.Equals(p, target.WorkspaceRoot, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -897,6 +1545,13 @@ public class GlacierStudioState
 
         if (target != null)
         {
+            ActiveContextTokens = 0;
+            _diffService.ClearSessionBaselines();
+            if (switchedWorkspaceRoot != null)
+            {
+                _memoryService.SetWorkspaceRoot(switchedWorkspaceRoot);
+                _skillsService.Reload(switchedWorkspaceRoot);
+            }
             if (prefsChanged) SavePreferencesToDisk();
             NotifyStateChanged();
         }

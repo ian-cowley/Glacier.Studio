@@ -9,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Bunit;
 using Glacier.Studio.Components;
+using Glacier.Studio.Components.Chat;
+using Glacier.Studio.Components.Shared;
 using Glacier.Studio.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -66,6 +68,79 @@ public class GlacierStudioUiComponentTests : IDisposable
                         "application/json")
                 };
             }
+            if (path.EndsWith("/v1/team/reload", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"ok":true,"team_name":"glacier-strix-swarm","members":4}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            if (path.EndsWith("/v1/team/dispatch", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "ok": true,
+                          "team": "glacier-strix-swarm",
+                          "synthesize": true,
+                          "worker_wall_ms": 3100.0,
+                          "worker_sum_ms": 8153.0,
+                          "total_wall_ms": 6200.0,
+                          "sum_task_ms": 11253.0,
+                          "speedup": 2.63,
+                          "tasks": [
+                            {"id":"t1","member":"lead","ok":true,"latency_ms":2100.0,"content":"Lead note"},
+                            {"id":"t2","member":"beast-108","ok":true,"latency_ms":1850.0,"content":"Beast note"},
+                            {"id":"t3","member":"a7-177","ok":true,"latency_ms":2400.0,"content":"A7 note"},
+                            {"id":"t4","member":"worker-101","ok":true,"latency_ms":3100.0,"content":"Worker note"}
+                          ],
+                          "synthesis": {"member":"beast-108","ok":true,"latency_ms":3100.0,"content":"Synthesized result"},
+                          "neuralese": {
+                            "mode": "shorthand",
+                            "active": true,
+                            "task_count": 4,
+                            "raw_worker_chars": 3000,
+                            "compact_worker_chars": 1020,
+                            "char_saved_pct": 66.0,
+                            "est_tokens_saved_pct": 48.0,
+                            "worker_completion_tokens": 460,
+                            "wire_compression_ratio": 1.18
+                          }
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            if (path.EndsWith("/v1/team", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "enabled": true,
+                          "team_name": "glacier-strix-swarm",
+                          "default_strategy": "fastest",
+                          "default_neuralese": "shorthand",
+                          "wire_bytes_saved_pct": 8.4,
+                          "members": [
+                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.168.1.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"last_latency_ms":4900,"wire_bytes_saved_pct":0.0},
+                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":31.8,"last_latency_ms":2800,"wire_bytes_saved_pct":9.9},
+                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"last_latency_ms":5200,"wire_bytes_saved_pct":2.1},
+                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"last_latency_ms":7800,"wire_bytes_saved_pct":14.2}
+                          ]
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
             if (path.EndsWith("/v1/models", StringComparison.OrdinalIgnoreCase) ||
                 path.EndsWith("/api/tags", StringComparison.OrdinalIgnoreCase))
             {
@@ -98,7 +173,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         var httpClient = new HttpClient(handler, disposeHandler: false);
         var console = new GlacierConsoleService(_tempDir);
         var mcp = new GlacierMcpManager();
-        var state = new GlacierStudioState(_tempDir);
+        var state = new GlacierStudioState(_tempDir, strixHttpClient: httpClient);
         var docPreview = new GlacierDocTreePreviewService();
         var graph = new GlacierWorkspaceGraphService();
         var launcher = new GlacierRuntimeLauncherService(
@@ -153,26 +228,30 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void Header_And_Composer_ModelSelect_Export_InspectorToggle_And_SlashCommands_Work()
+    public void Header_And_Composer_MinimalistDefaults_TeamPill_InspectorToggle_And_SlashCommands_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        cut.Find("select.gs-composer-model-select").Change(ModelServerProvider.LocalOllama.ToString());
-        Assert.Equal(ModelServerProvider.LocalOllama, state.Provider);
-        Assert.Contains("Ollama", cut.Find("button.gs-header-model-pill").TextContent);
+        // Minimalist default: right drawer collapsed, zero provider/setup clutter in chat header/composer
+        Assert.False(state.IsRightPanelOpen);
+        Assert.Empty(cut.FindAll("[data-testid='right-drawer']"));
+        Assert.Empty(cut.FindAll("select.gs-composer-model-select"));
+        Assert.Empty(cut.FindAll("button.gs-header-model-pill"));
 
-        cut.Find("select.gs-composer-model-select").Change(ModelServerProvider.RemoteGemini.ToString());
-        Assert.Equal(ModelServerProvider.RemoteGemini, state.Provider);
-        Assert.Contains("Gemini", cut.Find("button.gs-header-model-pill").TextContent);
+        // Startup background status check populates compact Strix Team pill
+        cut.WaitForAssertion(() =>
+        {
+            var pill = cut.Find("[data-testid='strix-team-pill']");
+            Assert.Contains("4/4 PQ", pill.TextContent);
+        });
 
-        var mdBtn = cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("MD", StringComparison.OrdinalIgnoreCase));
-        mdBtn.Click();
-        Assert.Contains(".md", cut.Markup, StringComparison.OrdinalIgnoreCase);
-
-        var bannerClose = cut.Find("button.gs-banner-close");
-        bannerClose.Click();
+        // Clicking Strix Team pill opens right drawer directly to Agents tab
+        cut.Find("[data-testid='strix-team-pill']").Click();
+        Assert.True(state.IsRightPanelOpen);
+        Assert.Equal("agents", state.ActiveRightTab);
+        Assert.NotEmpty(cut.FindAll("[data-testid='agents-team-tab']"));
 
         // Empty send input validation: Send button should not execute an agent turn
         var sendBtn = cut.Find("button.gs-btn-send");
@@ -187,29 +266,55 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void RightDrawer_AllFourTabs_Doc_Console_Graph_Telemetry_Render_And_Switch()
+    public void RightDrawer_DefaultCollapsed_ExpandsToThreePrimaryTabs_AndOverflowRevealsGraphAndSystem()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        var tabs = cut.FindAll("button.gs-aux-tab");
-        Assert.Equal(4, tabs.Count);
+        // Default collapsed
+        Assert.False(state.IsRightPanelOpen);
+        Assert.Empty(cut.FindAll("button.gs-aux-tab"));
 
-        tabs[0].Click();
+        // Expand inspector via header toggle button
+        var toggleBtn = cut.Find("[data-testid='inspector-toggle-btn']");
+        Assert.Equal("false", toggleBtn.GetAttribute("aria-expanded"));
+        toggleBtn.Click();
+
+        Assert.True(state.IsRightPanelOpen);
+        Assert.Equal("true", cut.Find("[data-testid='inspector-toggle-btn']").GetAttribute("aria-expanded"));
+
+        // Clean 3-tab default: Agents, Files, Output
+        var tabs = cut.FindAll("button.gs-aux-tab");
+        Assert.Equal(3, tabs.Count);
+        Assert.Equal("agents", tabs[0].GetAttribute("data-tab"));
+        Assert.Equal("doc", tabs[1].GetAttribute("data-tab"));
+        Assert.Equal("console", tabs[2].GetAttribute("data-tab"));
+
+        cut.Find("button.gs-aux-tab[data-tab='doc']").Click();
         Assert.Equal("doc", state.ActiveRightTab);
 
-        tabs[1].Click();
+        cut.Find("button.gs-aux-tab[data-tab='console']").Click();
         Assert.Equal("console", state.ActiveRightTab);
         Assert.Contains("git status", cut.Markup);
 
-        tabs[2].Click();
+        // Overflow '...' reveals Graph and System tabs
+        cut.Find("[data-testid='drawer-overflow-btn']").Click();
+        Assert.True(state.ShowAdvancedDrawerTabs);
+        Assert.Equal(5, cut.FindAll("button.gs-aux-tab").Count);
+
+        cut.Find("button.gs-aux-tab[data-tab='graph']").Click();
         Assert.Equal("graph", state.ActiveRightTab);
 
-        tabs[3].Click();
+        cut.Find("button.gs-aux-tab[data-tab='telemetry']").Click();
         Assert.Equal("telemetry", state.ActiveRightTab);
         Assert.Contains("Local Inference", cut.Markup);
         Assert.Empty(cut.FindAll("div.gs-cockpit-tab input, div.gs-cockpit-tab select"));
+
+        // Close button collapses back to 2-pane minimalist mode
+        cut.Find("[data-testid='drawer-close-btn']").Click();
+        Assert.False(state.IsRightPanelOpen);
+        Assert.Empty(cut.FindAll("[data-testid='right-drawer']"));
     }
 
     [Fact]
@@ -242,7 +347,7 @@ public class GlacierStudioUiComponentTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
         using var bunit = ctx;
-        state.ActiveRightTab = "telemetry";
+        state.OpenRightPanel("telemetry");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         // Initially SleepEnabled is false, so Trigger Sleep is disabled
@@ -284,13 +389,16 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
-        state.ActiveRightTab = "telemetry";
+        state.OpenRightPanel("telemetry");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        // Deep-link from Cluster Cockpit card opens Settings -> Cluster & Distributed
+        // Deep-link from Cluster Cockpit card opens Settings -> Cluster & Strix Team
         cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
         Assert.True(state.IsSettingsModalOpen);
         Assert.Equal("cluster", state.ActiveSettingsTab);
+
+        // Expand secondary legacy Glacier.Cluster section
+        cut.Find("[data-testid='legacy-cluster-toggle']").Click();
 
         Assert.Equal("coordinator", launcher.DistributedRole);
         Assert.Contains("Worker Stage Nodes", cut.Markup);
@@ -368,9 +476,11 @@ public class GlacierStudioUiComponentTests : IDisposable
         Assert.Equal("runtimes", state.ActiveSettingsTab);
         Assert.Contains("Local Inference & NPU Runtimes", cut.Find("div.gs-modal-content").TextContent);
 
-        // 4. Cluster & Distributed tab + RemoteNodeProfile CRUD
+        // 4. Cluster & Strix Team tab + collapsible Legacy Cluster / RemoteNodeProfile section
         cut.FindAll("button.gs-modal-nav-item")[3].Click();
         Assert.Equal("cluster", state.ActiveSettingsTab);
+        Assert.Contains("Strix Team Cluster", cut.Find("div.gs-modal-content").TextContent);
+        cut.Find("[data-testid='legacy-cluster-toggle']").Click();
         Assert.Contains("Remote Node Profiles", cut.Find("div.gs-modal-content").TextContent);
 
         // 5. Tools & MCP tab
@@ -433,18 +543,19 @@ public class GlacierStudioUiComponentTests : IDisposable
     [InlineData(ModelServerProvider.RemoteGemini)]
     [InlineData(ModelServerProvider.RemoteOpenAI)]
     [InlineData(ModelServerProvider.LocalCustom)]
-    public void Header_And_Settings_ProviderSelect_SupportsAllProviders(ModelServerProvider provider)
+    public void Settings_ProviderSelect_SupportsAllProviders(ModelServerProvider provider)
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
+        state.OpenSettingsModal("models");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        cut.Find("select.gs-composer-model-select").Change(provider.ToString());
+        cut.Find("#gsProviderSelect").Change(provider.ToString());
         Assert.Equal(provider, state.Provider);
     }
 
     [Fact]
-    public void Header_JsonExport_InspectorToggle_ComposerUtils_And_MessageTurnControls_Work()
+    public async Task Header_InspectorToggle_Shortcut_ComposerClear_And_MessageTurnControls_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
@@ -465,19 +576,12 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        // Export JSON + close banner
-        var jsonBtn = cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("JSON", StringComparison.OrdinalIgnoreCase));
-        jsonBtn.Click();
-        Assert.Contains(".json", cut.Markup, StringComparison.OrdinalIgnoreCase);
-        cut.Find("button.gs-banner-close").Click();
-
-        // Toggle inspector panel off and back on
-        var toggleInspectorBtn = cut.FindAll("button.gs-btn-export").First(b =>
-            b.GetAttribute("title")?.Contains("Inspector Panel", StringComparison.OrdinalIgnoreCase) == true);
-        toggleInspectorBtn.Click();
+        // Toggle inspector panel on and off via header button & Ctrl+B shortcut
         Assert.Empty(cut.FindAll("button.gs-aux-tab"));
-        toggleInspectorBtn.Click();
-        Assert.Equal(4, cut.FindAll("button.gs-aux-tab").Count);
+        cut.Find("[data-testid='inspector-toggle-btn']").Click();
+        Assert.Equal(3, cut.FindAll("button.gs-aux-tab").Count);
+        await cut.InvokeAsync(() => cut.Instance.OnGlobalShortcut("toggle-right-panel"));
+        Assert.Empty(cut.FindAll("button.gs-aux-tab"));
 
         // Expand/collapse plan, thinking, and tool call headers
         cut.Find("div.gs-plan-header").Click();
@@ -496,25 +600,30 @@ public class GlacierStudioUiComponentTests : IDisposable
         slashItems[0].Click();
         Assert.Empty(cut.FindAll("#slashMenuPopup"));
 
-        // Composer Team and Clear thread buttons
-        cut.FindAll("button.gs-composer-util-btn").First(b => b.TextContent.Contains("Team", StringComparison.OrdinalIgnoreCase)).Click();
-        Assert.Contains("/team", cut.Find("textarea.gs-textarea").GetAttribute("value") ?? cut.Markup);
-
-        cut.FindAll("button.gs-composer-util-btn").First(b => b.TextContent.Contains("Clear thread", StringComparison.OrdinalIgnoreCase)).Click();
+        // Composer Clear button resets session cleanly
+        cut.FindAll("button.gs-composer-util-btn").First(b => b.TextContent.Contains("Clear", StringComparison.OrdinalIgnoreCase)).Click();
         Assert.Single(state.ActiveSession.Messages);
         Assert.Contains("cleared", state.ActiveSession.Messages[0].Content, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void DocTab_Outline_FormattedRawToggle_And_FilePicker_Work()
+    public void DocTab_TouchedFiles_Outline_FormattedRawToggle_And_FilePicker_Work()
     {
         var mdPath = Path.Combine(_tempDir, "README.md");
         File.WriteAllText(mdPath, "# Glacier Studio\n\n## Architecture\nDetails here.\n");
 
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        state.ActiveRightTab = "doc";
+        state.RecordTouchedFile(mdPath);
+        state.OpenRightPanel("doc");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        // Session touched files bar shows README.md chip and clears cleanly
+        var touchedChip = cut.Find("button.gs-touched-file-chip");
+        Assert.Contains("README.md", touchedChip.TextContent);
+        touchedChip.Click();
+        cut.Find("button.gs-touched-clear-btn").Click();
+        Assert.Empty(state.TouchedFiles);
 
         cut.FindAll("button.gs-toggle-btn").First(b => b.TextContent.Contains("Outline", StringComparison.OrdinalIgnoreCase)).Click();
         cut.FindAll("button.gs-toggle-btn").First(b => b.TextContent.Contains("Outline", StringComparison.OrdinalIgnoreCase)).Click();
@@ -522,11 +631,12 @@ public class GlacierStudioUiComponentTests : IDisposable
         cut.FindAll("button.gs-toggle-btn").First(b => b.TextContent.Trim() == "Raw").Click();
         cut.FindAll("button.gs-toggle-btn").First(b => b.TextContent.Trim() == "Preview").Click();
 
-        var fileSelect = cut.FindAll("select.gs-select").First(s => s.InnerHtml.Contains("Open file..."));
-        if (fileSelect.InnerHtml.Contains("README.md"))
-        {
-            fileSelect.Change(mdPath);
-        }
+        cut.Find("[data-testid='doc-tree-toggle']").Click();
+        var fileTree = cut.Find("[data-testid='doc-file-tree']");
+        Assert.NotNull(fileTree);
+        var readmeBtn = cut.FindAll("[data-testid='doc-tree-file']")
+            .FirstOrDefault(b => string.Equals(b.GetAttribute("data-file-path"), "README.md", StringComparison.OrdinalIgnoreCase));
+        readmeBtn?.Click();
     }
 
     [Fact]
@@ -536,7 +646,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         using var bunit = ctx;
         var console = bunit.Services.GetRequiredService<GlacierConsoleService>();
         console.AddLog("SYSTEM", "Seeded log line");
-        state.ActiveRightTab = "console";
+        state.OpenRightPanel("console");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         Assert.Contains("Seeded log line", cut.Markup);
@@ -554,7 +664,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        state.ActiveRightTab = "graph";
+        state.OpenRightPanel("graph");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         cut.Find("input[placeholder*='Filter project or symbol']").Input("Glacier.Tune");
@@ -594,16 +704,19 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
-        state.ActiveRightTab = "telemetry";
+        state.OpenRightPanel("telemetry");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         // Check Status & Hardware Refresh buttons in Right Drawer Cockpit
         cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("Check Status")).Click();
         cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Trim() == "Refresh").Click();
 
-        // Deep-link into Settings -> Cluster & Distributed
+        // Deep-link into Settings -> Cluster & Strix Team
         cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
         Assert.Equal("cluster", state.ActiveSettingsTab);
+
+        // Expand collapsible legacy Glacier.Cluster section
+        cut.Find("[data-testid='legacy-cluster-toggle']").Click();
 
         // Preset chips: Local :5056, 2x Local, 3-Stage, Host Only, auto
         int chipCount = cut.FindAll("button.gs-runtime-preset-chip").Count;
@@ -688,6 +801,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         state.OpenSettingsModal("cluster");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
+        cut.Find("[data-testid='legacy-cluster-toggle']").Click();
         cut.Find("input[placeholder*='Node name']").Change("Lab Node 1");
         cut.Find("input[placeholder*='Endpoint URL']").Change("http://192.168.1.77:8080/v1");
         cut.Find("input[placeholder*='Model ID']").Change("qwen2.5-coder-14b");
@@ -697,7 +811,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         Assert.Equal("Lab Node 1", state.RemoteNodes[0].Name);
 
         cut.Find("button.gs-modal-close-btn").Click();
-        state.ActiveRightTab = "telemetry";
+        state.OpenRightPanel("telemetry");
         cut.Render();
         Assert.Contains("Lab Node 1", cut.Markup);
     }
@@ -725,21 +839,21 @@ public class GlacierStudioUiComponentTests : IDisposable
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
         cut.Find("button.gs-settings-trigger-btn").Click();
+        cut.FindAll("button.gs-modal-nav-item")[1].Click();
+        Assert.Equal("models", state.ActiveSettingsTab);
 
         // API Key password input appears for RemoteGemini
-        var providerSelect = cut.FindAll("div.gs-modal-form-grid select.gs-select")[0];
-        providerSelect.Change(ModelServerProvider.RemoteGemini.ToString());
+        cut.Find("#gsProviderSelect").Change(ModelServerProvider.RemoteGemini.ToString());
         var apiKeyInput = cut.Find("input[type='password']");
         apiKeyInput.Change("test-session-value");
         Assert.Equal("test-session-value", state.ApiKey);
 
         // Switching back to LocalOllama hides API Key input
-        providerSelect = cut.FindAll("div.gs-modal-form-grid select.gs-select")[0];
-        providerSelect.Change(ModelServerProvider.LocalOllama.ToString());
+        cut.Find("#gsProviderSelect").Change(ModelServerProvider.LocalOllama.ToString());
         Assert.Empty(cut.FindAll("input[type='password']"));
 
         // Model preset selection updates SelectedModel
-        var presetSelect = cut.FindAll("div.gs-modal-form-grid select.gs-select")[1];
+        var presetSelect = cut.Find("#gsPresetSelect");
         var presets = state.GetModelPresetsForProvider(ModelServerProvider.LocalOllama);
         if (presets.Count > 0)
         {
@@ -748,12 +862,391 @@ public class GlacierStudioUiComponentTests : IDisposable
         }
 
         // Valid Test Connection -> 200 OK -> success span
-        cut.Find("input[placeholder='http://127.0.0.1:5055/v1']").Change("http://127.0.0.1:5055/v1");
+        cut.Find("#gsEndpointInput").Change("http://127.0.0.1:5055/v1");
         cut.Find("button.gs-btn-test-conn").Click();
         cut.WaitForAssertion(() => Assert.Contains("✓", cut.Markup));
 
         // Backdrop click closes modal
         cut.Find("div.gs-modal-backdrop").Click();
         Assert.Empty(cut.FindAll("div.gs-modal-card"));
+    }
+
+    [Fact]
+    public async Task AgentsTeamTab_RendersWorkers_PqBadge_Controls_Probe_Reload_And_LastDispatch()
+    {
+        bool sawProbe = false;
+        bool sawReload = false;
+        var (ctx, state, _) = CreateStudioTestContext(req =>
+        {
+            string uri = req.RequestUri?.ToString() ?? "";
+            string path = req.RequestUri?.AbsolutePath ?? "";
+            if (uri.Contains("probe=1", StringComparison.OrdinalIgnoreCase)) sawProbe = true;
+            if (path.EndsWith("/v1/team/reload", StringComparison.OrdinalIgnoreCase))
+            {
+                sawReload = true;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ok":true,"team_name":"glacier-strix-swarm","members":4}""", Encoding.UTF8, "application/json")
+                };
+            }
+            if (path.EndsWith("/v1/team/dispatch", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "ok": true,
+                          "team": "glacier-strix-swarm",
+                          "synthesize": true,
+                          "worker_wall_ms": 3100.0,
+                          "total_wall_ms": 6200.0,
+                          "speedup": 2.63,
+                          "tasks": [
+                            {"id":"t1","member":"lead","ok":true,"latency_ms":2100.0,"content":"Lead"},
+                            {"id":"t2","member":"beast-108","ok":true,"latency_ms":1850.0,"content":"Beast"}
+                          ],
+                          "synthesis": {"member":"beast-108","ok":true,"latency_ms":3100.0,"content":"Combined"},
+                          "neuralese": {"mode":"shorthand","active":true,"char_saved_pct":66.0,"est_tokens_saved_pct":48.0,"wire_compression_ratio":1.18}
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            if (path.EndsWith("/v1/team", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """
+                        {
+                          "enabled": true,
+                          "team_name": "glacier-strix-swarm",
+                          "default_strategy": "fastest",
+                          "default_neuralese": "shorthand",
+                          "wire_bytes_saved_pct": 8.4,
+                          "members": [
+                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.168.1.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"wire_bytes_saved_pct":0.0},
+                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":1,"max_concurrency":1,"ewma_tok_s":31.8,"wire_bytes_saved_pct":9.9},
+                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"wire_bytes_saved_pct":2.1},
+                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"wire_bytes_saved_pct":14.2}
+                          ]
+                        }
+                        """,
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var bunit = ctx;
+        state.OpenRightPanel("agents");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        cut.WaitForAssertion(() =>
+        {
+            var tab = cut.Find("[data-testid='agents-team-tab']");
+            Assert.Contains("glacier-strix-swarm", tab.TextContent);
+            Assert.Contains("4/4 online", tab.TextContent);
+            Assert.Contains("X25519+ML-KEM-768", tab.TextContent);
+            Assert.Equal(4, cut.FindAll("[data-testid='strix-worker-card']").Count);
+        });
+
+        Assert.NotNull(cut.Find("[data-testid='strix-worker-card'][data-member-id='lead']"));
+        var beastCard = cut.Find("[data-testid='strix-worker-card'][data-member-id='beast-108']");
+        Assert.Contains("31.8 tok/s", beastCard.TextContent);
+        Assert.Contains("PQ", beastCard.TextContent);
+
+        // Agentic controls: Neuralese segmented pills, Synthesizer segmented pills, Team Dispatch & Tool Approval toggles
+        cut.FindAll(".gs-segmented[aria-label='Neuralese mode'] button").First(b => b.TextContent.Trim() == "auto").Click();
+        Assert.Equal("auto", state.StrixNeuraleseMode);
+        cut.FindAll(".gs-segmented[aria-label='Neuralese mode'] button").First(b => b.TextContent.Trim() == "off").Click();
+        Assert.Equal("off", state.StrixNeuraleseMode);
+        cut.FindAll(".gs-segmented[aria-label='Neuralese mode'] button").First(b => b.TextContent.Trim() == "shorthand").Click();
+        Assert.Equal("shorthand", state.StrixNeuraleseMode);
+
+        cut.FindAll(".gs-segmented[aria-label='Synthesizer selection'] button").First(b => b.TextContent.Trim() == "lead").Click();
+        Assert.Equal("lead", state.StrixSynthesizer);
+        cut.FindAll(".gs-segmented[aria-label='Synthesizer selection'] button").First(b => b.TextContent.Trim() == "fastest").Click();
+        Assert.Equal("fastest", state.StrixSynthesizer);
+
+        cut.Find("input[aria-label='Allow Autonomous Team Dispatch']").Change(false);
+        Assert.False(state.AllowAutonomousTeamDispatch);
+        cut.Find("input[aria-label='Allow Autonomous Team Dispatch']").Change(true);
+        Assert.True(state.AllowAutonomousTeamDispatch);
+
+        // Probe & Reload buttons
+        cut.Find("[data-testid='strix-probe-btn']").Click();
+        cut.WaitForAssertion(() => Assert.True(sawProbe));
+
+        cut.Find("[data-testid='strix-reload-btn']").Click();
+        cut.WaitForAssertion(() => Assert.True(sawReload));
+
+        // Parallel dispatch card appears with speedup and Neuralese savings
+        await state.RunManualTeamDispatchAsync(
+            [new StrixTeamTaskInput { Id = "t1", Prompt = "Analyze architecture" }]);
+        cut.WaitForAssertion(() =>
+        {
+            var card = cut.Find("[data-testid='strix-last-dispatch']");
+            Assert.Contains("2.63×", card.TextContent);
+            Assert.Contains("-48% tokens", card.TextContent);
+            Assert.Contains("-66% chars", card.TextContent);
+            Assert.Contains("1.18× wire", card.TextContent);
+        });
+    }
+
+    [Fact]
+    public void SettingsClusterTab_StrixTeamSettings_Probe_Reload_And_LegacyCollapse_Work()
+    {
+        var (ctx, state, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+        state.OpenSettingsModal("cluster");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        // Primary Strix Team section visible; legacy section collapsed by default
+        Assert.NotNull(cut.Find("[data-testid='strix-settings-section']"));
+        var legacyToggle = cut.Find("[data-testid='legacy-cluster-toggle']");
+        Assert.Equal("false", legacyToggle.GetAttribute("aria-expanded"));
+        Assert.Empty(cut.FindAll("div.gs-runtime-cli-preview"));
+
+        // Edit Strix Team settings
+        cut.Find("[data-testid='strix-endpoint-input']").Change("http://192.168.1.200:8085");
+        Assert.Equal("http://192.168.1.200:8085", state.StrixTeamEndpoint);
+
+        cut.Find("[data-testid='strix-neuralese-select']").Change("auto");
+        Assert.Equal("auto", state.StrixNeuraleseMode);
+
+        cut.Find("[data-testid='strix-synthesizer-select']").Change("lead");
+        Assert.Equal("lead", state.StrixSynthesizer);
+
+        cut.Find("#strixHedgeInput").Change("500");
+        Assert.Equal(500, state.StrixHedgeMs);
+
+        // Probe & Hot-Reload give inline feedback
+        cut.Find("[data-testid='strix-probe-settings-btn']").Click();
+        cut.WaitForAssertion(() => Assert.Contains("4/4 nodes healthy", cut.Find("[data-testid='strix-settings-section']").TextContent));
+
+        cut.Find("[data-testid='strix-reload-settings-btn']").Click();
+        cut.WaitForAssertion(() => Assert.Contains("Reloaded team.json", cut.Find("[data-testid='strix-settings-section']").TextContent));
+
+        // Toggle disabled & re-enabled
+        cut.Find("[data-testid='strix-enabled-toggle']").Change(false);
+        Assert.False(state.StrixTeamEnabled);
+        cut.Find("[data-testid='strix-enabled-toggle']").Change(true);
+        Assert.True(state.StrixTeamEnabled);
+
+        // Expand legacy Glacier.Cluster & Remote Nodes section
+        cut.Find("[data-testid='legacy-cluster-toggle']").Click();
+        Assert.Equal("true", cut.Find("[data-testid='legacy-cluster-toggle']").GetAttribute("aria-expanded"));
+        Assert.NotEmpty(cut.FindAll("div.gs-runtime-cli-preview"));
+    }
+
+    [Fact]
+    public void MessageTurnCard_PlanAndSuccessfulTools_CollapseByDefault_FailedAutoExpands()
+    {
+        var (ctx, state, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+
+        var msg = new ChatMessage
+        {
+            Role = "assistant",
+            Content = "Review complete.",
+            ExecutionPlan = "1. Inspect files",
+            ToolCalls =
+            [
+                new AgentToolCallRecord
+                {
+                    ToolName = "list_directory",
+                    ArgumentsJson = """{"path":"CurlTools.Cli"}""",
+                    ResultOutput = "Program.cs",
+                    IsSuccess = true,
+                    Duration = TimeSpan.FromMilliseconds(4)
+                },
+                new AgentToolCallRecord
+                {
+                    ToolName = "read_file",
+                    ArgumentsJson = """{"path":"missing.cs"}""",
+                    ResultOutput = "File not found",
+                    IsSuccess = false,
+                    Duration = TimeSpan.FromMilliseconds(2)
+                }
+            ]
+        };
+
+        var turn = new DisplayTurn("assistant", [msg]);
+        var cut = bunit.RenderComponent<MessageTurnCard>(ps => ps
+            .Add(p => p.Turn, turn)
+            .Add(p => p.IsLastTurn, true));
+
+        // Execution Plan + successful tool collapse into outer steps group; failed tool stays outside and auto-expands
+        var stepsGroup = cut.Find("[data-testid='steps-group']");
+        Assert.Contains("2 steps", stepsGroup.TextContent);
+        Assert.Contains("Plan", stepsGroup.TextContent);
+        Assert.Contains("1 list_directory", stepsGroup.TextContent);
+        Assert.Empty(cut.FindAll("[data-testid='steps-group-body']"));
+        Assert.Empty(cut.FindAll(".gs-plan-body"));
+        Assert.Single(cut.FindAll(".gs-tool-call-details")); // only the failed tool
+        Assert.Contains("File not found", cut.Find(".gs-tool-call-details").TextContent);
+
+        // Level 1 click: open outer steps group — nested plan and successful tool start collapsed (▸)
+        cut.Find("[data-testid='steps-group-header']").Click();
+        Assert.Single(cut.FindAll("[data-testid='steps-group-body']"));
+        Assert.Empty(cut.FindAll(".gs-plan-body"));
+        Assert.Single(cut.FindAll(".gs-tool-call-details")); // failed tool still expanded, nested ok tool still collapsed
+        Assert.Contains("CurlTools.Cli", cut.Find(".gs-tool-arg-preview").TextContent);
+
+        // Level 2 click: expand nested Plan and successful tool inside the opened group
+        cut.Find(".gs-plan-header").Click();
+        Assert.Single(cut.FindAll(".gs-plan-body"));
+
+        cut.FindAll(".gs-tool-call-header")[0].Click();
+        Assert.Equal(2, cut.FindAll(".gs-tool-call-details").Count);
+
+        // AutoExpandToolCards = true expands single successful tool by default on fresh render
+        state.AutoExpandToolCards = true;
+        var freshTool = new AgentToolCallRecord
+        {
+            ToolName = "list_directory",
+            ArgumentsJson = """{"path":"src"}""",
+            ResultOutput = "App.cs",
+            IsSuccess = true
+        };
+        var freshTurn = new DisplayTurn("assistant", [new ChatMessage { Role = "assistant", ToolCalls = [freshTool] }]);
+        var cutAuto = bunit.RenderComponent<MessageTurnCard>(ps => ps.Add(p => p.Turn, freshTurn));
+        Assert.Single(cutAuto.FindAll(".gs-tool-call-details"));
+        Assert.Empty(cutAuto.FindAll("[data-testid='steps-group']"));
+    }
+
+    [Fact]
+    public void MessageTurnCard_ConsecutiveStepsAcrossMessages_SubCollapseAndBreakOnNarration()
+    {
+        var (ctx, _, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+
+        var msg1 = new ChatMessage
+        {
+            Role = "assistant",
+            ExecutionPlan = "1. Phase 1\n2. Phase 2",
+            ToolCalls =
+            [
+                new AgentToolCallRecord
+                {
+                    ToolName = "list_directory",
+                    ArgumentsJson = """{"path":"."}""",
+                    ResultOutput = "CurlTools.slnx",
+                    IsSuccess = true,
+                    Duration = TimeSpan.FromMilliseconds(16)
+                }
+            ],
+            Content = "I'll start by exploring the workspace."
+        };
+        var msg2 = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls =
+            [
+                new AgentToolCallRecord { ToolName = "list_directory", ArgumentsJson = """{"path":"Core"}""", ResultOutput = "Interfaces/", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(3) },
+                new AgentToolCallRecord { ToolName = "list_directory", ArgumentsJson = """{"path":"Cli"}""", ResultOutput = "Program.cs", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(1) },
+                new AgentToolCallRecord { ToolName = "list_directory", ArgumentsJson = """{"path":"Tests"}""", ResultOutput = "Tests.csproj", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(1) }
+            ]
+        };
+        var msg3 = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls =
+            [
+                new AgentToolCallRecord { ToolName = "read_file", ArgumentsJson = """{"path":"Core/A.cs"}""", ResultOutput = "interface IA {}", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(5) },
+                new AgentToolCallRecord { ToolName = "read_file", ArgumentsJson = """{"path":"Core/B.cs"}""", ResultOutput = "interface IB {}", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(4) },
+                new AgentToolCallRecord { ToolName = "read_file", ArgumentsJson = """{"path":"Core/C.cs"}""", ResultOutput = "interface IC {}", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(2) },
+                new AgentToolCallRecord { ToolName = "read_file", ArgumentsJson = """{"path":"Core/D.cs"}""", ResultOutput = "interface ID {}", IsSuccess = true, Duration = TimeSpan.FromMilliseconds(2) }
+            ],
+            Content = "Final review."
+        };
+
+        var turn = new DisplayTurn("assistant", [msg1, msg2, msg3]);
+        var cut = bunit.RenderComponent<MessageTurnCard>(ps => ps
+            .Add(p => p.Turn, turn)
+            .Add(p => p.IsLastTurn, true));
+
+        var groups = cut.FindAll("[data-testid='steps-group']");
+        Assert.Equal(2, groups.Count);
+        Assert.Contains("2 steps", groups[0].TextContent);
+        Assert.Contains("Plan", groups[0].TextContent);
+        Assert.Contains("7 steps", groups[1].TextContent);
+        Assert.Contains("3 list_directory", groups[1].TextContent);
+        Assert.Contains("4 read_file", groups[1].TextContent);
+
+        var bubbles = cut.FindAll(".gs-message-bubble");
+        Assert.Equal(2, bubbles.Count);
+        Assert.Contains("exploring the workspace", bubbles[0].TextContent);
+        Assert.Contains("Final review", bubbles[1].TextContent);
+
+        // Both groups start collapsed; clicking Group 2 expands 7 collapsed child steps
+        Assert.Empty(cut.FindAll("[data-testid='steps-group-body']"));
+        cut.FindAll("[data-testid='steps-group-header']")[1].Click();
+
+        var groupBody = cut.Find("[data-testid='steps-group-body']");
+        Assert.Equal(7, groupBody.QuerySelectorAll(".gs-tool-call-card").Length);
+        Assert.Empty(cut.FindAll(".gs-tool-call-details"));
+
+        // Expanding one nested tool inside Group 2 opens only that card
+        groupBody.QuerySelectorAll(".gs-tool-call-header")[0].Click();
+        Assert.Single(cut.FindAll(".gs-tool-call-details"));
+    }
+
+    [Fact]
+    public void MessageTurnCard_PendingTool_StaysOutsideCollapsedStepsGroupWithPendingIndicator()
+    {
+        var (ctx, _, _) = CreateStudioTestContext();
+        using var bunit = ctx;
+
+        var msg = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls =
+            [
+                new AgentToolCallRecord
+                {
+                    ToolName = "read_file",
+                    ArgumentsJson = """{"path":"A.cs"}""",
+                    ResultOutput = "class A {}",
+                    IsSuccess = true,
+                    IsPending = false,
+                    Duration = TimeSpan.FromMilliseconds(5)
+                },
+                new AgentToolCallRecord
+                {
+                    ToolName = "read_file",
+                    ArgumentsJson = """{"path":"B.cs"}""",
+                    ResultOutput = "class B {}",
+                    IsSuccess = true,
+                    IsPending = false,
+                    Duration = TimeSpan.FromMilliseconds(4)
+                },
+                new AgentToolCallRecord
+                {
+                    ToolName = "write_file",
+                    ArgumentsJson = """{"path":"C.cs","content":"class C {}"}""",
+                    IsSuccess = true,
+                    IsPending = true
+                }
+            ]
+        };
+
+        var turn = new DisplayTurn("assistant", [msg]);
+        var cut = bunit.RenderComponent<MessageTurnCard>(ps => ps
+            .Add(p => p.Turn, turn)
+            .Add(p => p.IsLastTurn, true));
+
+        var stepsGroup = cut.Find("[data-testid='steps-group']");
+        Assert.Contains("2 steps", stepsGroup.TextContent);
+        Assert.DoesNotContain("write_file", stepsGroup.TextContent);
+
+        var pendingCard = cut.Find(".gs-tool-call-card.pending");
+        Assert.NotNull(pendingCard.QuerySelector(".gs-tool-status-dot.pending"));
+        Assert.Contains("write_file", pendingCard.TextContent);
+        Assert.Contains("running…", pendingCard.TextContent);
     }
 }

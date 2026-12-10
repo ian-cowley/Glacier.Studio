@@ -1,0 +1,437 @@
+@using System
+@using System.Globalization
+@using Glacier.Agent.Llm
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+
+<div class="gs-agents-tab" data-testid="agents-team-tab">
+    <!-- 1. Top Status Strip -->
+    <div class="gs-agents-card">
+        <div class="gs-agents-strip-top">
+            <div class="d-flex align-items-center gap-2" style="min-width: 0;">
+                <span class="gs-status-dot @GetTeamDotClass()"></span>
+                <span class="gs-agents-team-name text-truncate" title="@GetTeamDisplayName()">@GetTeamDisplayName()</span>
+            </div>
+            <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                <button type="button"
+                        class="gs-btn-export"
+                        data-testid="strix-probe-btn"
+                        disabled="@(StudioState.IsProbingTeam || _isReloading)"
+                        @onclick="ProbeAsync"
+                        aria-label="Probe Strix Team nodes"
+                        title="Actively probe all Strix Team nodes">
+                    @(StudioState.IsProbingTeam ? "Probing…" : "Probe")
+                </button>
+                <button type="button"
+                        class="gs-btn-export"
+                        data-testid="strix-reload-btn"
+                        disabled="@(StudioState.IsProbingTeam || _isReloading)"
+                        @onclick="ReloadAsync"
+                        aria-label="Reload team.json"
+                        title="Hot-reload team.json on coordinator">
+                    @(_isReloading ? "…" : "Reload")
+                </button>
+            </div>
+        </div>
+
+        <div class="gs-agents-strip-meta">
+            <span class="gs-agents-count-pill @GetCountPillClass()">
+                @if (StudioState.TotalTeamNodeCount > 0)
+                {
+                    <span>@StudioState.OnlineTeamNodeCount/@StudioState.TotalTeamNodeCount online</span>
+                }
+                else
+                {
+                    <span>@(StudioState.StrixTeamEnabled ? "Not connected" : "Disabled")</span>
+                }
+            </span>
+
+            @if (StudioState.HasPostQuantumTransport)
+            {
+                <span class="gs-pq-badge" title="Post-Quantum encrypted LAN transport (StrixLink-PQ v1)">
+                    <span aria-hidden="true">🛡</span> X25519+ML-KEM-768
+                </span>
+            }
+
+            @if (StudioState.TeamStatus is { WireBytesSavedPct: > 0.05 } st)
+            {
+                <span class="gs-tab-badge" title="Cumulative StrixLink-PQ wire compression savings">
+                    -@st.WireBytesSavedPct.ToString("F1", CultureInfo.InvariantCulture)% wire
+                </span>
+            }
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(StudioState.LastTeamError))
+        {
+            <div class="gs-agents-error-banner" role="alert">
+                <span class="text-truncate" title="@StudioState.LastTeamError">@StudioState.LastTeamError</span>
+                <button type="button"
+                        class="gs-configure-link"
+                        @onclick='() => OnOpenSettings.InvokeAsync("cluster")'>
+                    Setup
+                </button>
+            </div>
+        }
+    </div>
+
+    <!-- 2. Agentic Controls Card -->
+    <div class="gs-agents-card">
+        <div class="gs-agents-section-title">
+            <span>Agentic Controls</span>
+            <button type="button"
+                    class="gs-configure-link"
+                    @onclick='() => OnOpenSettings.InvokeAsync("cluster")'
+                    title="Open Cluster &amp; Strix Team settings">
+                Configure ⚙
+            </button>
+        </div>
+
+        <div class="gs-control-row">
+            <div class="gs-control-label">
+                <span class="gs-control-title">Team Dispatch</span>
+                <span class="gs-control-sub">Parallel multi-node tool fan-out</span>
+            </div>
+            <label class="gs-inline-switch">
+                <input type="checkbox"
+                       aria-label="Allow Autonomous Team Dispatch"
+                       @bind="StudioState.AllowAutonomousTeamDispatch" />
+                <span>@(StudioState.AllowAutonomousTeamDispatch ? "On" : "Off")</span>
+            </label>
+        </div>
+
+        <div class="gs-control-row">
+            <div class="gs-control-label">
+                <span class="gs-control-title">Neuralese</span>
+                <span class="gs-control-sub">Inter-agent shorthand compression</span>
+            </div>
+            <div class="gs-segmented" role="group" aria-label="Neuralese mode">
+                <button type="button"
+                        class="gs-segmented-btn @(IsNeuraleseMode("shorthand") ? "active" : "")"
+                        aria-pressed="@IsNeuraleseMode("shorthand").ToString().ToLowerInvariant()"
+                        @onclick='() => StudioState.StrixNeuraleseMode = "shorthand"'>
+                    shorthand
+                </button>
+                <button type="button"
+                        class="gs-segmented-btn @(IsNeuraleseMode("auto") ? "active" : "")"
+                        aria-pressed="@IsNeuraleseMode("auto").ToString().ToLowerInvariant()"
+                        @onclick='() => StudioState.StrixNeuraleseMode = "auto"'>
+                    auto
+                </button>
+                <button type="button"
+                        class="gs-segmented-btn @(IsNeuraleseMode("off") ? "active" : "")"
+                        aria-pressed="@IsNeuraleseMode("off").ToString().ToLowerInvariant()"
+                        @onclick='() => StudioState.StrixNeuraleseMode = "off"'>
+                    off
+                </button>
+            </div>
+        </div>
+
+        <div class="gs-control-row">
+            <div class="gs-control-label">
+                <span class="gs-control-title">Synthesizer</span>
+                <span class="gs-control-sub">Final merge node selection</span>
+            </div>
+            <div class="gs-segmented" role="group" aria-label="Synthesizer selection">
+                <button type="button"
+                        class="gs-segmented-btn @(IsSynthesizer("fastest") ? "active" : "")"
+                        aria-pressed="@IsSynthesizer("fastest").ToString().ToLowerInvariant()"
+                        @onclick='() => StudioState.StrixSynthesizer = "fastest"'>
+                    fastest
+                </button>
+                <button type="button"
+                        class="gs-segmented-btn @(IsSynthesizer("lead") ? "active" : "")"
+                        aria-pressed="@IsSynthesizer("lead").ToString().ToLowerInvariant()"
+                        @onclick='() => StudioState.StrixSynthesizer = "lead"'>
+                    lead
+                </button>
+            </div>
+        </div>
+
+        <div class="gs-control-row">
+            <div class="gs-control-label">
+                <span class="gs-control-title">Tool Approval</span>
+                <span class="gs-control-sub">Confirm file writes &amp; shell runs</span>
+            </div>
+            <label class="gs-inline-switch">
+                <input type="checkbox"
+                       aria-label="Require approval for destructive tools"
+                       @bind="StudioState.RequireDestructiveApproval" />
+                <span>@(StudioState.RequireDestructiveApproval ? "Ask" : "Auto")</span>
+            </label>
+        </div>
+
+        @if (StudioState.IsExecutingTurn || StudioState.IsTeamDispatchActive)
+        {
+            <div class="gs-agents-run-bar" role="status">
+                <div class="d-flex align-items-center gap-2" style="min-width: 0;">
+                    <span class="gs-status-dot starting"></span>
+                    <span class="gs-agents-run-text">
+                        @(string.IsNullOrWhiteSpace(StudioState.ActiveDispatchSummary) ? StudioState.StatusText : StudioState.ActiveDispatchSummary)
+                    </span>
+                </div>
+                <button type="button"
+                        class="gs-btn-stop"
+                        style="height: 24px; padding: 2px 10px; font-size: 0.71rem;"
+                        disabled="@StudioState.IsCancelling"
+                        @onclick="() => OnCancelExecution.InvokeAsync()">
+                    @(StudioState.IsCancelling ? "Stopping…" : "Cancel Run")
+                </button>
+            </div>
+        }
+    </div>
+
+    <!-- 3. Live Workers List -->
+    <div class="d-flex flex-column gap-2">
+        <div class="gs-agents-section-title" style="padding: 0 2px;">
+            <span>Workers</span>
+            @if (StudioState.TeamStatus is { Members.Count: > 0 } statusWithMembers)
+            {
+                <span>@statusWithMembers.TotalInFlight active · @statusWithMembers.Members.Count nodes</span>
+            }
+        </div>
+
+        @if (StudioState.TeamStatus is { Members.Count: > 0 } status)
+        {
+            <div class="gs-workers-list">
+                @foreach (var member in status.Members)
+                {
+                    string hostTag = FormatHostSuffix(member.BaseUrl, member.Backend);
+                    string cardClass = member.InFlight > 0 ? "busy" : (member.Healthy && member.Enabled ? "healthy" : "");
+                    <div class="gs-worker-card @cardClass"
+                         data-testid="strix-worker-card"
+                         data-member-id="@member.Id">
+                        <div class="gs-worker-top">
+                            <div class="gs-worker-identity">
+                                <span class="gs-status-dot @GetMemberDotClass(member)"></span>
+                                <span class="gs-worker-name">@member.Id</span>
+                                @if (!string.IsNullOrEmpty(hostTag))
+                                {
+                                    <span class="gs-worker-host">@hostTag</span>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(member.Role))
+                                {
+                                    <span class="gs-worker-role-tag">@member.Role</span>
+                                }
+                            </div>
+
+                            <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                                @if (member.IsPostQuantum)
+                                {
+                                    <span class="gs-pq-badge" title="@member.Transport">🛡 PQ</span>
+                                }
+                            </div>
+                        </div>
+
+                        @if (!string.IsNullOrWhiteSpace(member.Model))
+                        {
+                            <div class="gs-worker-model" title="@member.Model">@member.Model</div>
+                        }
+
+                        <div class="gs-worker-metrics">
+                            <span title="EWMA decode throughput">
+                                @(member.EwmaTokS > 0.05 ? $"{member.EwmaTokS.ToString("F1", CultureInfo.InvariantCulture)} tok/s" : "— tok/s")
+                            </span>
+                            <span class="@(member.InFlight > 0 ? "gs-worker-metric-active" : "")" title="In-flight requests / max concurrency">
+                                @member.InFlight/@Math.Max(1, member.MaxConcurrency) active
+                            </span>
+                            @if (member.WireBytesSavedPct > 0.05)
+                            {
+                                <span title="StrixLink-PQ wire compression savings">
+                                    -@member.WireBytesSavedPct.ToString("F1", CultureInfo.InvariantCulture)% wire
+                                </span>
+                            }
+                            else if (member.LastLatencyMs > 0)
+                            {
+                                <span title="Last observed latency">
+                                    @FormatDurationMs(member.LastLatencyMs)
+                                </span>
+                            }
+                        </div>
+
+                        @if (!string.IsNullOrWhiteSpace(member.LastError))
+                        {
+                            <div class="gs-worker-error">@member.LastError</div>
+                        }
+                    </div>
+                }
+            </div>
+        }
+        else
+        {
+            <div class="gs-agents-card gs-agents-empty">
+                <div>No worker nodes loaded yet from <code>@StudioState.StrixTeamEndpoint</code>.</div>
+                <div class="d-flex align-items-center gap-2">
+                    <button type="button"
+                            class="gs-btn-export"
+                            disabled="@StudioState.IsProbingTeam"
+                            @onclick="ProbeAsync">
+                        @(StudioState.IsProbingTeam ? "Probing…" : "Probe Team")
+                    </button>
+                    <button type="button"
+                            class="gs-configure-link"
+                            @onclick='() => OnOpenSettings.InvokeAsync("cluster")'>
+                        Cluster Settings
+                    </button>
+                </div>
+            </div>
+        }
+    </div>
+
+    <!-- 4. Last Parallel Dispatch Card -->
+    @if (StudioState.LastTeamDispatch is { } dispatch)
+    {
+        <div class="gs-agents-card" data-testid="strix-last-dispatch">
+            <div class="gs-agents-section-title">
+                <span>Last Parallel Dispatch</span>
+                <div class="d-flex align-items-center gap-1">
+                    @if (dispatch.Speedup > 0.01)
+                    {
+                        <span class="gs-speedup-pill" title="Parallel worker speedup">
+                            @dispatch.Speedup.ToString("F2", CultureInfo.InvariantCulture)×
+                        </span>
+                    }
+                    @if (dispatch.TotalWallMs > 0)
+                    {
+                        <span class="gs-tab-badge">@FormatDurationMs(dispatch.TotalWallMs)</span>
+                    }
+                </div>
+            </div>
+
+            @if (dispatch.Tasks.Count > 0)
+            {
+                <div class="gs-dispatch-chips">
+                    @foreach (var t in dispatch.Tasks)
+                    {
+                        string memberLabel = string.IsNullOrWhiteSpace(t.Member) ? t.Id : t.Member;
+                        string hedgedSuffix = t.Hedged ? " · hedged" : "";
+                        string taskTitle = $"{t.Id} ({memberLabel}) · {FormatDurationMs(t.LatencyMs)}{hedgedSuffix}";
+                        <span class="gs-dispatch-chip @(t.Ok ? "ok" : "err")"
+                              title="@taskTitle">
+                            <span class="gs-status-dot @(t.Ok ? "online" : "missing")"></span>
+                            <span>@memberLabel</span>
+                            <span>@FormatDurationMs(t.LatencyMs)</span>
+                        </span>
+                    }
+                    @if (dispatch.Synthesis is { } synth && !string.IsNullOrWhiteSpace(synth.Member))
+                    {
+                        <span class="gs-dispatch-chip @(synth.Ok ? "ok" : "err")"
+                              title="Synthesizer: @synth.Member · @FormatDurationMs(synth.LatencyMs)">
+                            <span>∑ @synth.Member</span>
+                            <span>@FormatDurationMs(synth.LatencyMs)</span>
+                        </span>
+                    }
+                </div>
+            }
+
+            @if (dispatch.Neuralese is { Active: true } nsl)
+            {
+                <div class="gs-neuralese-strip">
+                    <span class="gs-pq-badge">NSL @nsl.Mode</span>
+                    @if (nsl.EstTokensSavedPct > 0.5)
+                    {
+                        <span>-@nsl.EstTokensSavedPct.ToString("F0", CultureInfo.InvariantCulture)% tokens</span>
+                    }
+                    @if (nsl.CharSavedPct > 0.5)
+                    {
+                        <span>-@nsl.CharSavedPct.ToString("F0", CultureInfo.InvariantCulture)% chars</span>
+                    }
+                    @if (nsl.WireCompressionRatio > 1.01)
+                    {
+                        <span>@nsl.WireCompressionRatio.ToString("F2", CultureInfo.InvariantCulture)× wire</span>
+                    }
+                </div>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
+    [Parameter] public EventCallback OnCancelExecution { get; set; }
+
+    private bool _isReloading;
+
+    private async Task ProbeAsync()
+    {
+        await StudioState.RefreshStrixTeamAsync(probe: true);
+    }
+
+    private async Task ReloadAsync()
+    {
+        _isReloading = true;
+        try
+        {
+            await StudioState.ReloadStrixTeamAsync();
+        }
+        finally
+        {
+            _isReloading = false;
+        }
+    }
+
+    private string GetTeamDisplayName() =>
+        !string.IsNullOrWhiteSpace(StudioState.TeamStatus?.TeamName)
+            ? StudioState.TeamStatus.TeamName
+            : "Strix Team";
+
+    private string GetTeamDotClass()
+    {
+        if (StudioState.IsProbingTeam || StudioState.IsTeamDispatchActive) return "starting";
+        if (StudioState.TotalTeamNodeCount > 0)
+        {
+            if (StudioState.OnlineTeamNodeCount == StudioState.TotalTeamNodeCount) return "online";
+            if (StudioState.OnlineTeamNodeCount > 0) return "starting";
+        }
+        return "offline";
+    }
+
+    private string GetCountPillClass()
+    {
+        if (StudioState.TotalTeamNodeCount == 0) return "";
+        if (StudioState.OnlineTeamNodeCount == StudioState.TotalTeamNodeCount) return "online";
+        if (StudioState.OnlineTeamNodeCount > 0) return "degraded";
+        return "";
+    }
+
+    private static string GetMemberDotClass(StrixTeamMemberStatus member)
+    {
+        if (!member.Enabled) return "offline";
+        if (!member.Healthy) return member.CooldownRemMs > 0 ? "starting" : "offline";
+        if (member.InFlight > 0) return "starting";
+        return "online";
+    }
+
+    private bool IsNeuraleseMode(string mode) =>
+        string.Equals(StudioState.StrixNeuraleseMode, mode, StringComparison.OrdinalIgnoreCase);
+
+    private bool IsSynthesizer(string synth) =>
+        string.Equals(StudioState.StrixSynthesizer, synth, StringComparison.OrdinalIgnoreCase);
+
+    private static string FormatHostSuffix(string? baseUrl, string? backend)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return string.Equals(backend, "local", StringComparison.OrdinalIgnoreCase) ? "local" : "";
+
+        string normalized = baseUrl.Replace("strixs://", "http://", StringComparison.OrdinalIgnoreCase);
+        if (Uri.TryCreate(normalized, UriKind.Absolute, out var uri))
+        {
+            string host = uri.Host;
+            int lastDot = host.LastIndexOf('.');
+            if (lastDot >= 0 && lastDot < host.Length - 1 && char.IsDigit(host[lastDot + 1]))
+            {
+                return host[lastDot..];
+            }
+            return host;
+        }
+
+        return "";
+    }
+
+    private static string FormatDurationMs(double ms)
+    {
+        if (ms >= 1000.0)
+            return $"{(ms / 1000.0).ToString("F2", CultureInfo.InvariantCulture)}s";
+        return $"{ms.ToString("F0", CultureInfo.InvariantCulture)}ms";
+    }
+}

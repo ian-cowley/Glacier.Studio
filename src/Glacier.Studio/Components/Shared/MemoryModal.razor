@@ -1,0 +1,437 @@
+@using System.Globalization
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+
+@if (StudioState.IsMemoryModalOpen)
+{
+    <div class="gs-modal-backdrop" @onclick="Close" role="presentation">
+        <div class="gs-modal-card"
+             data-testid="memory-modal"
+             role="dialog"
+             aria-modal="true"
+             aria-label="Memory and Knowledge"
+             @onclick:stopPropagation="true"
+             @onkeydown="HandleKeyDown">
+            <div class="gs-modal-header">
+                <div class="d-flex align-items-center gap-2">
+                    <span aria-hidden="true">🧠</span>
+                    <span class="gs-modal-title">Memory &amp; Knowledge</span>
+                </div>
+                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Memory Modal" title="Close (Esc)">✕</button>
+            </div>
+
+            <div class="gs-modal-body">
+                <nav class="gs-modal-nav" aria-label="Memory Sections">
+                    <button type="button"
+                            data-testid="memory-tab-curated"
+                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "curated" ? "active" : "")"
+                            @onclick='() => SelectTab("curated")'>
+                        <span>Curated Memory</span>
+                    </button>
+                    <button type="button"
+                            data-testid="memory-tab-traces"
+                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "traces" ? "active" : "")"
+                            @onclick='() => SelectTab("traces")'>
+                        <span>Episodic Traces (@StudioState.MemoryService.TraceCount)</span>
+                    </button>
+                    <button type="button"
+                            data-testid="memory-tab-sessions"
+                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "sessions" ? "active" : "")"
+                            @onclick='() => SelectTab("sessions")'>
+                        <span>Past Sessions (@StudioState.Sessions.Count)</span>
+                    </button>
+                    <button type="button"
+                            data-testid="memory-tab-skills"
+                            class="gs-modal-nav-item @(_viewingSkills ? "active" : "")"
+                            @onclick="SelectSkillsTab">
+                        <span>Skills (@StudioState.SkillsService.Skills.Count)</span>
+                    </button>
+                </nav>
+
+                <div class="gs-modal-content">
+                    @if (_viewingSkills)
+                    {
+                        <div class="gs-settings-section gs-settings-stack">
+                            <div class="d-flex align-items-center justify-content-between">
+                                <div>
+                                    <div class="gs-settings-section-title">Discovered SKILL.md Catalog</div>
+                                    <div class="gs-settings-section-desc">Read-only view of loaded skills from <code>~/.glacier/skills</code> and <code>.glacier/skills</code>. Invoke with <code>/skill:&lt;name&gt;</code> or draft with <code>/learn</code>.</div>
+                                </div>
+                                <button type="button" class="gs-btn-export" @onclick="() => StudioState.SkillsService.Reload(StudioState.ActiveWorkspaceRoot)">Reload</button>
+                            </div>
+
+                            @if (StudioState.SkillsService.Skills.Count == 0)
+                            {
+                                <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
+                                    No <code>SKILL.md</code> skills discovered yet. Use <code>/learn [topic]</code> in chat to draft one from a session.
+                                </div>
+                            }
+                            else
+                            {
+                                @foreach (var skill in StudioState.SkillsService.Skills)
+                                {
+                                    <div class="gs-setting-card gs-settings-stack" style="gap: 6px;" data-testid="memory-skill-card">
+                                        <div class="d-flex align-items-center justify-content-between gap-2">
+                                            <div class="d-flex align-items-center gap-2" style="min-width: 0;">
+                                                <code style="font-weight: 600;">/skill:@skill.Name</code>
+                                                <span class="gs-slash-category-tag">@skill.Scope</span>
+                                                @if (skill.ReadOnly)
+                                                {
+                                                    <span class="gs-slash-category-tag">Read-Only</span>
+                                                }
+                                            </div>
+                                            @if (OnInsertComposerText.HasDelegate)
+                                            {
+                                                <button type="button"
+                                                        class="gs-btn-export"
+                                                        @onclick="() => InsertSkillPromptAsync(skill.Name)">
+                                                    Use
+                                                </button>
+                                            }
+                                        </div>
+                                        @if (!string.IsNullOrWhiteSpace(skill.Description))
+                                        {
+                                            <div style="font-size: 0.76rem; color: var(--text-secondary);">@skill.Description</div>
+                                        }
+                                        @if (skill.Triggers.Count > 0)
+                                        {
+                                            <div style="font-size: 0.7rem; color: var(--text-muted);">
+                                                Triggers: @string.Join(", ", skill.Triggers)
+                                            </div>
+                                        }
+                                        @if (skill.AllowedTools.Count > 0)
+                                        {
+                                            <div style="font-size: 0.7rem; color: var(--text-muted);">
+                                                Allowed tools: @string.Join(", ", skill.AllowedTools)
+                                            </div>
+                                        }
+                                    </div>
+                                }
+                            }
+                        </div>
+                    }
+                    else if (StudioState.ActiveMemoryModalTab == "curated")
+                    {
+                        <div class="gs-settings-section gs-settings-stack">
+                            <div>
+                                <div class="gs-settings-section-title">Curated Markdown Memory</div>
+                                <div class="gs-settings-section-desc">Pinned preferences and workspace facts injected on Turn 1. Secret patterns are automatically redacted before saving.</div>
+                            </div>
+
+                            <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+                                <div class="d-flex align-items-center justify-content-between gap-2">
+                                    <div>
+                                        <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Global User Memory (<code>~/.glacier/USER.md</code>)</div>
+                                        <div style="font-size: 0.7rem; color: var(--text-muted);">@_userDraft.Length chars (~@EstimateTokens(_userDraft) tok)</div>
+                                    </div>
+                                    <button type="button"
+                                            class="gs-btn-send"
+                                            data-testid="save-user-memory-btn"
+                                            style="height: 26px; padding: 3px 12px; font-size: 0.74rem;"
+                                            @onclick="SaveUserMemory">
+                                        Save USER.md
+                                    </button>
+                                </div>
+                                <textarea class="gs-memory-textarea"
+                                          data-testid="user-memory-textarea"
+                                          aria-label="Global USER.md content"
+                                          rows="5"
+                                          placeholder="Global coding preferences, style rules, environment notes..."
+                                          @bind="_userDraft"
+                                          @bind:event="oninput"></textarea>
+                                @if (!string.IsNullOrEmpty(_userStatus))
+                                {
+                                    <div class="gs-memory-status @(_userStatusIsError ? "err" : "ok")">@_userStatus</div>
+                                }
+                            </div>
+
+                            <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+                                <div class="d-flex align-items-center justify-content-between gap-2">
+                                    <div>
+                                        <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Workspace Memory (<code>.glacier/studio/MEMORY.md</code>)</div>
+                                        <div style="font-size: 0.7rem; color: var(--text-muted);">@_workspaceDraft.Length chars (~@EstimateTokens(_workspaceDraft) tok)</div>
+                                    </div>
+                                    <button type="button"
+                                            class="gs-btn-send"
+                                            data-testid="save-workspace-memory-btn"
+                                            style="height: 26px; padding: 3px 12px; font-size: 0.74rem;"
+                                            @onclick="SaveWorkspaceMemory">
+                                        Save MEMORY.md
+                                    </button>
+                                </div>
+                                <textarea class="gs-memory-textarea"
+                                          data-testid="workspace-memory-textarea"
+                                          aria-label="Workspace MEMORY.md content"
+                                          rows="6"
+                                          placeholder="Architecture invariants, build commands, repo conventions..."
+                                          @bind="_workspaceDraft"
+                                          @bind:event="oninput"></textarea>
+                                @if (!string.IsNullOrEmpty(_workspaceStatus))
+                                {
+                                    <div class="gs-memory-status @(_workspaceStatusIsError ? "err" : "ok")">@_workspaceStatus</div>
+                                }
+                            </div>
+                        </div>
+                    }
+                    else if (StudioState.ActiveMemoryModalTab == "traces")
+                    {
+                        var traces = StudioState.MemoryService.ListTraces(_traceFilter, limit: 100);
+                        <div class="gs-settings-section gs-settings-stack">
+                            <div class="d-flex align-items-center justify-content-between gap-2">
+                                <div>
+                                    <div class="gs-settings-section-title">MemEx Episodic Traces</div>
+                                    <div class="gs-settings-section-desc">Cross-session traces stored in <code>.glacier/studio/memex.jsonl</code>.</div>
+                                </div>
+                                <button type="button"
+                                        class="gs-btn-deny"
+                                        data-testid="clear-traces-btn"
+                                        style="height: 26px; padding: 3px 10px; font-size: 0.72rem;"
+                                        disabled="@(StudioState.MemoryService.TraceCount == 0)"
+                                        @onclick="ClearTraces">
+                                    Clear All
+                                </button>
+                            </div>
+
+                            <input class="gs-input"
+                                   data-testid="traces-filter-input"
+                                   aria-label="Filter episodic traces"
+                                   placeholder="Filter traces by keyword or entity..."
+                                   @bind="_traceFilter"
+                                   @bind:event="oninput" />
+
+                            @if (traces.Count == 0)
+                            {
+                                <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
+                                    No matching episodic traces found.
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="gs-memory-list">
+                                    @foreach (var trace in traces)
+                                    {
+                                        <div class="gs-setting-card gs-settings-stack" style="gap: 5px;" data-testid="memory-trace-row">
+                                            <div class="d-flex align-items-center justify-content-between gap-2">
+                                                <div class="d-flex align-items-center gap-2">
+                                                    <span class="gs-slash-category-tag">@trace.Kind</span>
+                                                    <span style="font-size: 0.7rem; color: var(--text-muted); font-family: 'JetBrains Mono', Consolas, monospace;">
+                                                        @DateTimeOffset.FromUnixTimeMilliseconds(trace.TimestampUs / 1000L).LocalDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+                                                    </span>
+                                                    <span style="font-size: 0.7rem; color: var(--text-muted);">
+                                                        imp @trace.BaseImportance.ToString("F1", CultureInfo.InvariantCulture)
+                                                    </span>
+                                                </div>
+                                                <button type="button"
+                                                        class="gs-btn-export"
+                                                        data-testid="forget-trace-btn"
+                                                        @onclick="() => ForgetTrace(trace.Id)">
+                                                    Forget
+                                                </button>
+                                            </div>
+                                            <div style="font-size: 0.78rem; color: var(--text-primary); white-space: pre-wrap; word-break: break-word;">@trace.Content</div>
+                                            @if (trace.Entities.Count > 0)
+                                            {
+                                                <div style="font-size: 0.69rem; color: var(--text-muted);">
+                                                    Entities: @string.Join(", ", trace.Entities)
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
+                    else
+                    {
+                        var searchResult = string.IsNullOrWhiteSpace(_sessionQuery)
+                            ? null
+                            : StudioState.MemoryService.SearchPastSessions(StudioState.Sessions, _sessionQuery);
+                        <div class="gs-settings-section gs-settings-stack">
+                            <div>
+                                <div class="gs-settings-section-title">Past Session Search</div>
+                                <div class="gs-settings-section-desc">BM25 + recency search across saved <code>.glacier/studio/sessions/*.json</code> conversations. Click a match to switch threads.</div>
+                            </div>
+
+                            <input class="gs-input"
+                                   data-testid="past-sessions-search-input"
+                                   aria-label="Search past sessions"
+                                   placeholder="Search past threads, facts, or tool outputs..."
+                                   @bind="_sessionQuery"
+                                   @bind:event="oninput" />
+
+                            @if (string.IsNullOrWhiteSpace(_sessionQuery))
+                            {
+                                <div class="gs-memory-list">
+                                    @foreach (var s in StudioState.Sessions.Take(12))
+                                    {
+                                        <button type="button"
+                                                class="gs-setting-card gs-session-hit-card"
+                                                data-testid="past-session-hit"
+                                                @onclick="() => SwitchToSessionAsync(s.Id)">
+                                            <div class="d-flex align-items-center justify-content-between gap-2 w-100">
+                                                <span style="font-weight: 600; font-size: 0.8rem; color: var(--text-primary);">@s.Title</span>
+                                                <span style="font-size: 0.7rem; color: var(--text-muted);">@s.UpdatedAt.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture) · @s.Messages.Count msgs</span>
+                                            </div>
+                                        </button>
+                                    }
+                                </div>
+                            }
+                            else if (searchResult == null || searchResult.Hits.Count == 0)
+                            {
+                                <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
+                                    No matching past sessions for "@_sessionQuery".
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="gs-memory-list">
+                                    @foreach (var hit in searchResult.Hits)
+                                    {
+                                        <button type="button"
+                                                class="gs-setting-card gs-session-hit-card"
+                                                data-testid="past-session-hit"
+                                                @onclick="() => SwitchToSessionAsync(hit.SessionId)">
+                                            <div class="d-flex align-items-center justify-content-between gap-2 w-100">
+                                                <span style="font-weight: 600; font-size: 0.8rem; color: var(--text-primary);">@hit.Title</span>
+                                                <span style="font-size: 0.7rem; color: var(--text-muted);">score @hit.Score.ToString("F2", CultureInfo.InvariantCulture) · @hit.UpdatedAt.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture)</span>
+                                            </div>
+                                            <div style="font-size: 0.75rem; color: var(--text-secondary); text-align: left; word-break: break-word;">@hit.MatchedSnippet</div>
+                                        </button>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            </div>
+
+            <div class="gs-modal-footer">
+                <button type="button" class="gs-btn-export" @onclick="Close" style="padding: 6px 16px; font-size: 0.78rem;">Done</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+    [Parameter] public EventCallback OnWorkspaceSwitched { get; set; }
+    [Parameter] public EventCallback<string> OnInsertComposerText { get; set; }
+
+    private bool _wasOpen;
+    private string _loadedWorkspace = "";
+    private bool _viewingSkills;
+    private string _userDraft = "";
+    private string _workspaceDraft = "";
+    private string _userStatus = "";
+    private bool _userStatusIsError;
+    private string _workspaceStatus = "";
+    private bool _workspaceStatusIsError;
+    private string _traceFilter = "";
+    private string _sessionQuery = "";
+
+    protected override void OnParametersSet()
+    {
+        if (StudioState.IsMemoryModalOpen && (!_wasOpen || !string.Equals(_loadedWorkspace, StudioState.ActiveWorkspaceRoot, StringComparison.OrdinalIgnoreCase)))
+        {
+            _wasOpen = true;
+            _loadedWorkspace = StudioState.ActiveWorkspaceRoot;
+            _viewingSkills = false;
+            LoadCuratedDrafts();
+        }
+        else if (!StudioState.IsMemoryModalOpen)
+        {
+            _wasOpen = false;
+        }
+    }
+
+    private void LoadCuratedDrafts()
+    {
+        _userStatus = "";
+        _workspaceStatus = "";
+        _userStatusIsError = false;
+        _workspaceStatusIsError = false;
+
+        _userDraft = StudioState.MemoryService.TryReadUserMemory(out string userText, out _) ? userText : "";
+        _workspaceDraft = StudioState.MemoryService.TryReadWorkspaceMemory(out string wsText, out _) ? wsText : "";
+    }
+
+    private void SelectTab(string tab)
+    {
+        _viewingSkills = false;
+        StudioState.ActiveMemoryModalTab = tab;
+    }
+
+    private void SelectSkillsTab()
+    {
+        _viewingSkills = true;
+    }
+
+    private void SaveUserMemory()
+    {
+        if (StudioState.MemoryService.TryWriteUserMemory(_userDraft, out bool redacted, out string error))
+        {
+            _userStatusIsError = false;
+            _userStatus = redacted
+                ? "Saved USER.md (potential secrets redacted)."
+                : "Saved USER.md.";
+        }
+        else
+        {
+            _userStatusIsError = true;
+            _userStatus = error;
+        }
+    }
+
+    private void SaveWorkspaceMemory()
+    {
+        if (StudioState.MemoryService.TryWriteWorkspaceMemory(_workspaceDraft, out bool redacted, out string error))
+        {
+            _workspaceStatusIsError = false;
+            _workspaceStatus = redacted
+                ? "Saved MEMORY.md (potential secrets redacted)."
+                : "Saved MEMORY.md.";
+        }
+        else
+        {
+            _workspaceStatusIsError = true;
+            _workspaceStatus = error;
+        }
+    }
+
+    private void ForgetTrace(string traceId)
+    {
+        StudioState.MemoryService.ForgetTrace(traceId);
+        StudioState.NotifyStateChanged();
+    }
+
+    private void ClearTraces()
+    {
+        StudioState.MemoryService.ClearWorkspaceTraces();
+        StudioState.NotifyStateChanged();
+    }
+
+    private async Task SwitchToSessionAsync(string sessionId)
+    {
+        StudioState.SwitchSession(sessionId);
+        await OnWorkspaceSwitched.InvokeAsync();
+        Close();
+    }
+
+    private async Task InsertSkillPromptAsync(string skillName)
+    {
+        await OnInsertComposerText.InvokeAsync($"/skill:{skillName} ");
+        Close();
+    }
+
+    private static int EstimateTokens(string text) => string.IsNullOrEmpty(text) ? 0 : (int)Math.Ceiling(text.Length / 4.0);
+
+    private void Close() => StudioState.CloseMemoryModal();
+
+    private void HandleKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+        {
+            Close();
+        }
+    }
+}

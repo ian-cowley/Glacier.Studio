@@ -14,9 +14,11 @@
 @inject IJSRuntime JS
 @implements IDisposable
 
-<PageTitle>Glacier Agent Studio (Antigravity 2) - Pure .NET 10</PageTitle>
+<PageTitle>Glacier Studio</PageTitle>
 
-<div class="gs-container" data-ui-zoom="@StudioState.UiZoomPercent" data-theme="@StudioState.Theme">
+<div class="gs-container @(StudioState.IsRightPanelOpen ? "has-right-panel" : "minimal-focus") @(StudioState.IsCompactHudMode ? "compact-hud" : "")"
+     data-ui-zoom="@StudioState.UiZoomPercent"
+     data-theme="@StudioState.Theme">
     <StudioSidebar StateTick="@_stateTick"
                    IsCollapsed="@_isSidebarCollapsed"
                    OnToggleCollapse="() => _isSidebarCollapsed = !_isSidebarCollapsed"
@@ -26,39 +28,49 @@
     <ChatPanel @ref="_chatPanel"
                StateTick="@_stateTick"
                IsSidebarCollapsed="@_isSidebarCollapsed"
-               IsRightPanelVisible="@_isRightPanelVisible"
+               IsRightPanelVisible="@StudioState.IsRightPanelOpen"
                ActiveTurnElapsedText="@GetActiveTurnElapsedText()"
                OnToggleSidebar="() => _isSidebarCollapsed = !_isSidebarCollapsed"
-               OnToggleRightPanel="() => _isRightPanelVisible = !_isRightPanelVisible"
+               OnToggleRightPanel="() => StudioState.ToggleRightPanel()"
                OnOpenCommandPalette="() => _isCommandPaletteOpen = true"
                OnOpenSettings="OpenSettingsModal"
                OnOpenRightTab="OpenRightDrawerTab"
+               OnWorkspaceSwitched="SyncWorkspaceServicesToActiveRoot"
                OnSendPrompt="SendMessageAsync"
                OnQuickCommand="ExecuteQuickActionAsync"
                OnCancelExecution="CancelExecution"
                OnRegenerateTurn="RegenerateTurnAsync"
                OnEditAndReplay="EditAndReplayAsync" />
 
-    @if (_isRightPanelVisible)
+    @if (StudioState.IsRightPanelOpen)
     {
         <RightInspectorDrawer StateTick="@_stateTick"
                               Devices="@_cachedDevices"
                               OptimalDevice="@_cachedOptimalDevice"
                               TotalRamGb="@_cachedTotalRamGb"
                               OnRefreshHardware="RefreshHardwareTelemetryAsync"
-                              OnOpenSettings="OpenSettingsModal" />
+                              OnOpenSettings="OpenSettingsModal"
+                              OnClose="() => StudioState.CloseRightPanel()"
+                              OnCancelExecution="CancelExecution" />
     }
 
     <SettingsModal StateTick="@_stateTick"
                    Devices="@_cachedDevices"
                    OnMcpReloaded="HandleMcpReloaded" />
 
+    <MemoryModal StateTick="@_stateTick"
+                 OnWorkspaceSwitched="SyncWorkspaceServicesToActiveRoot"
+                 OnInsertComposerText="InsertComposerText" />
+
+    <RoutinesModal StateTick="@_stateTick" />
+
     <CommandPaletteModal IsOpen="@_isCommandPaletteOpen"
                          OnClose="() => _isCommandPaletteOpen = false"
                          OnOpenSettings="OpenSettingsModal"
                          OnOpenRightTab="OpenRightDrawerTab"
-                         OnToggleRightPanel="() => _isRightPanelVisible = !_isRightPanelVisible"
+                         OnToggleRightPanel="() => StudioState.ToggleRightPanel()"
                          OnToggleSidebar="() => _isSidebarCollapsed = !_isSidebarCollapsed"
+                         OnToggleCompactHud="ToggleCompactHud"
                          OnNewThread="() => StudioState.CreateNewSession()" />
 </div>
 
@@ -68,7 +80,6 @@
 
     private ChatPanel? _chatPanel;
     private bool _isSidebarCollapsed;
-    private bool _isRightPanelVisible = true;
     private bool _isCommandPaletteOpen;
     private long _stateTick;
     private volatile bool _disposed;
@@ -82,9 +93,17 @@
     private int _lastAppliedZoom = -1;
     private string _lastAppliedTheme = "";
     private int _lastAppliedFontSize = -1;
+    private string _lastAppliedAccent = "";
+    private bool _lastCompactHud;
 
     protected override void OnInitialized()
     {
+        _lastCompactHud = StudioState.IsCompactHudMode;
+        if (_lastCompactHud)
+        {
+            _isSidebarCollapsed = true;
+        }
+
         StudioState.HasUiApprovalSubscriber = true;
         StudioState.OnStateChanged += HandleStateChanged;
         ConsoleService.OnLogAdded += HandleStateChanged;
@@ -94,7 +113,7 @@
         _liveTurnTimer = new System.Timers.Timer(100);
         _liveTurnTimer.Elapsed += (_, _) =>
         {
-            if (!_disposed && StudioState.IsExecutingTurn)
+            if (!_disposed && (StudioState.IsExecutingTurn || StudioState.IsTeamDispatchActive))
             {
                 InvokeAsync(StateHasChanged);
             }
@@ -112,6 +131,23 @@
             _ = RefreshHardwareTelemetryAsync();
         }
         _ = GraphService.InitializeEmbeddingsAsync();
+
+        if (StudioState.StrixTeamEnabled)
+        {
+            _ = RefreshStrixTeamBackgroundAsync();
+        }
+    }
+
+    private async Task RefreshStrixTeamBackgroundAsync()
+    {
+        try
+        {
+            await StudioState.RefreshStrixTeamAsync(probe: false);
+        }
+        catch
+        {
+            // Silent non-blocking background status check on startup
+        }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -136,13 +172,21 @@
             catch { }
         }
 
-        if (_lastAppliedTheme != StudioState.Theme || _lastAppliedFontSize != StudioState.FontSizePx)
+        if (_lastAppliedTheme != StudioState.Theme ||
+            _lastAppliedFontSize != StudioState.FontSizePx ||
+            _lastAppliedAccent != StudioState.AccentPreset)
         {
             _lastAppliedTheme = StudioState.Theme;
             _lastAppliedFontSize = StudioState.FontSizePx;
+            _lastAppliedAccent = StudioState.AccentPreset;
+            var accentPayload = new
+            {
+                dark = StudioThemeService.GetCssVariables(StudioState.AccentPreset, isLightTheme: false),
+                light = StudioThemeService.GetCssVariables(StudioState.AccentPreset, isLightTheme: true)
+            };
             try
             {
-                await JS.InvokeVoidAsync("glacierStudio.applyAppearance", StudioState.Theme, StudioState.FontSizePx);
+                await JS.InvokeVoidAsync("glacierStudio.applyAppearance", StudioState.Theme, StudioState.FontSizePx, accentPayload);
             }
             catch { }
         }
@@ -160,7 +204,10 @@
                 OpenSettingsModal("general");
                 break;
             case "toggle-right-panel":
-                _isRightPanelVisible = !_isRightPanelVisible;
+                StudioState.ToggleRightPanel();
+                break;
+            case "toggle-compact-hud":
+                ToggleCompactHud();
                 break;
             case "new-thread":
                 StudioState.CreateNewSession();
@@ -169,6 +216,14 @@
                 if (_isCommandPaletteOpen)
                 {
                     _isCommandPaletteOpen = false;
+                }
+                else if (StudioState.IsMemoryModalOpen)
+                {
+                    StudioState.CloseMemoryModal();
+                }
+                else if (StudioState.IsRoutinesModalOpen)
+                {
+                    StudioState.CloseRoutinesModal();
                 }
                 else if (StudioState.IsSettingsModalOpen)
                 {
@@ -202,7 +257,7 @@
             _cachedDevices = devices;
             _cachedOptimalDevice = optimal;
             _cachedTotalRamGb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
-            if (StudioState.ActiveRightTab == "telemetry" || StudioState.IsSettingsModalOpen)
+            if ((StudioState.IsRightPanelOpen && StudioState.ActiveRightTab == "telemetry") || StudioState.IsSettingsModalOpen)
             {
                 await InvokeAsync(StateHasChanged);
             }
@@ -216,8 +271,30 @@
     private void HandleStateChanged()
     {
         if (_disposed) return;
+        bool nowHud = StudioState.IsCompactHudMode;
+        if (nowHud && !_lastCompactHud)
+        {
+            _isSidebarCollapsed = true;
+        }
+        _lastCompactHud = nowHud;
         Interlocked.Increment(ref _stateTick);
         InvokeAsync(StateHasChanged);
+    }
+
+    private void ToggleCompactHud()
+    {
+        bool next = !StudioState.IsCompactHudMode;
+        StudioState.IsCompactHudMode = next;
+        if (next)
+        {
+            _isSidebarCollapsed = true;
+        }
+        _lastCompactHud = next;
+    }
+
+    private void InsertComposerText(string text)
+    {
+        _chatPanel?.SetComposerInput(text);
     }
 
     private void OpenSettingsModal(string tab)
@@ -227,9 +304,7 @@
 
     private void OpenRightDrawerTab(string tabName)
     {
-        _isRightPanelVisible = true;
-        StudioState.ActiveRightTab = tabName;
-        StudioState.NotifyStateChanged();
+        StudioState.OpenRightPanel(tabName);
     }
 
     private void HandleMcpReloaded()
@@ -244,6 +319,8 @@
         ConsoleService.SetWorkingDirectory(root);
         DocPreviewService.SetWorkspaceRoot(root);
         GraphService.SetWorkspaceRoot(root);
+        StudioState.DiffService.InvalidateWorkspaceIndex(root);
+        _chatPanel?.RefreshSlashCommands();
         _ = GraphService.IndexWorkspaceSemanticAsync();
     }
 

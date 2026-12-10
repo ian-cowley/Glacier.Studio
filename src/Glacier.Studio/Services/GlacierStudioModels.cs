@@ -65,6 +65,26 @@ public sealed class RemoteNodeProfile
     public bool IsEnabled { get; set; } = true;
 }
 
+public sealed class StrixTeamConfig
+{
+    public bool StrixTeamEnabled { get; set; } = true;
+    public string StrixTeamEndpoint { get; set; } = "http://192.168.1.200:8085";
+    public string StrixNeuraleseMode { get; set; } = "shorthand";
+    public string StrixSynthesizer { get; set; } = "fastest";
+    public int StrixHedgeMs { get; set; } = 0;
+    public bool AllowAutonomousTeamDispatch { get; set; } = true;
+}
+
+public sealed class StrixTeamTaskInput
+{
+    public string Id { get; set; } = "";
+    public string Prompt { get; set; } = "";
+    public string? SystemPrompt { get; set; }
+    public string Member { get; set; } = "auto";
+    public int? MaxTokens { get; set; }
+    public float? Temperature { get; set; }
+}
+
 public sealed class PendingToolApproval
 {
     public string RequestId { get; set; } = Guid.NewGuid().ToString("N")[..12];
@@ -202,7 +222,7 @@ public class ChatMessage
     public int PromptTokens { get; set; }
     public int CompletionTokens { get; set; }
     public string? ExecutionPlan { get; set; }
-    public bool IsPlanExpanded { get; set; } = true;
+    public bool IsPlanExpanded { get; set; } = false;
     public double? DurationSeconds { get; set; }
     public double? TokensPerSecond { get; set; }
 }
@@ -214,8 +234,9 @@ public class AgentToolCallRecord
     public string ArgumentsJson { get; set; } = "{}";
     public string? ResultOutput { get; set; }
     public bool IsSuccess { get; set; } = true;
+    public bool IsPending { get; set; } = false;
     public TimeSpan Duration { get; set; }
-    public bool IsExpanded { get; set; } = true;
+    public bool IsExpanded { get; set; } = false;
 }
 
 public class ConsoleLogEntry

@@ -1,5 +1,7 @@
+@using System.IO
 @using System.Text.RegularExpressions
 @using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
 @inject GlacierDocTreePreviewService DocPreviewService
 @inject IJSRuntime JS
 
@@ -11,36 +13,64 @@
             <span>~@DocPreviewService.ActiveDocument.EstimatedTokens tokens</span>
         </div>
     </div>
-    <div class="d-flex align-items-center gap-2 flex-shrink-0">
+    <div class="d-flex align-items-center gap-1 flex-shrink-0">
+        <button type="button"
+                class="gs-toggle-btn @(IsDocTreeVisible ? "active" : "")"
+                data-testid="doc-tree-toggle"
+                @onclick="ToggleTree"
+                title="Browse Workspace Files">
+            Tree
+        </button>
         <button type="button"
                 class="gs-toggle-btn @(IsDocOutlineVisible ? "active" : "")"
-                @onclick="() => IsDocOutlineVisible = !IsDocOutlineVisible"
+                @onclick="ToggleOutline"
                 title="Toggle Document Outline">
             Outline
         </button>
         <div class="gs-view-toggle">
             <button type="button"
-                    class="gs-toggle-btn @(IsDocFormattedView ? "active" : "")"
-                    @onclick="() => IsDocFormattedView = true"
+                    class="gs-toggle-btn @(_viewMode == DocViewMode.Preview ? "active" : "")"
+                    @onclick="() => SetViewMode(DocViewMode.Preview)"
                     title="Formatted Preview">Preview</button>
             <button type="button"
-                    class="gs-toggle-btn @(!IsDocFormattedView ? "active" : "")"
-                    @onclick="() => IsDocFormattedView = false"
-                    title="Raw Markdown">Raw</button>
+                    class="gs-toggle-btn @(_viewMode == DocViewMode.Raw ? "active" : "")"
+                    @onclick="() => SetViewMode(DocViewMode.Raw)"
+                    title="Raw Source">Raw</button>
+            <button type="button"
+                    class="gs-toggle-btn @(_viewMode == DocViewMode.Diff ? "active" : "")"
+                    data-testid="doc-diff-toggle"
+                    @onclick="() => SetViewMode(DocViewMode.Diff)"
+                    title="Session Unified Diff">Diff</button>
         </div>
-
-        <select class="gs-select" style="width: 130px;" @onchange="OnWorkspaceFilePickedAsync" aria-label="Open workspace file">
-            <option value="">Open file...</option>
-            @foreach (var file in DocPreviewService.GetWorkspaceAvailableFiles())
-            {
-                <option value="@file">@file</option>
-            }
-        </select>
     </div>
 </div>
 
 <div class="gs-doc-layout">
-    @if (IsDocOutlineVisible)
+    @if (IsDocTreeVisible)
+    {
+        var treeRoot = BuildTreeNodes();
+        <div class="gs-doc-tree" data-testid="doc-file-tree" aria-label="Workspace Files">
+            <div class="gs-tree-search-row">
+                <input class="gs-tree-filter"
+                       data-testid="doc-tree-filter"
+                       aria-label="Filter workspace files"
+                       placeholder="Filter files..."
+                       @bind="_treeFilter"
+                       @bind:event="oninput" />
+            </div>
+            <div class="gs-tree-items">
+                @if (treeRoot.Folders.Count == 0 && treeRoot.Files.Count == 0)
+                {
+                    <div class="gs-tree-empty">No matching files</div>
+                }
+                else
+                {
+                    @RenderTreeFolderChildren(treeRoot, depth: 0)
+                }
+            </div>
+        </div>
+    }
+    else if (IsDocOutlineVisible)
     {
         <div class="gs-doc-outline">
             <div class="gs-outline-header">
@@ -66,20 +96,89 @@
     }
 
     <div class="gs-doc-viewer-container" id="docViewerContainer">
-        @if (IsDocFormattedView)
+        @if (_viewMode == DocViewMode.Preview)
         {
             <div class="gs-doc-viewer formatted">
                 @((MarkupString)ResolveFormattedHtmlWithWorkspaceImages(DocPreviewService.ActiveDocument.FormattedHtml))
             </div>
         }
-        else
+        else if (_viewMode == DocViewMode.Raw)
         {
             <pre class="gs-doc-viewer raw"><code>@DocPreviewService.ActiveDocument.RawContent</code></pre>
+        }
+        else
+        {
+            @if (TryBuildActiveDiff(out var diff) && diff != null)
+            {
+                <div class="gs-doc-viewer diff" data-testid="doc-diff-viewer">
+                    @if (!diff.HasChanges)
+                    {
+                        <div class="gs-diff-empty">No changes compared to session baseline.</div>
+                    }
+                    else
+                    {
+                        <div class="gs-diff-stats">
+                            <span class="gs-diff-stat-add">+@diff.AddedCount</span>
+                            <span class="gs-diff-stat-del">-@diff.RemovedCount</span>
+                            @if (diff.IsNewFile)
+                            {
+                                <span class="gs-slash-category-tag">New File</span>
+                            }
+                            @if (diff.IsTruncated)
+                            {
+                                <span class="gs-slash-category-tag">Truncated</span>
+                            }
+                        </div>
+                        <div class="gs-diff-lines">
+                            @foreach (var line in diff.Lines)
+                            {
+                                string kindCls = line.Kind switch
+                                {
+                                    DiffLineKind.Added => "add",
+                                    DiffLineKind.Removed => "del",
+                                    DiffLineKind.Hunk => "hunk",
+                                    DiffLineKind.Header => "header",
+                                    _ => "context"
+                                };
+                                <div class="gs-diff-line @kindCls">
+                                    <span class="gs-diff-ln">@(line.OldLineNumber?.ToString() ?? "")</span>
+                                    <span class="gs-diff-ln">@(line.NewLineNumber?.ToString() ?? "")</span>
+                                    <span class="gs-diff-text">@line.Text</span>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else
+            {
+                <div class="gs-doc-viewer diff" data-testid="doc-diff-viewer">
+                    <div class="gs-diff-empty">
+                        No session edits recorded for this file yet. Changes made by <code>write_file</code> or <code>delete_file</code> appear here.
+                    </div>
+                </div>
+            }
         }
     </div>
 </div>
 
 @code {
+    private enum DocViewMode { Preview, Raw, Diff }
+
+    private sealed class TreeFolderNode
+    {
+        public string Name { get; }
+        public string FullRelPath { get; }
+        public Dictionary<string, TreeFolderNode> Folders { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> Files { get; } = new();
+
+        public TreeFolderNode(string name, string fullRelPath)
+        {
+            Name = name;
+            FullRelPath = fullRelPath;
+        }
+    }
+
     private static readonly Regex ImgTagRegex = new(
         @"<img\s+([^>]*?)src=""([^""]+)""([^>]*)/?>",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -87,17 +186,198 @@
         @"alt=""([^""]*)""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private bool IsDocFormattedView { get; set; } = true;
-    private bool IsDocOutlineVisible { get; set; } = true;
-    private int SelectedOutlineLine { get; set; } = 1;
+    [Parameter] public long StateTick { get; set; }
 
-    private async Task OnWorkspaceFilePickedAsync(ChangeEventArgs e)
+    private DocViewMode _viewMode = DocViewMode.Preview;
+    private bool IsDocOutlineVisible { get; set; } = true;
+    private bool IsDocTreeVisible { get; set; }
+    private int SelectedOutlineLine { get; set; } = 1;
+    private string _treeFilter = "";
+    private string _lastDocumentPath = "";
+    private readonly HashSet<string> _expandedFolders = new(StringComparer.OrdinalIgnoreCase);
+
+    protected override void OnParametersSet()
     {
-        string? picked = e.Value?.ToString();
-        if (!string.IsNullOrWhiteSpace(picked))
+        string currentPath = DocPreviewService.ActiveDocument.FilePath ?? "";
+        if (!string.Equals(_lastDocumentPath, currentPath, StringComparison.OrdinalIgnoreCase))
         {
-            await DocPreviewService.LoadFileAsync(picked);
+            _lastDocumentPath = currentPath;
+            string ext = Path.GetExtension(currentPath);
+            bool isMarkdown = string.IsNullOrEmpty(ext) ||
+                ext.Equals(".md", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".markdown", StringComparison.OrdinalIgnoreCase);
+            _viewMode = isMarkdown ? DocViewMode.Preview : DocViewMode.Raw;
         }
+    }
+
+    private void SetViewMode(DocViewMode mode)
+    {
+        _lastDocumentPath = DocPreviewService.ActiveDocument.FilePath ?? "";
+        _viewMode = mode;
+    }
+
+    private void ToggleTree()
+    {
+        IsDocTreeVisible = !IsDocTreeVisible;
+        if (IsDocTreeVisible)
+        {
+            IsDocOutlineVisible = false;
+        }
+    }
+
+    private void ToggleOutline()
+    {
+        IsDocOutlineVisible = !IsDocOutlineVisible;
+        if (IsDocOutlineVisible)
+        {
+            IsDocTreeVisible = false;
+        }
+    }
+
+    private void ToggleFolder(string folderRelPath)
+    {
+        if (!_expandedFolders.Add(folderRelPath))
+        {
+            _expandedFolders.Remove(folderRelPath);
+        }
+    }
+
+    private async Task OpenWorkspaceFileAsync(string relPath)
+    {
+        if (string.IsNullOrWhiteSpace(relPath)) return;
+        await DocPreviewService.LoadFileAsync(relPath);
+    }
+
+    private TreeFolderNode BuildTreeNodes()
+    {
+        var root = new TreeFolderNode("", "");
+        string q = _treeFilter.Trim();
+        var files = StudioState.DiffService.IndexWorkspaceFiles(StudioState.ActiveWorkspaceRoot);
+
+        foreach (string relPath in files)
+        {
+            if (!string.IsNullOrEmpty(q) && !relPath.Contains(q, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string[] parts = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) continue;
+
+            var cursor = root;
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                string dirName = parts[i];
+                string dirRel = string.IsNullOrEmpty(cursor.FullRelPath) ? dirName : $"{cursor.FullRelPath}/{dirName}";
+                if (!cursor.Folders.TryGetValue(dirName, out var next))
+                {
+                    next = new TreeFolderNode(dirName, dirRel);
+                    cursor.Folders[dirName] = next;
+                }
+                cursor = next;
+            }
+            cursor.Files.Add(relPath);
+        }
+
+        return root;
+    }
+
+    private RenderFragment RenderTreeFolderChildren(TreeFolderNode folder, int depth) => __builder =>
+    {
+        bool forceExpand = !string.IsNullOrWhiteSpace(_treeFilter);
+        int indentPx = 6 + depth * 12;
+
+        foreach (var sub in folder.Folders.Values.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            bool expanded = forceExpand || _expandedFolders.Contains(sub.FullRelPath);
+            <button type="button"
+                    class="gs-tree-folder-btn"
+                    style="padding-left: @(indentPx)px;"
+                    @onclick="() => ToggleFolder(sub.FullRelPath)"
+                    title="@sub.FullRelPath">
+                <span class="gs-step-chevron">@(expanded ? "▾" : "▸")</span>
+                <span class="text-truncate">@sub.Name</span>
+            </button>
+            @if (expanded)
+            {
+                @RenderTreeFolderChildren(sub, depth + 1)
+            }
+        }
+
+        foreach (string relPath in folder.Files.OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase))
+        {
+            string fileName = Path.GetFileName(relPath);
+            bool isActive = IsActiveDocument(relPath);
+            bool isModified = HasSessionBaseline(relPath);
+            <button type="button"
+                    class="gs-tree-file-btn @(isActive ? "active" : "")"
+                    data-testid="doc-tree-file"
+                    data-file-path="@relPath"
+                    style="padding-left: @(indentPx + 14)px;"
+                    @onclick="() => OpenWorkspaceFileAsync(relPath)"
+                    title="@relPath">
+                <span class="text-truncate">@fileName</span>
+                @if (isModified)
+                {
+                    <span class="gs-touched-mod-badge" title="Modified in session">M</span>
+                }
+            </button>
+        }
+    };
+
+    private bool IsActiveDocument(string relPath)
+    {
+        string active = DocPreviewService.ActiveDocument.FilePath ?? "";
+        if (string.IsNullOrEmpty(active)) return false;
+        if (string.Equals(active.Replace('\\', '/'), relPath, StringComparison.OrdinalIgnoreCase))
+            return true;
+        try
+        {
+            string fullCandidate = Path.GetFullPath(Path.Combine(StudioState.ActiveWorkspaceRoot, relPath));
+            return string.Equals(Path.GetFullPath(active), fullCandidate, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool HasSessionBaseline(string relPath)
+    {
+        if (StudioState.DiffService.HasBaseline(relPath)) return true;
+        try
+        {
+            string full = Path.GetFullPath(Path.Combine(StudioState.ActiveWorkspaceRoot, relPath));
+            return StudioState.DiffService.HasBaseline(full);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryBuildActiveDiff(out UnifiedDiffResult? result)
+    {
+        result = null;
+        string activePath = DocPreviewService.ActiveDocument.FilePath ?? "";
+        if (string.IsNullOrWhiteSpace(activePath)) return false;
+
+        string relPath = activePath.Replace('\\', '/');
+        try
+        {
+            if (Path.IsPathFullyQualified(activePath) && !string.IsNullOrWhiteSpace(StudioState.ActiveWorkspaceRoot))
+            {
+                relPath = Path.GetRelativePath(Path.GetFullPath(StudioState.ActiveWorkspaceRoot), Path.GetFullPath(activePath)).Replace('\\', '/');
+            }
+        }
+        catch { }
+
+        if (StudioState.DiffService.TryGetBaseline(activePath, out string? beforeText) ||
+            StudioState.DiffService.TryGetBaseline(relPath, out beforeText))
+        {
+            result = StudioDiffService.BuildUnifiedDiff(relPath, beforeText, DocPreviewService.ActiveDocument.RawContent);
+            return true;
+        }
+
+        return false;
     }
 
     private async Task NavigateToHeadingAsync(int lineNumber)

@@ -1,0 +1,218 @@
+@using System.Globalization
+@using Glacier.Studio.Services
+@inject GlacierStudioState StudioState
+@inject GlacierAgentEngine AgentEngine
+
+@if (StudioState.IsRoutinesModalOpen)
+{
+    var routines = StudioState.RoutinesService.List(StudioState.ActiveWorkspaceRoot);
+
+    <div class="gs-modal-backdrop" @onclick="Close" role="presentation">
+        <div class="gs-modal-card gs-routines-modal-card"
+             data-testid="routines-modal"
+             role="dialog"
+             aria-modal="true"
+             aria-label="Routines and Schedules"
+             @onclick:stopPropagation="true"
+             @onkeydown="HandleKeyDown">
+            <div class="gs-modal-header">
+                <div class="d-flex align-items-center gap-2">
+                    <span aria-hidden="true">⏱</span>
+                    <span class="gs-modal-title">Routines &amp; Schedules</span>
+                </div>
+                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Routines Modal" title="Close (Esc)">✕</button>
+            </div>
+
+            <div class="gs-modal-body" style="flex-direction: column;">
+                <div class="gs-modal-content gs-settings-stack">
+                    <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+                        <div class="d-flex align-items-center justify-content-between">
+                            <div>
+                                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Add Routine</div>
+                                <div style="font-size: 0.73rem; color: var(--text-muted);">Stored per-user in <code>~/.glacier/studio/routines.json</code>. Scheduled agent runs execute read-only.</div>
+                            </div>
+                        </div>
+
+                        <div class="gs-routine-form-row">
+                            <input class="gs-input"
+                                   data-testid="routine-schedule-input"
+                                   style="width: 170px; flex-shrink: 0;"
+                                   aria-label="Routine schedule"
+                                   placeholder="every 5m, daily 09:00, 30s"
+                                   @bind="_scheduleInput"
+                                   @bind:event="oninput" />
+                            <input class="gs-input"
+                                   data-testid="routine-prompt-input"
+                                   style="flex: 1;"
+                                   aria-label="Routine command or prompt"
+                                   placeholder="/status or prompt instruction..."
+                                   @bind="_instructionInput"
+                                   @bind:event="oninput" />
+                            <button type="button"
+                                    class="gs-btn-send"
+                                    data-testid="routine-add-btn"
+                                    @onclick="AddRoutine">
+                                Add
+                            </button>
+                        </div>
+
+                        @if (!string.IsNullOrEmpty(_formError))
+                        {
+                            <div class="gs-memory-status err" role="alert">@_formError</div>
+                        }
+                    </div>
+
+                    @if (routines.Count == 0)
+                    {
+                        <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
+                            No routines configured for this workspace. Add one above or use <code>/schedule every 15m /status</code>.
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="gs-memory-list">
+                            @foreach (var routine in routines)
+                            {
+                                bool isRunningHere = routine.IsRunning || string.Equals(_runningRoutineId, routine.Id, StringComparison.Ordinal);
+                                <div class="gs-setting-card gs-settings-stack" style="gap: 6px;" data-testid="routine-row" data-routine-id="@routine.Id">
+                                    <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                                        <div class="d-flex align-items-center gap-2" style="min-width: 0;">
+                                            <span class="gs-status-dot @(isRunningHere ? "starting" : routine.IsEnabled ? "online" : "offline")"></span>
+                                            <code style="font-weight: 600;">@routine.ScheduleExpression</code>
+                                            <span class="gs-slash-category-tag">@routine.ScheduleKind</span>
+                                            <span class="gs-slash-category-tag">@routine.LastStatus</span>
+                                        </div>
+                                        <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                                            <button type="button"
+                                                    class="gs-btn-export"
+                                                    data-testid="routine-run-btn"
+                                                    disabled="@isRunningHere"
+                                                    @onclick="() => RunNowAsync(routine.Id)">
+                                                @(isRunningHere ? "Running…" : "Run Now")
+                                            </button>
+                                            <button type="button"
+                                                    class="gs-btn-export"
+                                                    data-testid="routine-toggle-btn"
+                                                    @onclick="() => ToggleEnabled(routine)">
+                                                @(routine.IsEnabled ? "Pause" : "Resume")
+                                            </button>
+                                            <button type="button"
+                                                    class="gs-btn-deny"
+                                                    data-testid="routine-delete-btn"
+                                                    style="padding: 4px 8px; font-size: 0.72rem;"
+                                                    @onclick="() => DeleteRoutine(routine.Id)">
+                                                Delete
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div style="font-size: 0.79rem; color: var(--text-primary); font-family: 'JetBrains Mono', Consolas, monospace; word-break: break-word;">
+                                        @routine.Instruction
+                                    </div>
+
+                                    <div class="d-flex align-items-center gap-3 flex-wrap" style="font-size: 0.7rem; color: var(--text-muted);">
+                                        <span>Runs: @routine.RunCount</span>
+                                        @if (routine.NextRunUtc is { } nextRun && routine.IsEnabled)
+                                        {
+                                            <span>Next: @nextRun.ToLocalTime().ToString("MMM dd HH:mm:ss", CultureInfo.InvariantCulture)</span>
+                                        }
+                                        @if (routine.LastRunUtc is { } lastRun)
+                                        {
+                                            <span>Last: @lastRun.ToLocalTime().ToString("MMM dd HH:mm:ss", CultureInfo.InvariantCulture)</span>
+                                        }
+                                    </div>
+
+                                    @if (!string.IsNullOrWhiteSpace(routine.LastError))
+                                    {
+                                        <div class="gs-memory-status err">@routine.LastError</div>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            </div>
+
+            <div class="gs-modal-footer">
+                <button type="button" class="gs-btn-export" @onclick="Close" style="padding: 6px 16px; font-size: 0.78rem;">Done</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public long StateTick { get; set; }
+
+    private string _scheduleInput = "every 15m";
+    private string _instructionInput = "";
+    private string _formError = "";
+    private string? _runningRoutineId;
+
+    private void AddRoutine()
+    {
+        _formError = "";
+        string combined = $"{_scheduleInput?.Trim()} {_instructionInput?.Trim()}".Trim();
+        if (!StudioRoutinesService.TryParseScheduleAndInstruction(combined, out var parsed, out string instruction, out string parseError))
+        {
+            _formError = parseError;
+            return;
+        }
+
+        if (!StudioRoutinesService.ValidateInstruction(instruction, out string valError))
+        {
+            _formError = valError;
+            return;
+        }
+
+        StudioState.RoutinesService.Add(StudioState.ActiveWorkspaceRoot, StudioState.ActiveSession.Id, parsed, instruction);
+        _instructionInput = "";
+        StudioState.NotifyStateChanged();
+    }
+
+    private async Task RunNowAsync(string routineId)
+    {
+        _runningRoutineId = routineId;
+        StateHasChanged();
+        try
+        {
+            await AgentEngine.RunRoutineNowAsync(routineId, isManualRunNow: true);
+        }
+        finally
+        {
+            if (string.Equals(_runningRoutineId, routineId, StringComparison.Ordinal))
+            {
+                _runningRoutineId = null;
+            }
+            StateHasChanged();
+        }
+    }
+
+    private void ToggleEnabled(RoutineDefinition routine)
+    {
+        if (routine.IsEnabled)
+        {
+            StudioState.RoutinesService.Pause(routine.Id);
+        }
+        else
+        {
+            StudioState.RoutinesService.Resume(routine.Id);
+        }
+        StudioState.NotifyStateChanged();
+    }
+
+    private void DeleteRoutine(string routineId)
+    {
+        StudioState.RoutinesService.Delete(routineId);
+        StudioState.NotifyStateChanged();
+    }
+
+    private void Close() => StudioState.CloseRoutinesModal();
+
+    private void HandleKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+        {
+            Close();
+        }
+    }
+}

@@ -3,7 +3,7 @@
 @using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
 @inject GlacierConsoleService ConsoleService
-@inject GlacierRuntimeLauncherService RuntimeLauncher
+@inject IGlacierFolderPicker FolderPicker
 @inject IJSRuntime JS
 
 <main class="gs-chat-panel">
@@ -14,73 +14,158 @@
                 <button type="button"
                         class="gs-header-icon-btn"
                         @onclick="OnToggleSidebar"
-                        title="Show Sidebar (Ctrl+B)"
+                        title="Show Sidebar"
                         aria-label="Show Sidebar">
                     ▸
                 </button>
             }
+
+            <div class="gs-header-workspace">
+                <button type="button"
+                        class="gs-workspace-pill gs-workspace-btn"
+                        data-testid="workspace-folder-btn"
+                        @onclick="ToggleOrPickWorkspaceAsync"
+                        title="@ConsoleService.CurrentWorkingDirectory (click to switch project folder)">
+                    <span class="gs-workspace-folder-icon" aria-hidden="true">⌂</span>
+                    <span class="text-truncate">@GetFolderLabel(StudioState.ActiveWorkspaceRoot)</span>
+                    <span class="gs-workspace-caret" aria-hidden="true">▾</span>
+                </button>
+                <button type="button"
+                        class="gs-project-add-btn"
+                        @onclick="BrowseOrToggleProjectInputAsync"
+                        aria-label="Select workspace folder"
+                        title="Open project folder">+</button>
+            </div>
+
+            <span class="gs-header-sep" aria-hidden="true">/</span>
             <span class="gs-chat-header-title" title="@StudioState.ActiveSession.Title">@StudioState.ActiveSession.Title</span>
-            <span class="gs-status-badge @StudioState.ExecutionStatus.ToString().ToLowerInvariant()">
-                @StudioState.StatusText
-            </span>
+
+            @if (StudioState.IsExecutingTurn || StudioState.ExecutionStatus == AgentExecutionStatus.Error)
+            {
+                <span class="gs-status-badge @StudioState.ExecutionStatus.ToString().ToLowerInvariant()">
+                    @StudioState.StatusText
+                </span>
+            }
+        </div>
+
+        <div class="gs-chat-header-right">
+            @if (StudioState.StrixTeamEnabled)
+            {
+                <button type="button"
+                        class="gs-strix-pill @GetStrixPillStateClass()"
+                        data-testid="strix-team-pill"
+                        @onclick='() => OnOpenRightTab.InvokeAsync("agents")'
+                        aria-label="Open Strix Team Agents panel"
+                        title="@GetStrixPillTitle()">
+                    <span class="gs-status-dot @GetStrixDotClass()"></span>
+                    <span>@GetStrixPillLabel()</span>
+                </button>
+            }
+
             <button type="button"
-                    class="gs-header-model-pill"
-                    @onclick='() => OnOpenSettings.InvokeAsync("models")'
-                    title="Active model: @StudioState.GetModelDisplayName() (click to configure)">
-                <span class="gs-status-dot @StudioUiHelpers.GetActiveProviderDotClass(StudioState, RuntimeLauncher)"></span>
-                <span class="text-truncate">@StudioState.GetModelDisplayName()</span>
+                    class="gs-inspector-toggle-btn @(IsRightPanelVisible ? "active" : "")"
+                    data-testid="inspector-toggle-btn"
+                    aria-expanded="@IsRightPanelVisible.ToString().ToLowerInvariant()"
+                    aria-label="@(IsRightPanelVisible ? "Hide Inspector Panel" : "Show Inspector Panel")"
+                    title="@(IsRightPanelVisible ? "Hide Inspector (Ctrl+B)" : "Open Inspector: Agents, Files, Output (Ctrl+B)")"
+                    @onclick="OnToggleRightPanel">
+                <span class="gs-inspector-icon" aria-hidden="true">◫</span>
+                <span class="gs-inspector-label">Inspector</span>
+                @if (!IsRightPanelVisible && HasInspectorActivity())
+                {
+                    <span class="gs-activity-dot" aria-hidden="true"></span>
+                }
             </button>
         </div>
 
-        <div class="d-flex align-items-center gap-1 flex-shrink-0">
-            <button type="button"
-                    class="gs-header-icon-btn"
-                    @onclick="OnOpenCommandPalette"
-                    aria-label="Command Palette"
-                    title="Command Palette (Ctrl+K)">
-                <span class="gs-kbd-hint" style="border:none; background:transparent; padding:0; color:inherit;">Ctrl+K</span>
-            </button>
-            <button type="button" class="gs-btn-export" style="padding: 4px 8px;" @onclick='() => ExportSession("md")' title="Export thread to Markdown (.md)">
-                Export .md
-            </button>
-            <button type="button" class="gs-btn-export" style="padding: 4px 8px;" @onclick='() => ExportSession("json")' title="Export thread to JSON (.json)">
-                Export .json
-            </button>
-            <button type="button"
-                    class="gs-btn-export"
-                    style="padding: 4px 8px;"
-                    @onclick="OnToggleRightPanel"
-                    title="@(IsRightPanelVisible ? "Hide Inspector Panel" : "Show Inspector Panel")">
-                @(IsRightPanelVisible ? "Hide Panel" : "Show Panel")
-            </button>
-        </div>
+        @if (_showWorkspaceSwitcher || ShowAddProjectInput)
+        {
+            <div class="gs-workspace-popover gs-header-workspace-popover" role="dialog" aria-label="Switch Project Folder">
+                <div class="gs-workspace-popover-header">
+                    <span>Current Project</span>
+                    <button type="button"
+                            class="gs-search-clear-btn"
+                            @onclick="CloseWorkspaceSwitcher"
+                            aria-label="Close workspace switcher"
+                            title="Close">✕</button>
+                </div>
+
+                @if (StudioState.Projects.Count > 1)
+                {
+                    <div class="gs-projects-list">
+                        @foreach (var proj in StudioState.Projects)
+                        {
+                            bool isActiveProj = string.Equals(proj, StudioState.ActiveWorkspaceRoot, StringComparison.OrdinalIgnoreCase);
+                            string projName = GetFolderLabel(proj);
+                            <div class="gs-project-item @(isActiveProj ? "active" : "")"
+                                 role="button"
+                                 tabindex="0"
+                                 @onclick="() => SwitchWorkspaceProject(proj)"
+                                 @onkeydown="(e) => HandleProjectKeyDown(e, proj)"
+                                 title="@proj">
+                                <span class="gs-status-dot @(isActiveProj ? "online" : "idle")"></span>
+                                <span class="gs-project-name">@projName</span>
+                                @if (!isActiveProj)
+                                {
+                                    <button type="button"
+                                            class="gs-session-delete"
+                                            @onclick:stopPropagation="true"
+                                            @onclick="() => RemoveWorkspaceProject(proj)"
+                                            aria-label="Remove workspace @projName"
+                                            title="Remove workspace">✕</button>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (ShowAddProjectInput)
+                {
+                    <div class="gs-project-input-row">
+                        <input class="gs-project-path-input"
+                               placeholder="C:\path\to\project"
+                               aria-label="Workspace directory path"
+                               @bind="NewProjectPath"
+                               @bind:event="oninput"
+                               @onkeydown="HandleNewProjectKeyDown" />
+                        <button type="button" class="gs-project-confirm-btn" @onclick="AddAndSwitchProject" title="Open folder">Go</button>
+                    </div>
+                    @if (!string.IsNullOrEmpty(ProjectSwitchError))
+                    {
+                        <div class="gs-project-error" role="alert">@ProjectSwitchError</div>
+                    }
+                }
+                else
+                {
+                    <button type="button"
+                            class="gs-workspace-open-btn"
+                            @onclick="BrowseOrToggleProjectInputAsync">
+                        + Open Folder...
+                    </button>
+                }
+            </div>
+        }
     </header>
 
-    @if (!string.IsNullOrEmpty(_exportNotification))
-    {
-        <div class="gs-export-banner" role="status">
-            <span>@_exportNotification</span>
-            <button type="button" class="gs-banner-close" @onclick='() => _exportNotification = ""' aria-label="Dismiss notification">✕</button>
-        </div>
-    }
-
     <div class="gs-chat-messages" id="messagesContainer">
-        @{
-            var displayTurns = StudioUiHelpers.GetGroupedDisplayTurns(StudioState.ActiveSession.Messages, StudioState);
-        }
-        @for (int tIdx = 0; tIdx < displayTurns.Count; tIdx++)
-        {
-            var turn = displayTurns[tIdx];
-            bool isLastTurn = tIdx == displayTurns.Count - 1;
-            <MessageTurnCard Turn="turn"
-                             IsLastTurn="isLastTurn"
-                             CopiedMessageId="@_copiedMessageId"
-                             ActiveTurnElapsedText="@ActiveTurnElapsedText"
-                             OnReusePrompt="HandleReusePrompt"
-                             OnCopyText="HandleCopyAsync"
-                             OnRegenerateTurn="OnRegenerateTurn"
-                             OnEditAndReplay="OnEditAndReplay" />
-        }
+        <div class="gs-chat-column">
+            @{
+                var displayTurns = StudioUiHelpers.GetGroupedDisplayTurns(StudioState.ActiveSession.Messages, StudioState);
+            }
+            @for (int tIdx = 0; tIdx < displayTurns.Count; tIdx++)
+            {
+                var turn = displayTurns[tIdx];
+                bool isLastTurn = tIdx == displayTurns.Count - 1;
+                <MessageTurnCard Turn="turn"
+                                 IsLastTurn="isLastTurn"
+                                 CopiedMessageId="@_copiedMessageId"
+                                 ActiveTurnElapsedText="@ActiveTurnElapsedText"
+                                 OnReusePrompt="HandleReusePrompt"
+                                 OnCopyText="HandleCopyAsync"
+                                 OnRegenerateTurn="OnRegenerateTurn"
+                                 OnEditAndReplay="OnEditAndReplay" />
+            }
+        </div>
     </div>
 
     <ToolApprovalBanner StateTick="@StateTick" />
@@ -104,6 +189,7 @@
     [Parameter] public EventCallback OnOpenCommandPalette { get; set; }
     [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
     [Parameter] public EventCallback<string> OnOpenRightTab { get; set; }
+    [Parameter] public EventCallback OnWorkspaceSwitched { get; set; }
     [Parameter] public EventCallback<string> OnSendPrompt { get; set; }
     [Parameter] public EventCallback<string> OnQuickCommand { get; set; }
     [Parameter] public EventCallback OnCancelExecution { get; set; }
@@ -111,11 +197,115 @@
     [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
 
     private ChatComposer? _composer;
-    private string _exportNotification = "";
     private string? _copiedMessageId;
     private int _lastMessageCount;
+    private bool _showWorkspaceSwitcher;
+    private bool ShowAddProjectInput { get; set; }
+    private string NewProjectPath { get; set; } = "";
+    private string ProjectSwitchError { get; set; } = "";
+
+    private static string GetFolderLabel(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "Workspace";
+        string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string name = Path.GetFileName(trimmed);
+        return string.IsNullOrEmpty(name) ? path : name;
+    }
+
+    private void CloseWorkspaceSwitcher()
+    {
+        _showWorkspaceSwitcher = false;
+        ShowAddProjectInput = false;
+        ProjectSwitchError = "";
+    }
+
+    private async Task ToggleOrPickWorkspaceAsync()
+    {
+        if (StudioState.Projects.Count > 1)
+        {
+            _showWorkspaceSwitcher = !_showWorkspaceSwitcher;
+            if (!_showWorkspaceSwitcher)
+            {
+                ShowAddProjectInput = false;
+                ProjectSwitchError = "";
+            }
+            return;
+        }
+
+        await BrowseOrToggleProjectInputAsync();
+    }
+
+    private async Task BrowseOrToggleProjectInputAsync()
+    {
+        if (FolderPicker.HasNativePicker)
+        {
+            string? selected = await FolderPicker.PickFolderAsync(StudioState.ActiveWorkspaceRoot);
+            if (!string.IsNullOrWhiteSpace(selected) && StudioState.SwitchProject(selected))
+            {
+                await OnWorkspaceSwitched.InvokeAsync();
+                CloseWorkspaceSwitcher();
+            }
+            return;
+        }
+
+        ShowAddProjectInput = !ShowAddProjectInput;
+        _showWorkspaceSwitcher = ShowAddProjectInput || StudioState.Projects.Count > 1;
+        ProjectSwitchError = "";
+        if (ShowAddProjectInput && string.IsNullOrWhiteSpace(NewProjectPath))
+        {
+            NewProjectPath = StudioState.ActiveWorkspaceRoot;
+        }
+    }
+
+    private async Task AddAndSwitchProject()
+    {
+        ProjectSwitchError = "";
+        if (!StudioState.SwitchProject(NewProjectPath))
+        {
+            ProjectSwitchError = "Directory not found.";
+            return;
+        }
+        await OnWorkspaceSwitched.InvokeAsync();
+        CloseWorkspaceSwitcher();
+    }
+
+    private async Task HandleNewProjectKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await AddAndSwitchProject();
+        }
+        else if (e.Key == "Escape")
+        {
+            CloseWorkspaceSwitcher();
+        }
+    }
+
+    private async Task SwitchWorkspaceProject(string projectPath)
+    {
+        if (StudioState.SwitchProject(projectPath))
+        {
+            await OnWorkspaceSwitched.InvokeAsync();
+            CloseWorkspaceSwitcher();
+        }
+    }
+
+    private void HandleProjectKeyDown(KeyboardEventArgs e, string projectPath)
+    {
+        if (e.Key == "Enter" || e.Key == " ")
+        {
+            _ = SwitchWorkspaceProject(projectPath);
+        }
+    }
+
+    private void RemoveWorkspaceProject(string projectPath)
+    {
+        StudioState.RemoveProject(projectPath);
+    }
 
     public void RefreshSlashCommands() => _composer?.RefreshSlashCommands();
+
+    public void SetComposerInput(string text) => _composer?.SetInput(text);
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -140,30 +330,57 @@
         _composer?.SetInput(content);
     }
 
-    private void ExportSession(string format)
+    private bool HasInspectorActivity() =>
+        StudioState.IsTeamDispatchActive ||
+        StudioState.IsExecutingTurn ||
+        StudioState.TouchedFiles.Count > 0 ||
+        ConsoleService.Logs.Count > 0;
+
+    private string GetStrixDotClass()
     {
-        try
+        if (StudioState.IsTeamDispatchActive || StudioState.IsProbingTeam)
+            return "starting";
+        if (StudioState.TotalTeamNodeCount > 0)
         {
-            string path = StudioState.ExportActiveSessionToDisk(format);
-            ConsoleService.AddLog("SYSTEM", $"Exported active session to: {path}");
-            _exportNotification = $"Session exported successfully to '{Path.GetFileName(path)}'";
-            _ = AutoClearExportBannerAsync(_exportNotification);
+            if (StudioState.OnlineTeamNodeCount == StudioState.TotalTeamNodeCount)
+                return "online";
+            if (StudioState.OnlineTeamNodeCount > 0)
+                return "starting";
         }
-        catch (Exception ex)
-        {
-            ConsoleService.AddLog("SYSTEM", $"Export failed: {ex.Message}", isError: true);
-            _exportNotification = $"Export failed: {ex.Message}";
-        }
+        return "offline";
     }
 
-    private async Task AutoClearExportBannerAsync(string message)
+    private string GetStrixPillStateClass()
     {
-        await Task.Delay(5000);
-        if (_exportNotification == message)
+        if (StudioState.IsTeamDispatchActive) return "dispatching";
+        if (StudioState.OnlineTeamNodeCount > 0) return "online";
+        return "idle";
+    }
+
+    private string GetStrixPillLabel()
+    {
+        if (StudioState.IsTeamDispatchActive)
+            return StudioState.TotalTeamNodeCount > 0
+                ? $"{StudioState.OnlineTeamNodeCount}/{StudioState.TotalTeamNodeCount} Running"
+                : "Running";
+
+        if (StudioState.TotalTeamNodeCount > 0)
         {
-            _exportNotification = "";
-            await InvokeAsync(StateHasChanged);
+            string pq = StudioState.HasPostQuantumTransport ? " PQ" : "";
+            return $"{StudioState.OnlineTeamNodeCount}/{StudioState.TotalTeamNodeCount}{pq}";
         }
+
+        return StudioState.IsProbingTeam ? "Probing…" : "Team";
+    }
+
+    private string GetStrixPillTitle()
+    {
+        if (StudioState.TotalTeamNodeCount > 0)
+        {
+            string pq = StudioState.HasPostQuantumTransport ? " · X25519+ML-KEM-768 PQ" : "";
+            return $"Strix Team: {StudioState.OnlineTeamNodeCount}/{StudioState.TotalTeamNodeCount} nodes online{pq} (click to open Agents)";
+        }
+        return "Strix Team Agents (click to inspect & probe)";
     }
 
     private async Task HandleCopyAsync((string Text, string Id) args)

@@ -1,3 +1,4 @@
+@using System.Text.Json
 @using Glacier.Studio.Services
 @using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
@@ -61,45 +62,76 @@ else
 
     <div class="gs-message-card assistant">
         <div class="gs-message-content-wrapper">
-            @foreach (var msg in Turn.Messages)
+            @foreach (var block in BuildRenderBlocks())
             {
-                var (cleanContent, thoughtContent) = StudioUiHelpers.ExtractThinking(msg, StudioState.ExecutionStatus);
-
-                @if (!string.IsNullOrEmpty(msg.ExecutionPlan))
+                @if (block.Kind == RenderBlockKind.StepGroup && block.Steps != null)
                 {
-                    <div class="gs-plan-card">
-                        <div class="gs-plan-header"
-                             role="button"
-                             tabindex="0"
-                             aria-expanded="@msg.IsPlanExpanded"
-                             @onclick="() => msg.IsPlanExpanded = !msg.IsPlanExpanded"
-                             @onkeydown="(e) => HandlePlanKeyDown(e, msg)">
-                            <div class="d-flex align-items-center gap-2">
-                                <span class="gs-step-chevron">@(msg.IsPlanExpanded ? "▾" : "▸")</span>
-                                <span class="gs-plan-title">Execution Plan</span>
-                                <span class="gs-plan-pill">Clavier Policy</span>
-                            </div>
-                            <span class="gs-plan-toggle">@(msg.IsPlanExpanded ? "Hide" : "View")</span>
-                        </div>
-                        @if (msg.IsPlanExpanded)
+                    @if (block.Steps.Count == 1)
+                    {
+                        var single = block.Steps[0];
+                        @if (single.Kind == StepItemKind.Plan)
                         {
-                            <div class="gs-plan-body">
-                                @((MarkupString)GlacierMarkdownRenderer.Render(msg.ExecutionPlan))
-                            </div>
+                            @RenderPlanCard(single.Message)
                         }
-                    </div>
+                        else if (single.Tool != null)
+                        {
+                            @RenderToolCard(single.Tool)
+                        }
+                    }
+                    else
+                    {
+                        bool groupExpanded = IsStepGroupExpanded(block.Key);
+                        string summaryText = BuildStepGroupSummary(block.Steps);
+                        double totalMs = GetStepGroupTotalMs(block.Steps);
+                        <div class="gs-steps-group" data-testid="steps-group">
+                            <div class="gs-steps-group-header"
+                                 data-testid="steps-group-header"
+                                 role="button"
+                                 tabindex="0"
+                                 aria-expanded="@groupExpanded"
+                                 @onclick="() => ToggleStepGroup(block.Key)"
+                                 @onkeydown="(e) => HandleStepGroupKeyDown(e, block.Key)">
+                                <div class="d-flex align-items-center gap-2" style="min-width: 0; overflow: hidden;">
+                                    <span class="gs-step-chevron">@(groupExpanded ? "▾" : "▸")</span>
+                                    <span class="gs-tool-status-dot success"></span>
+                                    <span class="gs-steps-group-count">@block.Steps.Count steps</span>
+                                    <span class="gs-steps-group-summary" title="@summaryText">@summaryText</span>
+                                    @if (totalMs > 0)
+                                    {
+                                        <span class="gs-tool-duration">@totalMs.ToString("F0") ms</span>
+                                    }
+                                </div>
+                                <span class="gs-tool-toggle">@(groupExpanded ? "Hide" : "Steps")</span>
+                            </div>
+                            @if (groupExpanded)
+                            {
+                                <div class="gs-steps-group-body" data-testid="steps-group-body">
+                                    @foreach (var step in block.Steps)
+                                    {
+                                        @if (step.Kind == StepItemKind.Plan)
+                                        {
+                                            @RenderPlanCard(step.Message)
+                                        }
+                                        else if (step.Tool != null)
+                                        {
+                                            @RenderToolCard(step.Tool)
+                                        }
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
                 }
-
-                @if (!string.IsNullOrEmpty(thoughtContent))
+                else if (block.Kind == RenderBlockKind.Thought && block.Message != null && !string.IsNullOrEmpty(block.Text))
                 {
-                    bool isExpanded = IsThinkingExpanded(msg);
+                    bool isExpanded = IsThinkingExpanded(block.Message);
                     <div class="gs-thinking-card">
                         <div class="gs-thinking-header"
                              role="button"
                              tabindex="0"
                              aria-expanded="@isExpanded"
-                             @onclick="() => ToggleThinking(msg)"
-                             @onkeydown="(e) => HandleThinkingKeyDown(e, msg)">
+                             @onclick="() => ToggleThinking(block.Message)"
+                             @onkeydown="(e) => HandleThinkingKeyDown(e, block.Message)">
                             <span class="gs-step-chevron">@(isExpanded ? "▾" : "▸")</span>
                             <span>Thought process</span>
                             <span class="gs-thinking-toggle-btn">
@@ -108,51 +140,18 @@ else
                         </div>
                         @if (isExpanded)
                         {
-                            <div class="gs-thinking-body">@((MarkupString)GlacierMarkdownRenderer.Render(thoughtContent))</div>
+                            <div class="gs-thinking-body">@((MarkupString)GlacierMarkdownRenderer.Render(block.Text))</div>
                         }
                     </div>
                 }
-
-                @if (msg.ToolCalls.Count > 0)
+                else if (block.Kind == RenderBlockKind.StandaloneTool && block.StandaloneTool != null)
                 {
-                    @foreach (var tool in msg.ToolCalls)
-                    {
-                        bool toolExpanded = IsToolExpanded(tool);
-                        <div class="gs-tool-call-card @(tool.IsSuccess ? "success" : "failed")">
-                            <div class="gs-tool-call-header"
-                                 role="button"
-                                 tabindex="0"
-                                 aria-expanded="@toolExpanded"
-                                 @onclick="() => ToggleTool(tool)"
-                                 @onkeydown="(e) => HandleToolKeyDown(e, tool)">
-                                <div class="d-flex align-items-center gap-2">
-                                    <span class="gs-step-chevron">@(toolExpanded ? "▾" : "▸")</span>
-                                    <span class="gs-tool-status-dot @(tool.IsSuccess ? "success" : "failed")"></span>
-                                    <span class="gs-tool-call-badge">@tool.ToolName</span>
-                                    <span class="gs-tool-duration">@tool.Duration.TotalMilliseconds.ToString("F0") ms</span>
-                                </div>
-                                <span class="gs-tool-toggle">@(toolExpanded ? "Hide" : "Output")</span>
-                            </div>
-                            @if (toolExpanded)
-                            {
-                                <div class="gs-tool-call-details">
-                                    <div class="gs-tool-section-label">Arguments</div>
-                                    <pre class="gs-tool-call-args"><code>@tool.ArgumentsJson</code></pre>
-                                    @if (!string.IsNullOrEmpty(tool.ResultOutput))
-                                    {
-                                        <div class="gs-tool-section-label">Output</div>
-                                        <pre class="gs-tool-call-result"><code>@tool.ResultOutput</code></pre>
-                                    }
-                                </div>
-                            }
-                        </div>
-                    }
+                    @RenderToolCard(block.StandaloneTool)
                 }
-
-                @if (!string.IsNullOrEmpty(cleanContent))
+                else if (block.Kind == RenderBlockKind.Content && !string.IsNullOrEmpty(block.Text))
                 {
                     <div class="gs-message-bubble">
-                        @((MarkupString)GlacierMarkdownRenderer.Render(cleanContent))
+                        @((MarkupString)GlacierMarkdownRenderer.Render(block.Text))
                     </div>
                 }
             }
@@ -215,8 +214,233 @@ else
 
     private readonly HashSet<string> _toggledThinkingIds = new();
     private readonly Dictionary<string, bool> _toolExpandedOverrides = new();
+    private readonly Dictionary<string, bool> _stepGroupExpandedOverrides = new();
     private bool _isEditing;
     private string _editDraft = "";
+
+    private enum StepItemKind { Plan, Tool }
+    private readonly record struct CollapsibleStepItem(StepItemKind Kind, ChatMessage Message, AgentToolCallRecord? Tool);
+    private enum RenderBlockKind { StepGroup, Thought, StandaloneTool, Content }
+    private sealed record TurnRenderBlock(
+        RenderBlockKind Kind,
+        string Key,
+        List<CollapsibleStepItem>? Steps = null,
+        ChatMessage? Message = null,
+        string? Text = null,
+        AgentToolCallRecord? StandaloneTool = null);
+
+    private List<TurnRenderBlock> BuildRenderBlocks()
+    {
+        var blocks = new List<TurnRenderBlock>();
+        List<CollapsibleStepItem>? activeGroup = null;
+        string turnKey = Turn.Messages[0].Id;
+        int groupIndex = 0;
+
+        void FlushGroup()
+        {
+            if (activeGroup is { Count: > 0 })
+            {
+                blocks.Add(new TurnRenderBlock(
+                    RenderBlockKind.StepGroup,
+                    $"{turnKey}:grp:{groupIndex++}",
+                    Steps: activeGroup));
+                activeGroup = null;
+            }
+        }
+
+        foreach (var msg in Turn.Messages)
+        {
+            var (cleanContent, thoughtContent) = StudioUiHelpers.ExtractThinking(msg, StudioState.ExecutionStatus);
+
+            if (!string.IsNullOrEmpty(msg.ExecutionPlan))
+            {
+                activeGroup ??= new List<CollapsibleStepItem>();
+                activeGroup.Add(new CollapsibleStepItem(StepItemKind.Plan, msg, null));
+            }
+
+            if (!string.IsNullOrEmpty(thoughtContent))
+            {
+                FlushGroup();
+                blocks.Add(new TurnRenderBlock(
+                    RenderBlockKind.Thought,
+                    $"{msg.Id}:thought",
+                    Message: msg,
+                    Text: thoughtContent));
+            }
+
+            foreach (var tool in msg.ToolCalls)
+            {
+                if (!tool.IsPending && tool.IsSuccess)
+                {
+                    activeGroup ??= new List<CollapsibleStepItem>();
+                    activeGroup.Add(new CollapsibleStepItem(StepItemKind.Tool, msg, tool));
+                }
+                else
+                {
+                    FlushGroup();
+                    blocks.Add(new TurnRenderBlock(
+                        RenderBlockKind.StandaloneTool,
+                        $"{tool.Id}:standalone",
+                        StandaloneTool: tool));
+                }
+            }
+
+            if (!string.IsNullOrEmpty(cleanContent))
+            {
+                FlushGroup();
+                blocks.Add(new TurnRenderBlock(
+                    RenderBlockKind.Content,
+                    $"{msg.Id}:content",
+                    Text: cleanContent));
+            }
+        }
+
+        FlushGroup();
+        return blocks;
+    }
+
+    private bool IsStepGroupExpanded(string key)
+    {
+        if (_stepGroupExpandedOverrides.TryGetValue(key, out bool explicitVal))
+        {
+            return explicitVal;
+        }
+        return StudioState.AutoExpandToolCards;
+    }
+
+    private void ToggleStepGroup(string key)
+    {
+        _stepGroupExpandedOverrides[key] = !IsStepGroupExpanded(key);
+    }
+
+    private void HandleStepGroupKeyDown(KeyboardEventArgs e, string key)
+    {
+        if (IsActivateKey(e))
+        {
+            ToggleStepGroup(key);
+        }
+    }
+
+    private static string BuildStepGroupSummary(List<CollapsibleStepItem> steps)
+    {
+        int planCount = 0;
+        var toolCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var toolOrder = new List<string>();
+
+        foreach (var step in steps)
+        {
+            if (step.Kind == StepItemKind.Plan)
+            {
+                planCount++;
+            }
+            else if (step.Tool != null)
+            {
+                string name = string.IsNullOrWhiteSpace(step.Tool.ToolName) ? "tool" : step.Tool.ToolName;
+                if (!toolCounts.TryGetValue(name, out int existing))
+                {
+                    toolOrder.Add(name);
+                }
+                toolCounts[name] = existing + 1;
+            }
+        }
+
+        var parts = new List<string>();
+        if (planCount > 0)
+        {
+            parts.Add(planCount == 1 ? "Plan" : $"{planCount} Plans");
+        }
+        foreach (string name in toolOrder)
+        {
+            parts.Add($"{toolCounts[name]} {name}");
+        }
+
+        if (parts.Count <= 3)
+        {
+            return string.Join(" · ", parts);
+        }
+
+        int remaining = parts.Count - 3;
+        return $"{string.Join(" · ", parts.Take(3))} · +{remaining} more";
+    }
+
+    private static double GetStepGroupTotalMs(List<CollapsibleStepItem> steps)
+    {
+        double total = 0;
+        foreach (var step in steps)
+        {
+            if (step.Tool != null)
+            {
+                total += step.Tool.Duration.TotalMilliseconds;
+            }
+        }
+        return total;
+    }
+
+    private RenderFragment RenderPlanCard(ChatMessage msg) => __builder =>
+    {
+        <div class="gs-plan-card">
+            <div class="gs-plan-header"
+                 role="button"
+                 tabindex="0"
+                 aria-expanded="@msg.IsPlanExpanded"
+                 @onclick="() => msg.IsPlanExpanded = !msg.IsPlanExpanded"
+                 @onkeydown="(e) => HandlePlanKeyDown(e, msg)">
+                <div class="d-flex align-items-center gap-2">
+                    <span class="gs-step-chevron">@(msg.IsPlanExpanded ? "▾" : "▸")</span>
+                    <span class="gs-plan-title">Execution Plan</span>
+                    <span class="gs-plan-pill">Clavier Policy</span>
+                </div>
+                <span class="gs-plan-toggle">@(msg.IsPlanExpanded ? "Hide" : "View")</span>
+            </div>
+            @if (msg.IsPlanExpanded)
+            {
+                <div class="gs-plan-body">
+                    @((MarkupString)GlacierMarkdownRenderer.Render(msg.ExecutionPlan!))
+                </div>
+            }
+        </div>
+    };
+
+    private RenderFragment RenderToolCard(AgentToolCallRecord tool) => __builder =>
+    {
+        bool toolExpanded = IsToolExpanded(tool);
+        string statusClass = tool.IsPending ? "pending" : (tool.IsSuccess ? "success" : "failed");
+        <div class="gs-tool-call-card @statusClass">
+            <div class="gs-tool-call-header"
+                 role="button"
+                 tabindex="0"
+                 aria-expanded="@toolExpanded"
+                 @onclick="() => ToggleTool(tool)"
+                 @onkeydown="(e) => HandleToolKeyDown(e, tool)">
+                <div class="d-flex align-items-center gap-2" style="min-width: 0; overflow: hidden;">
+                    <span class="gs-step-chevron">@(toolExpanded ? "▾" : "▸")</span>
+                    <span class="gs-tool-status-dot @statusClass"></span>
+                    <span class="gs-tool-call-badge">@tool.ToolName</span>
+                    @{
+                        string argPreview = GetToolSummaryArg(tool);
+                    }
+                    @if (!string.IsNullOrEmpty(argPreview))
+                    {
+                        <span class="gs-tool-arg-preview" title="@argPreview">@argPreview</span>
+                    }
+                    <span class="gs-tool-duration">@(tool.IsPending ? "running…" : $"{tool.Duration.TotalMilliseconds:F0} ms")</span>
+                </div>
+                <span class="gs-tool-toggle">@(toolExpanded ? "Hide" : (tool.IsPending ? "Pending" : "Output"))</span>
+            </div>
+            @if (toolExpanded)
+            {
+                <div class="gs-tool-call-details">
+                    <div class="gs-tool-section-label">Arguments</div>
+                    <pre class="gs-tool-call-args"><code>@tool.ArgumentsJson</code></pre>
+                    @if (!string.IsNullOrEmpty(tool.ResultOutput))
+                    {
+                        <div class="gs-tool-section-label">Output</div>
+                        <pre class="gs-tool-call-result"><code>@tool.ResultOutput</code></pre>
+                    }
+                </div>
+            }
+        </div>
+    };
 
     private void ToggleThinking(ChatMessage msg)
     {
@@ -243,7 +467,30 @@ else
         {
             return explicitVal;
         }
-        return StudioState.AutoExpandToolCards || tool.IsExpanded;
+        return StudioState.AutoExpandToolCards || tool.IsExpanded || (!tool.IsPending && !tool.IsSuccess);
+    }
+
+    private static string GetToolSummaryArg(AgentToolCallRecord tool)
+    {
+        if (string.IsNullOrWhiteSpace(tool.ArgumentsJson) || tool.ArgumentsJson == "{}")
+            return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(tool.ArgumentsJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return "";
+            foreach (string key in new[] { "path", "command", "query", "url", "entity", "pattern" })
+            {
+                if (doc.RootElement.TryGetProperty(key, out var val) && val.ValueKind == JsonValueKind.String)
+                {
+                    string s = (val.GetString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(s))
+                        return s.Length > 42 ? s[..39] + "…" : s;
+                }
+            }
+        }
+        catch { }
+        return "";
     }
 
     private void ToggleTool(AgentToolCallRecord tool)

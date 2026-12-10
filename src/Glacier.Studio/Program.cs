@@ -76,13 +76,28 @@ public class Program
             {
                 client.Timeout = TimeSpan.FromMinutes(10);
             });
+            appBuilder.Services.AddHttpClient("StrixTeam", client =>
+            {
+                client.Timeout = TimeSpan.FromMinutes(5);
+            });
 
             // Glacier Studio Production Services
             appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
             appBuilder.Services.AddSingleton<IGlacierFolderPicker>(sp => sp.GetRequiredService<GlacierFolderPickerService>());
             appBuilder.Services.AddSingleton<GlacierConsoleService>();
             appBuilder.Services.AddSingleton<GlacierMcpManager>();
-            appBuilder.Services.AddSingleton<GlacierStudioState>();
+            appBuilder.Services.AddSingleton<StudioDiffService>();
+            appBuilder.Services.AddSingleton<StudioRoutinesService>();
+            appBuilder.Services.AddSingleton<StudioMemoryService>();
+            appBuilder.Services.AddSingleton<StudioSkillsService>();
+            appBuilder.Services.AddSingleton<GlacierStudioState>(sp =>
+                new GlacierStudioState(
+                    workspaceRoot: null,
+                    strixHttpClient: sp.GetRequiredService<IHttpClientFactory>().CreateClient("StrixTeam"),
+                    memoryService: sp.GetRequiredService<StudioMemoryService>(),
+                    skillsService: sp.GetRequiredService<StudioSkillsService>(),
+                    routinesService: sp.GetRequiredService<StudioRoutinesService>(),
+                    diffService: sp.GetRequiredService<StudioDiffService>()));
             appBuilder.Services.AddSingleton<GlacierDocTreePreviewService>();
             appBuilder.Services.AddSingleton<GlacierWorkspaceGraphService>();
             appBuilder.Services.AddSingleton<GlacierRuntimeLauncherService>();

@@ -1,146 +1,204 @@
+@using System.Globalization
 @using System.Text.RegularExpressions
 @using Glacier.Studio.Services
 @using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
-@inject GlacierRuntimeLauncherService RuntimeLauncher
 @inject GlacierMcpManager McpManager
 
 <div class="gs-chat-input-bar">
-    <div class="gs-slash-menu-container">
-        @if (_isSlashMenuOpen && _filteredSlashCommands.Count > 0)
-        {
-            <div class="gs-slash-menu" id="slashMenuPopup" role="listbox" aria-label="Slash Commands">
-                @for (int i = 0; i < _filteredSlashCommands.Count; i++)
-                {
-                    var cmd = _filteredSlashCommands[i];
-                    int index = i;
-                    <div class="gs-slash-item @(index == _selectedSlashIndex ? "selected" : "")"
-                         role="option"
-                         aria-selected="@(index == _selectedSlashIndex)"
-                         @onclick="() => SelectSlashCommand(cmd)"
-                         @onmouseenter="() => _selectedSlashIndex = index">
-                        <span class="gs-slash-icon">
-                            @((MarkupString)StudioUiHelpers.GetSlashIconSvg(cmd.IconType))
-                        </span>
-                        <span class="gs-slash-name">@cmd.Command</span>
-                        <span class="gs-slash-desc">@cmd.Description</span>
-                        @if (!string.IsNullOrEmpty(cmd.Category))
-                        {
-                            <span class="gs-slash-category-tag">@cmd.Category</span>
-                        }
-                    </div>
-                }
-            </div>
-        }
-
-        <div class="gs-composer-box">
-            <textarea class="gs-textarea"
-                      placeholder="Ask Glacier Agent to inspect, search, edit, build, test... (type / for commands & tools)"
-                      aria-label="Message prompt"
-                      @bind="CurrentInput"
-                      @bind:event="oninput"
-                      @onkeydown="HandleKeyDownAsync"
-                      rows="2"></textarea>
-
-            <div class="gs-composer-footer">
-                <div class="d-flex align-items-center gap-2 flex-wrap">
-                    <div class="gs-composer-model-picker" title="Switch active model mid-conversation">
-                        <span class="gs-status-dot @StudioUiHelpers.GetActiveProviderDotClass(StudioState, RuntimeLauncher)"></span>
-                        <select class="gs-composer-model-select"
-                                value="@GetCurrentModelOptionValue()"
-                                @onchange="OnComposerModelChanged"
-                                aria-label="Active model provider"
-                                title="Switch active model mid-conversation">
-                            <optgroup label="Local Engines">
-                                <option value="LocalGlacierInference">💻 Glacier.Inference (:5055)</option>
-                                <option value="LocalGlacierDistributed">🏔️ Local Cluster (:8080)</option>
-                                <option value="LocalNpuSidecar">🧠 NPU Sidecar (FLM / Lemonade)</option>
-                                <option value="LocalOllama">🦙 Ollama (:11434)</option>
-                                <option value="LocalLMStudio">🧪 LM Studio (:1234)</option>
-                            </optgroup>
-                            @if (StudioState.RemoteNodes.Count > 0)
+    <div class="gs-chat-column">
+        <div class="gs-slash-menu-container">
+            @if (_isSlashMenuOpen && _filteredSlashCommands.Count > 0)
+            {
+                <div class="gs-slash-menu" id="slashMenuPopup" role="listbox" aria-label="Slash Commands">
+                    @for (int i = 0; i < _filteredSlashCommands.Count; i++)
+                    {
+                        var cmd = _filteredSlashCommands[i];
+                        int index = i;
+                        <div class="gs-slash-item @(index == _selectedSlashIndex ? "selected" : "")"
+                             role="option"
+                             aria-selected="@(index == _selectedSlashIndex)"
+                             @onclick="() => SelectSlashCommand(cmd)"
+                             @onmouseenter="() => _selectedSlashIndex = index">
+                            <span class="gs-slash-icon">
+                                @((MarkupString)StudioUiHelpers.GetSlashIconSvg(cmd.IconType))
+                            </span>
+                            <span class="gs-slash-name">@cmd.Command</span>
+                            <span class="gs-slash-desc">@cmd.Description</span>
+                            @if (!string.IsNullOrEmpty(cmd.Category))
                             {
-                                <optgroup label="Configured Remote Nodes">
-                                    @foreach (var node in StudioState.RemoteNodes.Where(n => n.IsEnabled))
-                                    {
-                                        <option value="@($"remote:{node.Id}")">⚡ @node.Name (@node.DefaultModel)</option>
-                                    }
-                                </optgroup>
+                                <span class="gs-slash-category-tag">@cmd.Category</span>
                             }
-                            <optgroup label="Cloud &amp; Custom">
-                                <option value="RemoteGemini">☁️ Gemini 2.5</option>
-                                <option value="RemoteOpenAI">☁️ OpenAI</option>
-                                <option value="LocalCustom">🌐 Custom Endpoint</option>
-                            </optgroup>
-                        </select>
-                    </div>
-
-                    <button type="button"
-                            class="gs-composer-util-btn"
-                            @onclick='() => OnOpenSettings.InvokeAsync("models")'
-                            aria-label="Model and Provider Settings"
-                            title="Advanced Model &amp; Endpoint Settings">
-                        ⚙
-                    </button>
-
-                    @if (StudioState.Provider == ModelServerProvider.LocalGlacierInference && RuntimeLauncher.InferenceState != RuntimeHealthState.Online)
-                    {
-                        <button type="button"
-                                class="gs-runtime-quick-btn"
-                                disabled="@(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting)"
-                                @onclick="() => RuntimeLauncher.StartInferenceServerAsync()"
-                                title="Launch local Glacier.Inference server on :@RuntimeLauncher.InferencePort">
-                            @(RuntimeLauncher.InferenceState == RuntimeHealthState.Starting ? $"Starting :{RuntimeLauncher.InferencePort}..." : $"▶ Start :{RuntimeLauncher.InferencePort}")
-                        </button>
-                    }
-                    else if (StudioState.Provider == ModelServerProvider.LocalGlacierDistributed && RuntimeLauncher.DistributedState != RuntimeHealthState.Online)
-                    {
-                        <button type="button"
-                                class="gs-runtime-quick-btn"
-                                disabled="@(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting)"
-                                @onclick="() => RuntimeLauncher.StartDistributedServerAsync()"
-                                title="Launch local Glacier.Cluster / Serve on :@RuntimeLauncher.DistributedHttpPort">
-                            @(RuntimeLauncher.DistributedState == RuntimeHealthState.Starting ? $"Starting :{RuntimeLauncher.DistributedHttpPort}..." : $"▶ Start :{RuntimeLauncher.DistributedHttpPort}")
-                        </button>
-                    }
-
-                    <button type="button"
-                            class="gs-composer-util-btn"
-                            @onclick='() => OnOpenRightTab.InvokeAsync("telemetry")'
-                            title="Open System Runtimes &amp; Health Cockpit">
-                        Runtimes
-                    </button>
-                    <button type="button"
-                            class="gs-composer-util-btn"
-                            @onclick='() => SetInput("/team ")'
-                            title="Run Coordinated Agent Team">
-                        🚀 Team
-                    </button>
-                    @if (StudioState.ActiveSession.Messages.Count > 1)
-                    {
-                        <button type="button"
-                                class="gs-composer-util-btn"
-                                @onclick='() => OnQuickCommand.InvokeAsync("/clear")'
-                                title="Clear current conversation">
-                            Clear thread
-                        </button>
+                        </div>
                     }
                 </div>
-
-                <div>
-                    @if (StudioState.IsExecutingTurn)
+            }
+            else if (_isMentionMenuOpen && _filteredMentionFiles.Count > 0)
+            {
+                <div class="gs-slash-menu gs-mention-menu"
+                     id="mentionMenuPopup"
+                     data-testid="mention-menu-popup"
+                     role="listbox"
+                     aria-label="Workspace File Mentions">
+                    @for (int i = 0; i < _filteredMentionFiles.Count; i++)
                     {
+                        string relPath = _filteredMentionFiles[i];
+                        int index = i;
+                        bool isTouched = StudioState.TouchedFiles.Any(t =>
+                            string.Equals(t.TrimStart('/'), relPath, StringComparison.OrdinalIgnoreCase));
+                        <div class="gs-slash-item @(index == _selectedMentionIndex ? "selected" : "")"
+                             data-testid="mention-item"
+                             role="option"
+                             aria-selected="@(index == _selectedMentionIndex)"
+                             @onclick="() => SelectMentionFile(relPath)"
+                             @onmouseenter="() => _selectedMentionIndex = index">
+                            <span class="gs-slash-name">@@@relPath</span>
+                            @if (isTouched)
+                            {
+                                <span class="gs-slash-category-tag" style="margin-left: auto;">Session</span>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (_isTargetPopoverOpen)
+            {
+                <div class="gs-target-popover"
+                     data-testid="composer-target-popover"
+                     role="dialog"
+                     aria-label="Switch Model or Target">
+                    <div class="gs-target-popover-header">
+                        <span>Model &amp; Execution Target</span>
                         <button type="button"
-                                class="gs-btn-stop"
-                                disabled="@StudioState.IsCancelling"
-                                @onclick="() => OnCancelExecution.InvokeAsync()">
-                            @(StudioState.IsCancelling ? "Stopping..." : "Stop")
+                                class="gs-search-clear-btn"
+                                @onclick="() => _isTargetPopoverOpen = false"
+                                aria-label="Close target switcher">✕</button>
+                    </div>
+
+                    <div class="gs-target-popover-list">
+                        @foreach (var p in QuickProviders)
+                        {
+                            bool isCurrent = StudioState.Provider == p.Provider;
+                            <button type="button"
+                                    class="gs-target-option @(isCurrent ? "active" : "")"
+                                    data-testid="target-provider-@p.Provider"
+                                    @onclick="() => SelectQuickProvider(p.Provider)">
+                                <span class="gs-status-dot @(isCurrent ? "online" : "idle")"></span>
+                                <span class="text-truncate">@p.Label</span>
+                            </button>
+                        }
+
+                        @if (StudioState.RemoteNodes.Count > 0)
+                        {
+                            <div class="gs-target-section-label">Remote Nodes</div>
+                            @foreach (var node in StudioState.RemoteNodes.Where(n => n.IsEnabled))
+                            {
+                                bool isCurrentNode = StudioState.Provider == ModelServerProvider.ClusterBeastCoder &&
+                                    string.Equals(StudioState.ActiveRemoteNodeId, node.Id, StringComparison.OrdinalIgnoreCase);
+                                <button type="button"
+                                        class="gs-target-option @(isCurrentNode ? "active" : "")"
+                                        data-testid="target-node-@node.Id"
+                                        @onclick="() => SelectRemoteNode(node.Id)">
+                                    <span class="gs-status-dot @(isCurrentNode ? "online" : "idle")"></span>
+                                    <span class="text-truncate">@node.Name (@node.DefaultModel)</span>
+                                </button>
+                            }
+                        }
+                    </div>
+
+                    <div class="gs-target-popover-footer">
+                        <button type="button"
+                                class="gs-composer-chip @(StudioState.StrixTeamEnabled ? "active" : "")"
+                                data-testid="target-strix-toggle"
+                                @onclick="() => StudioState.StrixTeamEnabled = !StudioState.StrixTeamEnabled">
+                            Strix Team: @(StudioState.StrixTeamEnabled ? "On" : "Off")
                         </button>
-                    }
-                    else
-                    {
-                        <button type="button" class="gs-btn-send" @onclick="SubmitAsync">Send ↵</button>
-                    }
+                        <button type="button"
+                                class="gs-configure-link"
+                                @onclick="OpenProviderSettingsAsync">
+                            Settings…
+                        </button>
+                    </div>
+                </div>
+            }
+
+            <div class="gs-composer-box">
+                <textarea class="gs-textarea"
+                          placeholder="Message Glacier… (/ commands, @@ files)"
+                          aria-label="Message prompt"
+                          @bind="CurrentInput"
+                          @bind:event="oninput"
+                          @onkeydown="HandleKeyDownAsync"
+                          rows="2"></textarea>
+
+                <div class="gs-composer-footer">
+                    <div class="gs-composer-controls">
+                        <button type="button"
+                                class="gs-composer-chip @(_isTargetPopoverOpen ? "active" : "")"
+                                data-testid="composer-target-chip"
+                                aria-expanded="@_isTargetPopoverOpen.ToString().ToLowerInvariant()"
+                                @onclick="ToggleTargetPopover"
+                                title="@StudioState.GetModelDisplayName() (click to switch target)">
+                            <span class="gs-status-dot online" aria-hidden="true"></span>
+                            <span class="gs-composer-chip-text">@GetCompactTargetLabel()</span>
+                            <span aria-hidden="true">▾</span>
+                        </button>
+
+                        @if (StudioState.IsAgentMode)
+                        {
+                            <button type="button"
+                                    class="gs-composer-chip @(StudioState.RequireDestructiveApproval ? "" : "auto")"
+                                    data-testid="composer-approval-pill"
+                                    aria-pressed="@(!StudioState.RequireDestructiveApproval).ToString().ToLowerInvariant()"
+                                    @onclick="ToggleApprovalMode"
+                                    title="@(StudioState.RequireDestructiveApproval ? "Ask before write_file, delete_file, or run_command (click to switch to Auto)" : "Auto-approve mutating tools (click to switch to Ask)")">
+                                @(StudioState.RequireDestructiveApproval ? "Ask" : "Auto")
+                            </button>
+                        }
+
+                        @if (StudioState.ActiveContextTokens > 0)
+                        {
+                            <button type="button"
+                                    class="gs-composer-chip @(IsContextWarning() ? "warn" : "")"
+                                    data-testid="composer-context-pill"
+                                    disabled="@StudioState.IsExecutingTurn"
+                                    @onclick='() => OnQuickCommand.InvokeAsync("/compact")'
+                                    title="Active context tokens — click to /compact conversation">
+                                @FormatCompactTokens(StudioState.ActiveContextTokens) tok · Compact
+                            </button>
+                        }
+
+                        @if (StudioState.ActiveSession.Messages.Count > 1)
+                        {
+                            <button type="button"
+                                    class="gs-composer-util-btn"
+                                    @onclick='() => OnQuickCommand.InvokeAsync("/clear")'
+                                    title="Clear current conversation">
+                                Clear
+                            </button>
+                        }
+                    </div>
+
+                    <div>
+                        @if (StudioState.IsExecutingTurn)
+                        {
+                            <button type="button"
+                                    class="gs-btn-stop"
+                                    disabled="@StudioState.IsCancelling"
+                                    @onclick="() => OnCancelExecution.InvokeAsync()">
+                                @(StudioState.IsCancelling ? "Stopping…" : "Stop")
+                            </button>
+                        }
+                        else
+                        {
+                            <button type="button"
+                                    class="gs-btn-send"
+                                    @onclick="SubmitAsync"
+                                    aria-label="Send message">
+                                Send ↵
+                            </button>
+                        }
+                    </div>
                 </div>
             </div>
         </div>
@@ -148,6 +206,22 @@
 </div>
 
 @code {
+    private sealed record QuickProviderItem(ModelServerProvider Provider, string Label);
+
+    private static readonly IReadOnlyList<QuickProviderItem> QuickProviders =
+    [
+        new(ModelServerProvider.LocalGlacierInference, "Glacier.Inference (:5055)"),
+        new(ModelServerProvider.LocalGlacierDistributed, "Glacier.Cluster (:8080)"),
+        new(ModelServerProvider.LocalOllama, "Ollama (:11434)"),
+        new(ModelServerProvider.LocalLMStudio, "LM Studio (:1234)"),
+        new(ModelServerProvider.LocalNpuSidecar, "NPU Sidecar"),
+        new(ModelServerProvider.RemoteGemini, "Cloud Gemini"),
+        new(ModelServerProvider.RemoteOpenAI, "Cloud OpenAI")
+    ];
+
+    private static readonly Regex SlashQueryRegex = new(@"(?:^|\s)/([a-zA-Z0-9_\-:]*)$", RegexOptions.Compiled);
+    private static readonly Regex MentionQueryRegex = new(@"(?:^|\s)@([^\s@]*)$", RegexOptions.Compiled);
+
     [Parameter] public long StateTick { get; set; }
     [Parameter] public EventCallback<string> OnSendPrompt { get; set; }
     [Parameter] public EventCallback<string> OnQuickCommand { get; set; }
@@ -155,12 +229,18 @@
     [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
     [Parameter] public EventCallback<string> OnOpenRightTab { get; set; }
 
-    private static readonly Regex SlashQueryRegex = new(@"(?:^|\s)/([a-zA-Z0-9_\-:]*)$", RegexOptions.Compiled);
     private string _currentInput = "";
     private bool _isSlashMenuOpen;
     private int _selectedSlashIndex;
     private List<SlashOption> _allSlashCommands = new();
     private List<SlashOption> _filteredSlashCommands = new();
+
+    private bool _isMentionMenuOpen;
+    private int _selectedMentionIndex;
+    private List<string> _filteredMentionFiles = new();
+
+    private bool _isTargetPopoverOpen;
+    private string _lastSkillSignature = "";
 
     private string CurrentInput
     {
@@ -170,7 +250,7 @@
             if (_currentInput != value)
             {
                 _currentInput = value;
-                UpdateSlashCommandState();
+                UpdateAutocompleteState();
             }
         }
     }
@@ -178,6 +258,15 @@
     protected override void OnInitialized()
     {
         RefreshSlashCommands();
+    }
+
+    protected override void OnParametersSet()
+    {
+        string sig = string.Join("|", StudioState.SkillsService.Skills.Select(s => s.Name));
+        if (!string.Equals(_lastSkillSignature, sig, StringComparison.Ordinal))
+        {
+            RefreshSlashCommands();
+        }
     }
 
     public void SetInput(string value)
@@ -190,22 +279,38 @@
     {
         var list = new List<SlashOption>
         {
-            new("btw", "Ask a quick question without interrupting the main conversation", "btw", "General"),
-            new("team", "Run autonomous agent team across local and configured remote nodes", "team", "Cluster"),
-            new("goal", "Run until the specified goal is completely finished", "goal", "Agent"),
+            new("team", "Run parallel Strix Team swarm dispatch with Neuralese", "team", "Agents"),
             new("plan", "Plan carefully before executing a task", "plan", "Agent"),
-            new("compact", "Compact the conversation now (summarize history to free up context)", "compact", "Context"),
-            new("terminal", "Directly run a shell command in the interactive terminal", "terminal", "Tools"),
-            new("inspect", "Inspect and preview any workspace file with Glacier.DocTree AST", "inspect", "Tools"),
-            new("graph", "Query the Glacier.Graph Knowledge Graph ontology", "graph", "Knowledge"),
-            new("browser", "Invoke a web inspection & research agent for online tasks", "browser", "Web"),
-            new("schedule", "Run an instruction on a recurring schedule or as a one-time timer", "schedule", "Automation"),
-            new("grill-me", "Interview me through an interactive session to align on a plan", "btw", "Agent"),
-            new("mcp", "Open Tools & MCP Servers configuration", "mcp", "MCP"),
-            new("settings", "Configure models, runtimes, cluster, MCP tools & keys", "settings", "Settings"),
-            new("runtimes", "Open System Runtimes & Health Cockpit", "runtimes", "Telemetry"),
-            new("clear", "Clear conversation history and session working memory", "clear", "Session")
+            new("goal", "Run until the specified goal is completely finished", "goal", "Agent"),
+            new("btw", "Ask a quick question without interrupting the main conversation", "btw", "General"),
+            new("compact", "Compact the conversation to free up context", "compact", "Context"),
+            new("memory", "Inspect curated memory, MemEx traces & past sessions", "plan", "Memory"),
+            new("learn", "Draft a reusable SKILL.md from the current session", "inspect", "Skills"),
+            new("routines", "Manage scheduled & recurring automation routines", "schedule", "Automation"),
+            new("terminal", "Run a shell command in the Output terminal", "terminal", "Tools"),
+            new("inspect", "Preview a workspace file in the Files tab", "inspect", "Tools"),
+            new("graph", "Query the Workspace Knowledge Graph", "graph", "Knowledge"),
+            new("browser", "Invoke a web research agent for online tasks", "browser", "Web"),
+            new("schedule", "Schedule a recurring task or timer", "schedule", "Automation"),
+            new("grill-me", "Interactive interview to align on a design plan", "btw", "Agent"),
+            new("mcp", "Open Tools & MCP configuration", "mcp", "MCP"),
+            new("settings", "Open Setup & Settings", "settings", "Settings"),
+            new("runtimes", "Open System Runtimes cockpit", "runtimes", "System"),
+            new("clear", "Clear conversation history and working memory", "clear", "Session")
         };
+
+        var skillNames = new List<string>();
+        foreach (var skill in StudioState.SkillsService.Skills)
+        {
+            skillNames.Add(skill.Name);
+            if (!skill.UserInvocable) continue;
+            list.Add(new SlashOption(
+                $"skill:{skill.Name}",
+                string.IsNullOrWhiteSpace(skill.Description) ? $"Apply {skill.Name} skill" : skill.Description,
+                "plan",
+                skill.Scope == SkillScope.Workspace ? "Skill" : "Global Skill"));
+        }
+        _lastSkillSignature = string.Join("|", skillNames);
 
         foreach (var server in McpManager.Servers)
         {
@@ -220,45 +325,43 @@
         }
 
         _allSlashCommands = list;
-    }
-
-    private string GetCurrentModelOptionValue()
-    {
-        if (StudioState.Provider == ModelServerProvider.ClusterBeastCoder &&
-            !string.IsNullOrWhiteSpace(StudioState.ActiveRemoteNodeId))
+        if (_isSlashMenuOpen)
         {
-            return $"remote:{StudioState.ActiveRemoteNodeId}";
-        }
-        return StudioState.Provider.ToString();
-    }
-
-    private void OnComposerModelChanged(ChangeEventArgs e)
-    {
-        string raw = e.Value?.ToString() ?? "";
-        if (raw.StartsWith("remote:", StringComparison.Ordinal))
-        {
-            string nodeId = raw.Substring("remote:".Length);
-            StudioState.SetActiveRemoteNode(nodeId);
-            return;
-        }
-        if (Enum.TryParse<ModelServerProvider>(raw, out var provider))
-        {
-            StudioState.SetProvider(provider);
+            UpdateAutocompleteState();
         }
     }
 
-    private void UpdateSlashCommandState()
+    private void UpdateAutocompleteState()
     {
         if (string.IsNullOrEmpty(_currentInput))
         {
             _isSlashMenuOpen = false;
+            _isMentionMenuOpen = false;
             return;
         }
 
-        var match = SlashQueryRegex.Match(_currentInput);
-        if (match.Success)
+        var slashMatch = SlashQueryRegex.Match(_currentInput);
+        var mentionMatch = MentionQueryRegex.Match(_currentInput);
+
+        bool useMention = mentionMatch.Success && (!slashMatch.Success || mentionMatch.Index >= slashMatch.Index);
+        bool useSlash = slashMatch.Success && !useMention;
+
+        if (useMention)
         {
-            string query = match.Groups[1].Value;
+            _isSlashMenuOpen = false;
+            _isTargetPopoverOpen = false;
+            string query = mentionMatch.Groups[1].Value;
+            _filteredMentionFiles = StudioState.DiffService
+                .FilterWorkspaceFiles(StudioState.ActiveWorkspaceRoot, query, StudioState.TouchedFiles, maxResults: 12)
+                .ToList();
+            _selectedMentionIndex = Math.Clamp(_selectedMentionIndex, 0, Math.Max(0, _filteredMentionFiles.Count - 1));
+            _isMentionMenuOpen = _filteredMentionFiles.Count > 0;
+        }
+        else if (useSlash)
+        {
+            _isMentionMenuOpen = false;
+            _isTargetPopoverOpen = false;
+            string query = slashMatch.Groups[1].Value;
             _filteredSlashCommands = _allSlashCommands
                 .Where(c => c.Command.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                             c.Description.Contains(query, StringComparison.OrdinalIgnoreCase) ||
@@ -273,6 +376,7 @@
         else
         {
             _isSlashMenuOpen = false;
+            _isMentionMenuOpen = false;
         }
     }
 
@@ -289,6 +393,21 @@
             _currentInput = "/" + cmd.Command + " ";
         }
         _isSlashMenuOpen = false;
+    }
+
+    private void SelectMentionFile(string relPath)
+    {
+        var match = MentionQueryRegex.Match(_currentInput);
+        if (match.Success)
+        {
+            int atPos = match.Index + (match.Value.StartsWith(" ") ? 1 : 0);
+            _currentInput = _currentInput.Substring(0, atPos) + "@" + relPath + " ";
+        }
+        else
+        {
+            _currentInput = (_currentInput + " @" + relPath + " ").TrimStart();
+        }
+        _isMentionMenuOpen = false;
     }
 
     private async Task HandleKeyDownAsync(KeyboardEventArgs e)
@@ -317,6 +436,36 @@
             }
         }
 
+        if (_isMentionMenuOpen && _filteredMentionFiles.Count > 0)
+        {
+            if (e.Key == "ArrowDown")
+            {
+                _selectedMentionIndex = (_selectedMentionIndex + 1) % _filteredMentionFiles.Count;
+                return;
+            }
+            if (e.Key == "ArrowUp")
+            {
+                _selectedMentionIndex = (_selectedMentionIndex - 1 + _filteredMentionFiles.Count) % _filteredMentionFiles.Count;
+                return;
+            }
+            if (e.Key == "Enter" || e.Key == "Tab")
+            {
+                SelectMentionFile(_filteredMentionFiles[_selectedMentionIndex]);
+                return;
+            }
+            if (e.Key == "Escape")
+            {
+                _isMentionMenuOpen = false;
+                return;
+            }
+        }
+
+        if (e.Key == "Escape" && _isTargetPopoverOpen)
+        {
+            _isTargetPopoverOpen = false;
+            return;
+        }
+
         if (e.Key == "Enter" && !e.ShiftKey)
         {
             await SubmitAsync();
@@ -329,6 +478,68 @@
         string prompt = _currentInput.Trim();
         _currentInput = "";
         _isSlashMenuOpen = false;
+        _isMentionMenuOpen = false;
+        _isTargetPopoverOpen = false;
         await OnSendPrompt.InvokeAsync(prompt);
+    }
+
+    private void ToggleTargetPopover()
+    {
+        _isTargetPopoverOpen = !_isTargetPopoverOpen;
+        if (_isTargetPopoverOpen)
+        {
+            _isSlashMenuOpen = false;
+            _isMentionMenuOpen = false;
+        }
+    }
+
+    private void SelectQuickProvider(ModelServerProvider provider)
+    {
+        StudioState.SetProvider(provider);
+        _isTargetPopoverOpen = false;
+    }
+
+    private void SelectRemoteNode(string nodeId)
+    {
+        StudioState.SetActiveRemoteNode(nodeId);
+        _isTargetPopoverOpen = false;
+    }
+
+    private async Task OpenProviderSettingsAsync()
+    {
+        _isTargetPopoverOpen = false;
+        await OnOpenSettings.InvokeAsync("models");
+    }
+
+    private void ToggleApprovalMode()
+    {
+        StudioState.RequireDestructiveApproval = !StudioState.RequireDestructiveApproval;
+    }
+
+    private string GetCompactTargetLabel()
+    {
+        string model = string.IsNullOrWhiteSpace(StudioState.SelectedModel) ? "default" : StudioState.SelectedModel.Trim();
+        if (model.Length > 20) model = model[..18] + "…";
+        return model;
+    }
+
+    private bool IsContextWarning()
+    {
+        bool isLocal = StudioState.Provider is ModelServerProvider.LocalGlacierInference
+            or ModelServerProvider.LocalGlacierDistributed
+            or ModelServerProvider.LocalNpuSidecar
+            or ModelServerProvider.LocalOllama
+            or ModelServerProvider.LocalLMStudio;
+        int threshold = isLocal ? 12_000 : 32_000;
+        return StudioState.ActiveContextTokens >= threshold;
+    }
+
+    private static string FormatCompactTokens(int tokens)
+    {
+        if (tokens >= 1000)
+        {
+            return $"{(tokens / 1000.0).ToString("F1", CultureInfo.InvariantCulture)}k";
+        }
+        return tokens.ToString(CultureInfo.InvariantCulture);
     }
 }

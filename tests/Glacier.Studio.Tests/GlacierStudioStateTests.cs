@@ -602,4 +602,233 @@ public class GlacierStudioStateTests
         Assert.Equal("qwen3-4b", roundtrip.ModelUsed);
         Assert.True(roundtrip.IsCancelled);
     }
+
+    [Fact]
+    public void StudioState_MinimalistDrawerDefaults_And_TouchedFiles_Work()
+    {
+        var state = CreateIsolatedState();
+
+        Assert.False(state.IsRightPanelOpen);
+        Assert.False(state.ShowAdvancedDrawerTabs);
+        Assert.Equal("agents", state.ActiveRightTab);
+
+        state.ToggleRightPanel();
+        Assert.True(state.IsRightPanelOpen);
+        state.CloseRightPanel();
+        Assert.False(state.IsRightPanelOpen);
+
+        // Opening an overflow tab automatically reveals advanced tabs and opens drawer
+        state.OpenRightPanel("telemetry");
+        Assert.True(state.IsRightPanelOpen);
+        Assert.True(state.ShowAdvancedDrawerTabs);
+        Assert.Equal("telemetry", state.ActiveRightTab);
+
+        // TouchedFiles records most-recent-first and deduplicates case-insensitively
+        state.RecordTouchedFile("src/Program.cs");
+        state.RecordTouchedFile("README.md");
+        state.RecordTouchedFile("src/Program.cs");
+        Assert.Equal(2, state.TouchedFiles.Count);
+        Assert.Equal("src/Program.cs", state.TouchedFiles[0]);
+        Assert.Equal("README.md", state.TouchedFiles[1]);
+
+        state.ClearTouchedFiles();
+        Assert.Empty(state.TouchedFiles);
+    }
+
+    [Fact]
+    public void StudioState_StrixTeamSettings_PersistAndReload()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_strix_prefs_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var state = new GlacierStudioState(tempRoot);
+            Assert.True(state.StrixTeamEnabled);
+            Assert.Equal("http://192.168.1.200:8085", state.StrixTeamEndpoint);
+            Assert.Equal("shorthand", state.StrixNeuraleseMode);
+            Assert.Equal("fastest", state.StrixSynthesizer);
+            Assert.Equal(0, state.StrixHedgeMs);
+            Assert.True(state.AllowAutonomousTeamDispatch);
+
+            state.StrixTeamEndpoint = "http://192.168.1.210:8085";
+            state.StrixNeuraleseMode = "auto";
+            state.StrixSynthesizer = "lead";
+            state.StrixHedgeMs = 99999; // clamped to 30000
+            state.AllowAutonomousTeamDispatch = false;
+            state.StrixTeamEnabled = false;
+
+            Assert.Equal(30000, state.StrixHedgeMs);
+
+            var reloaded = new GlacierStudioState(tempRoot);
+            Assert.False(reloaded.StrixTeamEnabled);
+            Assert.Equal("http://192.168.1.210:8085", reloaded.StrixTeamEndpoint);
+            Assert.Equal("auto", reloaded.StrixNeuraleseMode);
+            Assert.Equal("lead", reloaded.StrixSynthesizer);
+            Assert.Equal(30000, reloaded.StrixHedgeMs);
+            Assert.False(reloaded.AllowAutonomousTeamDispatch);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StudioState_StrixTeam_Refresh_Reload_And_ManualDispatch_Work()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_strix_http_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            bool sawProbe = false;
+            bool sawReload = false;
+            using var handler = new StubClusterHttpHandler((req, _) =>
+            {
+                string uri = req.RequestUri?.ToString() ?? "";
+                string path = req.RequestUri?.AbsolutePath ?? "";
+                if (uri.Contains("probe=1", StringComparison.OrdinalIgnoreCase)) sawProbe = true;
+                if (path.EndsWith("/v1/team/reload", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawReload = true;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"ok":true,"team_name":"glacier-strix-swarm","members":4}""", Encoding.UTF8, "application/json")
+                    });
+                }
+                if (path.EndsWith("/v1/team/dispatch", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            """
+                            {
+                              "ok": true,
+                              "team": "glacier-strix-swarm",
+                              "synthesize": true,
+                              "worker_wall_ms": 2200.0,
+                              "total_wall_ms": 4800.0,
+                              "speedup": 2.40,
+                              "tasks": [
+                                {"id":"a","member":"lead","ok":true,"latency_ms":1800.0,"content":"A"},
+                                {"id":"b","member":"beast-108","ok":true,"latency_ms":2200.0,"content":"B"}
+                              ],
+                              "synthesis": {"member":"beast-108","ok":true,"latency_ms":2600.0,"content":"Merged A+B"},
+                              "neuralese": {"mode":"shorthand","active":true,"char_saved_pct":61.5,"est_tokens_saved_pct":45.0,"wire_compression_ratio":1.15}
+                            }
+                            """,
+                            Encoding.UTF8,
+                            "application/json")
+                    });
+                }
+                if (path.EndsWith("/v1/team", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            """
+                            {
+                              "enabled": true,
+                              "team_name": "glacier-strix-swarm",
+                              "default_strategy": "fastest",
+                              "default_neuralese": "shorthand",
+                              "wire_bytes_saved_pct": 8.03,
+                              "members": [
+                                {"id":"lead","role":"lead","backend":"local","transport":"local","enabled":true,"healthy":true,"ewma_tok_s":25.2},
+                                {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","enabled":true,"healthy":true,"ewma_tok_s":31.8},
+                                {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","enabled":true,"healthy":true,"ewma_tok_s":22.6},
+                                {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","enabled":true,"healthy":true,"ewma_tok_s":15.1}
+                              ]
+                            }
+                            """,
+                            Encoding.UTF8,
+                            "application/json")
+                    });
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            });
+
+            using var http = new HttpClient(handler);
+            using var state = new GlacierStudioState(tempRoot, strixHttpClient: http);
+
+            var status = await state.RefreshStrixTeamAsync(probe: true);
+            Assert.NotNull(status);
+            Assert.True(sawProbe);
+            Assert.Equal(4, state.OnlineTeamNodeCount);
+            Assert.Equal(4, state.TotalTeamNodeCount);
+            Assert.True(state.HasPostQuantumTransport);
+            Assert.NotNull(state.LastTeamProbeUtc);
+
+            bool reloaded = await state.ReloadStrixTeamAsync();
+            Assert.True(reloaded);
+            Assert.True(sawReload);
+
+            var dispatch = await state.RunManualTeamDispatchAsync(
+                [
+                    new StrixTeamTaskInput { Id = "a", Prompt = "Task A" },
+                    new StrixTeamTaskInput { Id = "b", Prompt = "Task B" }
+                ],
+                synthesisPrompt: "Merge A and B");
+
+            Assert.NotNull(dispatch);
+            Assert.True(dispatch!.Ok);
+            Assert.False(state.IsTeamDispatchActive);
+            Assert.Same(dispatch, state.LastTeamDispatch);
+            Assert.Equal("Merged A+B", dispatch.Synthesis?.Content);
+            Assert.Equal("shorthand", dispatch.Neuralese?.Mode);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StudioState_AccentPreset_CompactHud_ModalFlags_And_ActiveContextTokensReset_Work()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_wave2b_state_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var state = new GlacierStudioState(tempRoot);
+            Assert.Equal("cyan", state.AccentPreset);
+            Assert.False(state.IsCompactHudMode);
+            Assert.False(state.IsMemoryModalOpen);
+            Assert.False(state.IsRoutinesModalOpen);
+
+            state.AccentPreset = "invalid-color";
+            Assert.Equal("cyan", state.AccentPreset);
+
+            state.AccentPreset = "violet";
+            state.ToggleCompactHudMode();
+            Assert.True(state.IsCompactHudMode);
+
+            state.OpenMemoryModal("traces");
+            Assert.True(state.IsMemoryModalOpen);
+            Assert.Equal("traces", state.ActiveMemoryModalTab);
+            state.CloseMemoryModal();
+            Assert.False(state.IsMemoryModalOpen);
+
+            state.OpenRoutinesModal();
+            Assert.True(state.IsRoutinesModalOpen);
+            state.CloseRoutinesModal();
+            Assert.False(state.IsRoutinesModalOpen);
+
+            string firstSessionId = state.ActiveSession.Id;
+            state.ActiveContextTokens = 4096;
+            state.CreateNewSession("Second");
+            Assert.Equal(0, state.ActiveContextTokens);
+
+            state.ActiveContextTokens = 2048;
+            state.SwitchSession(firstSessionId);
+            Assert.Equal(0, state.ActiveContextTokens);
+
+            using var reloaded = new GlacierStudioState(tempRoot);
+            Assert.Equal("violet", reloaded.AccentPreset);
+            Assert.True(reloaded.IsCompactHudMode);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

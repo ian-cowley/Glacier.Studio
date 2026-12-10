@@ -60,6 +60,7 @@
     [Parameter] public EventCallback<string> OnOpenRightTab { get; set; }
     [Parameter] public EventCallback OnToggleRightPanel { get; set; }
     [Parameter] public EventCallback OnToggleSidebar { get; set; }
+    [Parameter] public EventCallback OnToggleCompactHud { get; set; }
     [Parameter] public EventCallback OnNewThread { get; set; }
 
     private string _query = "";
@@ -96,6 +97,10 @@
         var list = new List<PaletteAction>
         {
             new("new-thread", "New Conversation Thread", "Thread", () => OnNewThread.InvokeAsync()),
+            new("open-memory", "Open Memory & Knowledge (/memory)", "Memory", () => { StudioState.OpenMemoryModal("curated"); return Task.CompletedTask; }),
+            new("open-routines", "Open Routines & Schedules (/routines)", "Automation", () => { StudioState.OpenRoutinesModal(); return Task.CompletedTask; }),
+            new("toggle-compact-hud", "Toggle Compact HUD Mode (Ctrl+Shift+H)", "View", () => OnToggleCompactHud.InvokeAsync()),
+            new("switch-model", "Switch Model / Provider", "Model", () => OnOpenSettings.InvokeAsync("models")),
             new("toggle-sidebar", "Toggle Left Sidebar", "View", () => OnToggleSidebar.InvokeAsync()),
             new("toggle-panel", "Toggle Right Inspector Panel", "View", () => OnToggleRightPanel.InvokeAsync()),
             new("tab-doc", "Open Document Preview Tab", "Drawer", () => OnOpenRightTab.InvokeAsync("doc")),

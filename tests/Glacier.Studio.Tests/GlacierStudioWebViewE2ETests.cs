@@ -164,55 +164,19 @@ public class GlacierStudioWebViewE2ETests
             await using var cdp = await page.Context.NewCDPSessionAsync(page);
             await page.WaitForSelectorAsync("button.gs-new-chat-btn");
 
-            // Ensure baseline zoom is 100% before layout checks
-            var zoomValue = page.Locator(".gs-sidebar button.gs-zoom-value");
+            // Ensure baseline zoom is 100% via Settings -> General & Appearance
+            await page.ClickAsync("button.gs-settings-trigger-btn");
+            await page.WaitForSelectorAsync("div.gs-modal-card[role='dialog']");
+            var zoomValue = page.Locator("div.gs-modal-card button.gs-zoom-value");
             if ((await zoomValue.InnerTextAsync()).Trim() != "100%")
             {
                 await zoomValue.ClickAsync();
                 await Assertions.Expect(zoomValue).ToHaveTextAsync("100%");
             }
 
-            var layoutIssues = new System.Collections.Generic.List<string>();
-            string screenshotDir = ResolveScreenshotDir();
-            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page) is { } issueNative)
-            {
-                layoutIssues.Add(issueNative);
-            }
-            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page, cdp, 1480, 940) is { } issue1480)
-            {
-                layoutIssues.Add(issue1480);
-            }
-
-            // 1. Sidebar: New Thread, Search Filter/Clear, Project Switcher UI, Zoom Controls
-            var sessionItems = page.Locator(".gs-session-item");
-            int initialSessionCount = await sessionItems.CountAsync();
-            await page.ClickAsync("button.gs-new-chat-btn");
-            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount + 1);
-
-            await page.FillAsync("input.gs-session-search-input", "__no_matching_thread_e2e__");
-            await page.WaitForSelectorAsync(".gs-no-sessions");
-            await page.FillAsync("input.gs-session-search-input", "New");
-            Assert.True(await sessionItems.CountAsync() >= 1);
-            await page.ClickAsync("button.gs-search-clear-btn");
-            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount + 1);
-
-            // Clean up the extra thread so sidebar stays clean
-            await page.Locator(".gs-session-item.active button.gs-session-delete").ClickAsync();
-            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount);
-
-            // Project switcher UI (verify section, add button, workspace pill, and active item click without triggering native OS dialog)
-            await page.WaitForSelectorAsync(".gs-projects-section");
-            Assert.True(await page.Locator("button.gs-project-add-btn").IsVisibleAsync());
-            Assert.True(await page.Locator("button.gs-workspace-btn").IsVisibleAsync());
-            var activeProject = page.Locator(".gs-projects-list .gs-project-item.active");
-            Assert.True(await activeProject.IsVisibleAsync());
-            await activeProject.ClickAsync();
-
             // Zoom controls (+10%, -10%, Reset 100%) and verify container stays inside viewport at 110%
-            var zoomIn = page.Locator(".gs-sidebar button.gs-zoom-btn[title*='Zoom In']");
-            var zoomOut = page.Locator(".gs-sidebar button.gs-zoom-btn[title*='Zoom Out']");
-            await zoomValue.ClickAsync();
-            await Assertions.Expect(zoomValue).ToHaveTextAsync("100%");
+            var zoomIn = page.Locator("div.gs-modal-card button.gs-zoom-btn[title='Zoom In']");
+            var zoomOut = page.Locator("div.gs-modal-card button.gs-zoom-btn[title='Zoom Out']");
             await zoomIn.ClickAsync();
             await Assertions.Expect(zoomValue).ToHaveTextAsync("110%");
             bool zoomedContained = await page.EvaluateAsync<bool>(@"() => {
@@ -226,16 +190,57 @@ public class GlacierStudioWebViewE2ETests
             Assert.True(zoomedContained, "Zooming to 110% overflowed .gs-container or .gs-sidebar-footer outside the viewport.");
             await zoomOut.ClickAsync();
             await Assertions.Expect(zoomValue).ToHaveTextAsync("100%");
-            await zoomIn.ClickAsync();
-            await zoomValue.ClickAsync();
-            await Assertions.Expect(zoomValue).ToHaveTextAsync("100%");
+            await page.Keyboard.PressAsync("Escape");
+            await Assertions.Expect(page.Locator("div.gs-modal-card")).ToHaveCountAsync(0);
 
-            // 2. Right Drawer: All 4 Tabs (Document with workspace images, Terminal, Graph, System cockpit)
+            // Minimalist default: right drawer is collapsed by default
+            await Assertions.Expect(page.Locator("[data-testid='right-drawer']")).ToHaveCountAsync(0);
+            Assert.True(await page.Locator("[data-testid='inspector-toggle-btn']").IsVisibleAsync());
+
+            var layoutIssues = new System.Collections.Generic.List<string>();
+            string screenshotDir = ResolveScreenshotDir();
+            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page) is { } issueNative)
+            {
+                layoutIssues.Add(issueNative);
+            }
+            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page, cdp, 1480, 940) is { } issue1480)
+            {
+                layoutIssues.Add(issue1480);
+            }
+
+            // 1. Sidebar: New Thread, Search Filter/Clear, Compact Workspace Controls
+            var sessionItems = page.Locator(".gs-session-item");
+            int initialSessionCount = await sessionItems.CountAsync();
+            await page.ClickAsync("button.gs-new-chat-btn");
+            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount + 1);
+
+            await page.FillAsync("input.gs-session-search-input", "__no_matching_thread_e2e__");
+            await page.WaitForSelectorAsync(".gs-no-sessions");
+            await page.FillAsync("input.gs-session-search-input", "New");
+            await sessionItems.First.WaitForAsync();
+            Assert.True(await sessionItems.CountAsync() >= 1);
+            await page.ClickAsync("button.gs-search-clear-btn");
+            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount + 1);
+
+            // Clean up the extra thread so sidebar stays clean
+            await page.Locator(".gs-session-item.active button.gs-session-delete").ClickAsync();
+            await Assertions.Expect(sessionItems).ToHaveCountAsync(initialSessionCount);
+
+            // Compact workspace folder pill + add button
+            Assert.True(await page.Locator("button.gs-project-add-btn").IsVisibleAsync());
+            Assert.True(await page.Locator("button.gs-workspace-btn").IsVisibleAsync());
+
+            // 2. Expand Right Drawer: 3 Primary Tabs (Agents, Files, Output) + Overflow (Graph, System)
+            await page.ClickAsync("[data-testid='inspector-toggle-btn']");
+            await page.WaitForSelectorAsync("[data-testid='right-drawer']");
             var auxTabs = page.Locator("button.gs-aux-tab");
-            Assert.Equal(4, await auxTabs.CountAsync());
+            await Assertions.Expect(auxTabs).ToHaveCountAsync(3);
 
-            // 2a. Document Tab: workspace images resolved to data URIs + full block height + Preview/Raw/Outline toggles
-            await auxTabs.Nth(0).ClickAsync();
+            // 2a. Agents Tab
+            await page.WaitForSelectorAsync("[data-testid='agents-team-tab']");
+
+            // 2b. Files Tab: workspace images resolved to data URIs + Preview/Raw/Outline toggles
+            await page.ClickAsync("button.gs-aux-tab[data-tab='doc']");
             await page.WaitForSelectorAsync(".gs-doc-viewer.formatted");
             int loadedWorkspaceImages = await page.EvaluateAsync<int>(@"() => {
                 const imgs = Array.from(document.querySelectorAll('.gs-doc-viewer.formatted img'));
@@ -262,23 +267,27 @@ public class GlacierStudioWebViewE2ETests
             await page.Locator("button.gs-toggle-btn:has-text('Outline')").ClickAsync();
             await page.WaitForSelectorAsync(".gs-doc-outline");
 
-            // 2b. Terminal Tab
-            await auxTabs.Nth(1).ClickAsync();
+            // 2c. Output (Terminal) Tab
+            await page.ClickAsync("button.gs-aux-tab[data-tab='console']");
             await page.WaitForSelectorAsync(".gs-terminal-window");
             await page.FillAsync("input.gs-console-input", "dotnet --version");
             await page.ClickAsync("button.gs-console-btn");
             await Assertions.Expect(page.Locator(".gs-terminal-window")).ToContainTextAsync("dotnet --version");
 
-            // 2c. Graph Tab
-            await auxTabs.Nth(2).ClickAsync();
+            // Reveal overflow tabs (Graph & System) via '...'
+            await page.ClickAsync("[data-testid='drawer-overflow-btn']");
+            await Assertions.Expect(auxTabs).ToHaveCountAsync(5);
+
+            // 2d. Graph Tab
+            await page.ClickAsync("button.gs-aux-tab[data-tab='graph']");
             var graphFilter = page.Locator("input[aria-label='Filter knowledge graph']");
             await graphFilter.WaitForAsync();
             await graphFilter.FillAsync("Glacier");
             await page.Locator(".gs-mcp-tab span.gs-quick-cmd:has-text('Workspace')").ClickAsync();
             await page.WaitForSelectorAsync(".gs-mcp-tab .gs-doc-viewer.formatted");
 
-            // 2d. System Cockpit Tab: < 1-screen height, zero config inputs/selects, working Configure... deep-link
-            await auxTabs.Nth(3).ClickAsync();
+            // 2e. System Cockpit Tab: < 1-screen height, zero config inputs/selects, working Configure... deep-link
+            await page.ClickAsync("button.gs-aux-tab[data-tab='telemetry']");
             await page.WaitForSelectorAsync("div.gs-cockpit-tab");
             Assert.Equal(0, await page.Locator("div.gs-cockpit-tab input, div.gs-cockpit-tab select").CountAsync());
 
@@ -300,7 +309,7 @@ public class GlacierStudioWebViewE2ETests
             await page.Keyboard.PressAsync("Escape");
             await Assertions.Expect(page.Locator("div.gs-modal-card")).ToHaveCountAsync(0);
 
-            // 3. Settings Modal: All 6 Tabs, Endpoint Validation, RemoteNodeProfile Add/Test/Remove, Esc Close
+            // 3. Settings Modal: All 6 Tabs, Strix Team Settings, Collapsible Legacy RemoteNodeProfile Add/Remove, Esc Close
             await page.ClickAsync("button.gs-settings-trigger-btn");
             await page.WaitForSelectorAsync("div.gs-modal-card[role='dialog']");
             var modalTabs = page.Locator("button.gs-modal-nav-item");
@@ -331,8 +340,10 @@ public class GlacierStudioWebViewE2ETests
             await page.WaitForSelectorAsync("text=Local Inference & NPU Runtimes");
             await page.WaitForSelectorAsync("text=Offload LocalFastTool turns to NPU");
 
-            // Tab 3: Cluster & Distributed + RemoteNodeProfile Add / Test / Remove
+            // Tab 3: Cluster & Strix Team + Collapsible RemoteNodeProfile Add / Probe / Remove
             await modalTabs.Nth(3).ClickAsync();
+            await page.WaitForSelectorAsync("[data-testid='strix-settings-section']");
+            await page.ClickAsync("[data-testid='legacy-cluster-toggle']");
             await page.WaitForSelectorAsync(".gs-runtime-cli-preview");
             var addedNodeRow = page.Locator(".gs-remote-node-row", new() { HasTextString = "E2E Remote Node" });
             while (await addedNodeRow.CountAsync() > 0)
@@ -347,21 +358,20 @@ public class GlacierStudioWebViewE2ETests
             await page.Locator("button:has-text('Add Node')").ClickAsync();
             await addedNodeRow.WaitForAsync();
 
-            // Close modal via Esc and verify RemoteNodeProfile in Composer & System Cockpit Probe
+            // Close modal via Esc and verify RemoteNodeProfile in System Cockpit
             await page.Keyboard.PressAsync("Escape");
             await Assertions.Expect(page.Locator("div.gs-modal-card")).ToHaveCountAsync(0);
 
-            await Assertions.Expect(page.Locator("select.gs-composer-model-select option", new() { HasTextString = "E2E Remote Node" })).ToHaveCountAsync(1);
             var cockpitNodeCard = page.Locator("div.gs-cockpit-tab .gs-cockpit-card", new() { HasTextString = "E2E Remote Node" });
             await cockpitNodeCard.WaitForAsync();
             await cockpitNodeCard.Locator("button:has-text('Probe')").ClickAsync();
             await cockpitNodeCard.Locator("button:has-text('Use Active')").ClickAsync();
-            await Assertions.Expect(page.Locator("button.gs-header-model-pill")).ToContainTextAsync("qwen-e2e-test");
 
             // Jump back to Cluster tab via Cockpit deep-link & remove test node
             await page.Locator("div.gs-cockpit-tab button.gs-configure-link:has-text('Manage Nodes...')").ClickAsync();
             await page.WaitForSelectorAsync("div.gs-modal-card[role='dialog']");
             await Assertions.Expect(page.Locator("button.gs-modal-nav-item.active")).ToContainTextAsync("Cluster");
+            await page.ClickAsync("[data-testid='legacy-cluster-toggle']");
             await addedNodeRow.Locator("button:has-text('Remove')").ClickAsync();
             await Assertions.Expect(addedNodeRow).ToHaveCountAsync(0);
 
@@ -400,11 +410,13 @@ public class GlacierStudioWebViewE2ETests
 
             // Immediately verify non-blocking UI responsiveness while async probes run
             var responsivenessWatch = Stopwatch.StartNew();
-            await auxTabs.Nth(0).ClickAsync();
+            await page.ClickAsync("button.gs-aux-tab[data-tab='agents']");
+            await page.WaitForSelectorAsync("[data-testid='agents-team-tab']");
+            await page.ClickAsync("button.gs-aux-tab[data-tab='doc']");
             await page.WaitForSelectorAsync(".gs-doc-viewer");
-            await auxTabs.Nth(1).ClickAsync();
+            await page.ClickAsync("button.gs-aux-tab[data-tab='console']");
             await page.WaitForSelectorAsync(".gs-terminal-window");
-            await auxTabs.Nth(3).ClickAsync();
+            await page.ClickAsync("button.gs-aux-tab[data-tab='telemetry']");
             await page.WaitForSelectorAsync("div.gs-cockpit-tab");
             responsivenessWatch.Stop();
             Assert.True(responsivenessWatch.ElapsedMilliseconds < 4000,
@@ -421,10 +433,11 @@ public class GlacierStudioWebViewE2ETests
             {
                 layoutIssues.Add(issue1080System);
             }
-            await auxTabs.Nth(0).ClickAsync();
-            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page, cdp, 1080, 720) is { } issue1080Doc)
+            await page.ClickAsync("[data-testid='drawer-close-btn']");
+            await Assertions.Expect(page.Locator("[data-testid='right-drawer']")).ToHaveCountAsync(0);
+            if (await CheckHorizontalOverflowOrClippedHeaderAsync(page, cdp, 1080, 720) is { } issue1080Minimal)
             {
-                layoutIssues.Add(issue1080Doc);
+                layoutIssues.Add(issue1080Minimal);
             }
 
             Assert.True(layoutIssues.Count == 0, string.Join(Environment.NewLine, layoutIssues));

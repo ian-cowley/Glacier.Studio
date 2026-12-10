@@ -13,7 +13,10 @@
              @onclick:stopPropagation="true"
              @onkeydown="HandleKeyDown">
             <div class="gs-modal-header">
-                <span class="gs-modal-title">Settings</span>
+                <div class="d-flex align-items-center gap-2">
+                    <span aria-hidden="true">⚙</span>
+                    <span class="gs-modal-title">Settings</span>
+                </div>
                 <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Settings" title="Close (Esc)">✕</button>
             </div>
 
@@ -37,7 +40,7 @@
                     <button type="button"
                             class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "cluster" ? "active" : "")"
                             @onclick='() => StudioState.ActiveSettingsTab = "cluster"'>
-                        <span>Cluster &amp; Distributed</span>
+                        <span>Cluster &amp; Strix Team</span>
                     </button>
                     <button type="button"
                             class="gs-modal-nav-item @(StudioState.ActiveSettingsTab == "mcp" ? "active" : "")"
@@ -80,7 +83,7 @@
             </div>
 
             <div class="gs-modal-footer">
-                <button type="button" class="gs-btn-export" @onclick="Close" style="padding: 6px 16px; font-size: 0.78rem;">Close</button>
+                <button type="button" class="gs-btn-export" @onclick="Close" style="padding: 6px 16px; font-size: 0.78rem;">Done</button>
             </div>
         </div>
     </div>

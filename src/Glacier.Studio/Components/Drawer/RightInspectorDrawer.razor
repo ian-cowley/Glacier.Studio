@@ -1,45 +1,147 @@
+@using System.IO
 @using Glacier.Inference.Hardware
 @using Glacier.Studio.Services
 @inject GlacierStudioState StudioState
 @inject GlacierConsoleService ConsoleService
+@inject GlacierDocTreePreviewService DocPreviewService
 @inject GlacierWorkspaceGraphService GraphService
 
-<aside class="gs-aux-panel" aria-label="Inspector and Runtime Drawer">
-    <nav class="gs-aux-nav" role="tablist">
-        <button type="button"
-                role="tab"
-                aria-selected="@(StudioState.ActiveRightTab == "doc")"
-                class="gs-aux-tab @(StudioState.ActiveRightTab == "doc" ? "active" : "")"
-                @onclick='() => StudioState.ActiveRightTab = "doc"'>
-            Document
-        </button>
-        <button type="button"
-                role="tab"
-                aria-selected="@(StudioState.ActiveRightTab == "console")"
-                class="gs-aux-tab @(StudioState.ActiveRightTab == "console" ? "active" : "")"
-                @onclick='() => StudioState.ActiveRightTab = "console"'>
-            Terminal (@ConsoleService.Logs.Count)
-        </button>
-        <button type="button"
-                role="tab"
-                aria-selected="@(StudioState.ActiveRightTab == "graph")"
-                class="gs-aux-tab @(StudioState.ActiveRightTab == "graph" ? "active" : "")"
-                @onclick='() => StudioState.ActiveRightTab = "graph"'>
-            Graph (@GraphService.NodeCount)
-        </button>
-        <button type="button"
-                role="tab"
-                aria-selected="@(StudioState.ActiveRightTab == "telemetry")"
-                class="gs-aux-tab @(StudioState.ActiveRightTab == "telemetry" ? "active" : "")"
-                @onclick='() => StudioState.ActiveRightTab = "telemetry"'>
-            System
-        </button>
-    </nav>
+<aside class="gs-aux-panel" data-testid="right-drawer" aria-label="Inspector Drawer">
+    <div class="gs-aux-header">
+        <nav class="gs-aux-nav" role="tablist" aria-label="Inspector Tabs">
+            <button type="button"
+                    role="tab"
+                    data-tab="agents"
+                    aria-selected="@(StudioState.ActiveRightTab == "agents")"
+                    class="gs-aux-tab @(StudioState.ActiveRightTab == "agents" ? "active" : "")"
+                    @onclick='() => SelectTab("agents")'>
+                <span>Agents</span>
+                @if (StudioState.IsTeamDispatchActive)
+                {
+                    <span class="gs-status-dot starting" aria-hidden="true"></span>
+                }
+                else if (StudioState.OnlineTeamNodeCount > 0)
+                {
+                    <span class="gs-tab-badge">@StudioState.OnlineTeamNodeCount</span>
+                }
+            </button>
+
+            <button type="button"
+                    role="tab"
+                    data-tab="doc"
+                    aria-selected="@(StudioState.ActiveRightTab == "doc")"
+                    class="gs-aux-tab @(StudioState.ActiveRightTab == "doc" ? "active" : "")"
+                    @onclick='() => SelectTab("doc")'>
+                <span>Files</span>
+                @if (StudioState.TouchedFiles.Count > 0)
+                {
+                    <span class="gs-tab-badge">@StudioState.TouchedFiles.Count</span>
+                }
+            </button>
+
+            <button type="button"
+                    role="tab"
+                    data-tab="console"
+                    aria-selected="@(StudioState.ActiveRightTab == "console")"
+                    class="gs-aux-tab @(StudioState.ActiveRightTab == "console" ? "active" : "")"
+                    @onclick='() => SelectTab("console")'>
+                <span>Output</span>
+                @if (ConsoleService.Logs.Count > 0)
+                {
+                    <span class="gs-tab-badge">@ConsoleService.Logs.Count</span>
+                }
+            </button>
+
+            @if (IsAdvancedTabsVisible())
+            {
+                <button type="button"
+                        role="tab"
+                        data-tab="graph"
+                        aria-selected="@(StudioState.ActiveRightTab == "graph")"
+                        class="gs-aux-tab gs-aux-tab-secondary @(StudioState.ActiveRightTab == "graph" ? "active" : "")"
+                        @onclick='() => SelectTab("graph")'>
+                    <span>Graph</span>
+                </button>
+
+                <button type="button"
+                        role="tab"
+                        data-tab="telemetry"
+                        aria-selected="@(StudioState.ActiveRightTab == "telemetry")"
+                        class="gs-aux-tab gs-aux-tab-secondary @(StudioState.ActiveRightTab == "telemetry" ? "active" : "")"
+                        @onclick='() => SelectTab("telemetry")'>
+                    <span>System</span>
+                </button>
+            }
+        </nav>
+
+        <div class="gs-aux-actions">
+            <button type="button"
+                    class="gs-drawer-icon-btn @(StudioState.ShowAdvancedDrawerTabs ? "active" : "")"
+                    data-testid="drawer-overflow-btn"
+                    aria-expanded="@StudioState.ShowAdvancedDrawerTabs.ToString().ToLowerInvariant()"
+                    aria-label="Toggle advanced tabs (Graph and System)"
+                    title="@(StudioState.ShowAdvancedDrawerTabs ? "Hide Graph & System tabs" : "More tabs: Graph & System")"
+                    @onclick="ToggleAdvancedTabs">
+                ···
+            </button>
+            <button type="button"
+                    class="gs-drawer-icon-btn"
+                    data-testid="drawer-close-btn"
+                    aria-label="Close Inspector Panel"
+                    title="Close Inspector (Ctrl+B)"
+                    @onclick="() => OnClose.InvokeAsync()">
+                ×
+            </button>
+        </div>
+    </div>
 
     <div class="gs-aux-body">
-        @if (StudioState.ActiveRightTab == "doc")
+        @if (StudioState.ActiveRightTab == "agents")
         {
-            <DocumentPreviewTab />
+            <AgentsTeamTab StateTick="@StateTick"
+                           OnOpenSettings="OnOpenSettings"
+                           OnCancelExecution="OnCancelExecution" />
+        }
+        else if (StudioState.ActiveRightTab == "doc")
+        {
+            <div class="gs-files-tab-container">
+                @if (StudioState.TouchedFiles.Count > 0)
+                {
+                    <div class="gs-touched-files-bar" aria-label="Session touched files">
+                        <div class="gs-touched-files-header">
+                            <span>Session Files (@StudioState.TouchedFiles.Count)</span>
+                            <button type="button"
+                                    class="gs-touched-clear-btn"
+                                    @onclick="() => StudioState.ClearTouchedFiles()"
+                                    title="Clear session files list">
+                                Clear
+                            </button>
+                        </div>
+                        <div class="gs-touched-files-list">
+                            @foreach (var filePath in StudioState.TouchedFiles)
+                            {
+                                bool isCurrent = string.Equals(DocPreviewService.ActiveDocument.FilePath, filePath, StringComparison.OrdinalIgnoreCase);
+                                bool isModified = IsSessionModified(filePath);
+                                string displayName = Path.GetFileName(filePath);
+                                if (string.IsNullOrEmpty(displayName)) displayName = filePath;
+                                <button type="button"
+                                        class="gs-touched-file-chip @(isCurrent ? "active" : "")"
+                                        @onclick="() => PreviewTouchedFileAsync(filePath)"
+                                        title="@filePath">
+                                    @if (isModified)
+                                    {
+                                        <span class="gs-touched-mod-badge" title="Modified in session">M</span>
+                                    }
+                                    <span>@displayName</span>
+                                </button>
+                            }
+                        </div>
+                    </div>
+                }
+                <div class="gs-files-doc-host">
+                    <DocumentPreviewTab StateTick="@StateTick" />
+                </div>
+            </div>
         }
         else if (StudioState.ActiveRightTab == "console")
         {
@@ -68,4 +170,48 @@
     [Parameter] public double TotalRamGb { get; set; }
     [Parameter] public EventCallback OnRefreshHardware { get; set; }
     [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public EventCallback OnCancelExecution { get; set; }
+
+    private bool IsAdvancedTabsVisible() =>
+        StudioState.ShowAdvancedDrawerTabs ||
+        StudioState.ActiveRightTab is "graph" or "telemetry";
+
+    private void SelectTab(string tab)
+    {
+        StudioState.ActiveRightTab = tab;
+        StudioState.NotifyStateChanged();
+    }
+
+    private void ToggleAdvancedTabs()
+    {
+        bool next = !StudioState.ShowAdvancedDrawerTabs;
+        StudioState.ShowAdvancedDrawerTabs = next;
+        if (!next && StudioState.ActiveRightTab is "graph" or "telemetry")
+        {
+            StudioState.ActiveRightTab = "agents";
+            StudioState.NotifyStateChanged();
+        }
+    }
+
+    private async Task PreviewTouchedFileAsync(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        await DocPreviewService.LoadFileAsync(path);
+    }
+
+    private bool IsSessionModified(string path)
+    {
+        if (StudioState.DiffService.HasBaseline(path)) return true;
+        if (!Path.IsPathFullyQualified(path) && !string.IsNullOrWhiteSpace(StudioState.ActiveWorkspaceRoot))
+        {
+            try
+            {
+                string full = Path.GetFullPath(Path.Combine(StudioState.ActiveWorkspaceRoot, path));
+                return StudioState.DiffService.HasBaseline(full);
+            }
+            catch { }
+        }
+        return false;
+    }
 }

@@ -351,7 +351,8 @@ public sealed class NpuRuntimeAndRagTests
 
         try
         {
-            var state = new GlacierStudioState { ActiveRightTab = "telemetry" };
+            var state = new GlacierStudioState(tempWs, strixHttpClient: httpClient);
+            state.OpenRightPanel("telemetry");
             var console = new GlacierConsoleService();
             var docPreview = new GlacierDocTreePreviewService();
             var mcp = new GlacierMcpManager(tempWs);
@@ -389,19 +390,12 @@ public sealed class NpuRuntimeAndRagTests
             cut.WaitForAssertion(() =>
             {
                 string markup = cut.Markup;
-                Assert.Contains("LocalNpuSidecar", markup);
                 Assert.Contains("NPU Sidecar (FastFlowLM / Lemonade)", markup);
                 Assert.Contains("amd-xdna2", markup);
                 Assert.Contains("15.5 GB NPU Cap", markup);
                 Assert.Contains("qwen3.5-9b", markup);
                 Assert.Contains("embeddinggemma", markup);
                 Assert.Contains("Configure NPU...", markup);
-
-                var headerPill = cut.Find("button.gs-header-model-pill");
-                Assert.NotNull(headerPill);
-
-                var composerSelect = cut.Find("select.gs-composer-model-select");
-                Assert.Contains("value=\"LocalNpuSidecar\"", composerSelect.InnerHtml);
             }, timeout: TimeSpan.FromSeconds(5));
 
             var configureNpuBtn = cut.FindAll("button.gs-configure-link")
@@ -412,10 +406,10 @@ public sealed class NpuRuntimeAndRagTests
                 Assert.Contains("Offload LocalFastTool turns to NPU", cut.Markup);
             }, timeout: TimeSpan.FromSeconds(5));
 
-            cut.Find("button.gs-composer-util-btn").Click();
+            cut.FindAll("button.gs-modal-nav-item")[1].Click();
             cut.WaitForAssertion(() =>
             {
-                var settingsProviderSelect = cut.Find("div.gs-modal-card select.gs-select");
+                var settingsProviderSelect = cut.Find("#gsProviderSelect");
                 Assert.Contains("value=\"LocalNpuSidecar\"", settingsProviderSelect.InnerHtml);
             }, timeout: TimeSpan.FromSeconds(5));
         }

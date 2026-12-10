@@ -58,6 +58,12 @@
 
     <ProjectReference Include="../../../Glacier.Serve/src/Glacier.Serve/Glacier.Serve.csproj" Condition="Exists('../../../Glacier.Serve/src/Glacier.Serve/Glacier.Serve.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
     <PackageReference Include="Glacier.Serve" Condition="!Exists('../../../Glacier.Serve/src/Glacier.Serve/Glacier.Serve.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Agent/src/Glacier.Agent/Glacier.Agent.csproj" Condition="Exists('../../../Glacier.Agent/src/Glacier.Agent/Glacier.Agent.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Agent" Condition="!Exists('../../../Glacier.Agent/src/Glacier.Agent/Glacier.Agent.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj" Condition="Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.MemEx" Condition="!Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
   </ItemGroup>
 
   <ItemGroup>

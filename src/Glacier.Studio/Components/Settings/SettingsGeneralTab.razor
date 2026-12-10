@@ -43,6 +43,44 @@
         </div>
     </div>
 
+    <div class="gs-setting-card" data-testid="accent-picker-card">
+        <div class="d-flex align-items-center justify-content-between" style="gap: 12px; flex-wrap: wrap;">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Accent Color</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">Allowlisted UI accent palette (zero custom CSS injection).</div>
+            </div>
+            <div class="gs-accent-swatches" role="group" aria-label="Accent color preset">
+                @foreach (var preset in StudioThemeService.Presets)
+                {
+                    bool isSelected = string.Equals(StudioState.AccentPreset, preset.Id, StringComparison.OrdinalIgnoreCase);
+                    <button type="button"
+                            class="gs-accent-swatch @(isSelected ? "active" : "")"
+                            data-testid="accent-swatch-@preset.Id"
+                            aria-pressed="@isSelected.ToString().ToLowerInvariant()"
+                            aria-label="Accent @preset.DisplayName"
+                            title="@preset.DisplayName"
+                            style="background-color: @preset.SwatchHex;"
+                            @onclick="() => StudioState.AccentPreset = preset.Id">
+                    </button>
+                }
+            </div>
+        </div>
+    </div>
+
+    <div class="gs-setting-card">
+        <div class="d-flex align-items-center justify-content-between">
+            <div>
+                <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Compact HUD Mode</div>
+                <div style="font-size: 0.74rem; color: var(--text-muted);">High-density layout for side-by-side coding (Ctrl+Shift+H).</div>
+            </div>
+            <input type="checkbox"
+                   data-testid="compact-hud-toggle"
+                   aria-label="Compact HUD Mode"
+                   @bind="StudioState.IsCompactHudMode"
+                   style="width: 16px; height: 16px; cursor: pointer;" />
+        </div>
+    </div>
+
     <div class="gs-setting-card">
         <div class="d-flex align-items-center justify-content-between">
             <div>

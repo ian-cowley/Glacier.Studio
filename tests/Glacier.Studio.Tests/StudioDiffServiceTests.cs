@@ -1,0 +1,208 @@
+namespace Glacier.Studio.Tests;
+
+using System;
+using System.IO;
+using System.Linq;
+using Glacier.Studio.Services;
+using Xunit;
+
+[Trait("Category", "Unit")]
+public sealed class StudioDiffServiceTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public StudioDiffServiceTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), "glacier_diff_tests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+                Directory.Delete(_tempRoot, recursive: true);
+        }
+        catch { }
+    }
+
+    [Fact]
+    public void BuildUnifiedDiff_UnchangedContent_ReturnsNoChanges()
+    {
+        var diff = StudioDiffService.BuildUnifiedDiff("src/App.cs", "line1\r\nline2\r\n", "line1\nline2\n");
+
+        Assert.False(diff.HasChanges);
+        Assert.False(diff.IsNewFile);
+        Assert.False(diff.IsTruncated);
+        Assert.Equal(0, diff.AddedCount);
+        Assert.Equal(0, diff.RemovedCount);
+        Assert.Empty(diff.Lines);
+        Assert.Equal("", diff.FormattedText);
+    }
+
+    [Fact]
+    public void BuildUnifiedDiff_ModifyMiddleLines_ProducesUnifiedHunkWithContextAndLineNumbers()
+    {
+        string before = string.Join("\n", Enumerable.Range(1, 12).Select(i => $"line {i}"));
+        string after = string.Join("\n", Enumerable.Range(1, 12).Select(i => i == 6 ? "line 6 edited" : $"line {i}")) + "\nadded end";
+
+        var diff = StudioDiffService.BuildUnifiedDiff("src\\Demo.cs", before, after, contextLines: 2);
+
+        Assert.True(diff.HasChanges);
+        Assert.False(diff.IsNewFile);
+        Assert.Equal("src/Demo.cs", diff.Path);
+        Assert.Equal(2, diff.AddedCount);
+        Assert.Equal(1, diff.RemovedCount);
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Header && l.Text == "--- a/src/Demo.cs");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Header && l.Text == "+++ b/src/Demo.cs");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Removed && l.OldLineNumber == 6 && l.Text == "-line 6");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Added && l.NewLineNumber == 6 && l.Text == "+line 6 edited");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Added && l.NewLineNumber == 13 && l.Text == "+added end");
+        Assert.Contains("@@ -", diff.FormattedText);
+    }
+
+    [Fact]
+    public void BuildUnifiedDiff_NewFile_UsesDevNullHeaderAndAllAddedLines()
+    {
+        var diff = StudioDiffService.BuildUnifiedDiff("/NewFile.cs", null, "namespace Demo;\n\npublic class Foo {}\n");
+
+        Assert.True(diff.HasChanges);
+        Assert.True(diff.IsNewFile);
+        Assert.Equal("NewFile.cs", diff.Path);
+        Assert.Equal(3, diff.AddedCount);
+        Assert.Equal(0, diff.RemovedCount);
+        Assert.Equal("--- /dev/null", diff.Lines[0].Text);
+        Assert.Equal("+++ b/NewFile.cs", diff.Lines[1].Text);
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Hunk && l.Text == "@@ -0,0 +1,3 @@");
+    }
+
+    [Fact]
+    public void BuildUnifiedDiff_ExceedingMaxLines_TruncatesCleanlyWhileKeepingTotals()
+    {
+        string before = string.Join("\n", Enumerable.Range(1, 40).Select(i => $"old {i}"));
+        string after = string.Join("\n", Enumerable.Range(1, 40).Select(i => $"new {i}"));
+
+        var diff = StudioDiffService.BuildUnifiedDiff("Big.txt", before, after, contextLines: 1, maxLines: 15);
+
+        Assert.True(diff.IsTruncated);
+        Assert.Equal(15, diff.Lines.Count);
+        Assert.Equal(40, diff.AddedCount);
+        Assert.Equal(40, diff.RemovedCount);
+        Assert.Contains("truncated at 15 lines", diff.Lines[^1].Text);
+    }
+
+    [Fact]
+    public void Baselines_PreserveFirstSnapshotAcrossMultipleEdits_AndEvictOldestWhenBounded()
+    {
+        var svc = new StudioDiffService(maxTrackedBaselines: 8, maxBaselineChars: 4096);
+
+        // First edit captures original content; second edit in same session must NOT overwrite baseline
+        Assert.True(svc.RecordBaselineIfMissing(@"src\Alpha.cs", "v0"));
+        Assert.False(svc.RecordBaselineIfMissing("src/Alpha.cs", "v1"));
+        Assert.True(svc.TryGetBaseline("src/Alpha.cs", out string? alphaBaseline));
+        Assert.Equal("v0", alphaBaseline);
+
+        // Null baseline indicates newly created file (still returns true on TryGetBaseline)
+        Assert.True(svc.RecordBaselineIfMissing("src/Created.cs", null));
+        Assert.False(svc.RecordBaselineIfMissing("src/Created.cs", "after-create"));
+        Assert.True(svc.TryGetBaseline("src/Created.cs", out string? createdBaseline));
+        Assert.Null(createdBaseline);
+
+        // Fill beyond maxTrackedBaselines (8) -> oldest ("src/Alpha.cs") evicted
+        for (int i = 0; i < 8; i++)
+        {
+            svc.RecordBaselineIfMissing($"src/File{i}.cs", $"content {i}");
+        }
+
+        Assert.Equal(8, svc.TrackedBaselineCount);
+        Assert.False(svc.HasBaseline("src/Alpha.cs"));
+
+        svc.ClearSessionBaselines();
+        Assert.Equal(0, svc.TrackedBaselineCount);
+        Assert.False(svc.HasBaseline("src/File0.cs"));
+    }
+
+    [Fact]
+    public void IndexWorkspaceFiles_ExcludesIgnoredDirectories_RespectsMaxFiles_AndCachesUntilInvalidated()
+    {
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "src", "App"));
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "bin", "Debug"));
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "obj", "Release"));
+        Directory.CreateDirectory(Path.Combine(_tempRoot, ".git", "objects"));
+        Directory.CreateDirectory(Path.Combine(_tempRoot, ".glacier", "studio"));
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "node_modules", "pkg"));
+
+        File.WriteAllText(Path.Combine(_tempRoot, "README.md"), "# Studio");
+        File.WriteAllText(Path.Combine(_tempRoot, "src", "App", "Main.cs"), "class Main {}");
+        File.WriteAllText(Path.Combine(_tempRoot, "bin", "Debug", "App.dll"), "ignored");
+        File.WriteAllText(Path.Combine(_tempRoot, "obj", "Release", "tmp.cs"), "ignored");
+        File.WriteAllText(Path.Combine(_tempRoot, ".git", "objects", "obj1"), "ignored");
+        File.WriteAllText(Path.Combine(_tempRoot, ".glacier", "studio", "prefs.json"), "ignored");
+        File.WriteAllText(Path.Combine(_tempRoot, "node_modules", "pkg", "index.js"), "ignored");
+
+        var svc = new StudioDiffService(indexCacheTtl: TimeSpan.FromMinutes(5));
+        var files = svc.IndexWorkspaceFiles(_tempRoot);
+
+        Assert.Equal(["README.md", "src/App/Main.cs"], files);
+
+        // Cache hit does not immediately show newly created file until invalidated
+        File.WriteAllText(Path.Combine(_tempRoot, "src", "App", "Helper.cs"), "class Helper {}");
+        var cachedFiles = svc.IndexWorkspaceFiles(_tempRoot);
+        Assert.DoesNotContain("src/App/Helper.cs", cachedFiles);
+
+        svc.InvalidateWorkspaceIndex(_tempRoot);
+        var refreshedFiles = svc.IndexWorkspaceFiles(_tempRoot);
+        Assert.Contains("src/App/Helper.cs", refreshedFiles);
+
+        // Prioritize touched files in FilterWorkspaceFiles
+        var filtered = svc.FilterWorkspaceFiles(_tempRoot, "cs", prioritizedPaths: ["src/App/Helper.cs"], maxResults: 5);
+        Assert.Equal(["src/App/Helper.cs", "src/App/Main.cs"], filtered);
+
+        // Max files bound is respected
+        svc.InvalidateWorkspaceIndex(_tempRoot);
+        var capped = svc.IndexWorkspaceFiles(_tempRoot, maxFiles: 1);
+        Assert.Single(capped);
+    }
+
+    [Fact]
+    public void IndexWorkspaceFiles_SkipsOutsideSymlinks_WhenSymbolicLinksSupported()
+    {
+        string outsideDir = Path.Combine(Path.GetTempPath(), "glacier_outside_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outsideDir);
+        string outsideFile = Path.Combine(outsideDir, "secret.txt");
+        File.WriteAllText(outsideFile, "top secret");
+
+        try
+        {
+            string insideFile = Path.Combine(_tempRoot, "Inside.cs");
+            File.WriteAllText(insideFile, "class Inside {}");
+
+            string linkFile = Path.Combine(_tempRoot, "escape_link.txt");
+            try
+            {
+                File.CreateSymbolicLink(linkFile, outsideFile);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                // Symlink creation on Windows without Developer Mode / elevation is unavailable
+                return;
+            }
+
+            var svc = new StudioDiffService();
+            var files = svc.IndexWorkspaceFiles(_tempRoot);
+
+            Assert.Contains("Inside.cs", files);
+            Assert.DoesNotContain("escape_link.txt", files);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(outsideDir))
+                    Directory.Delete(outsideDir, recursive: true);
+            }
+            catch { }
+        }
+    }
+}

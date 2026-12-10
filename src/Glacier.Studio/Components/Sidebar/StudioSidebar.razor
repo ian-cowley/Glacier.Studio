@@ -1,38 +1,28 @@
-@using System.IO
 @using Glacier.Studio.Services
 @inject GlacierStudioState StudioState
-@inject GlacierConsoleService ConsoleService
-@inject GlacierWorkspaceGraphService GraphService
-@inject IGlacierFolderPicker FolderPicker
 
-<aside class="gs-sidebar @(IsCollapsed ? "collapsed" : "")" aria-label="Threads and Workspaces">
+<aside class="gs-sidebar @(IsCollapsed ? "collapsed" : "")" aria-label="Conversation History">
     <div class="gs-brand">
-        <div class="gs-brand-mark">G</div>
-        <div style="flex: 1; min-width: 0;">
-            <div class="d-flex align-items-center">
-                <span class="gs-brand-title">Glacier Studio</span>
-                <span class="gs-brand-badge">v2.0</span>
-            </div>
-            <div class="gs-brand-subtitle">Autonomous .NET 10 Environment</div>
-        </div>
+        <div class="gs-brand-mark" aria-hidden="true">G</div>
+        <span class="gs-brand-title text-truncate">Glacier Studio</span>
         <button type="button"
-                class="gs-header-icon-btn"
-                style="padding: 2px 6px;"
+                class="gs-sidebar-icon-btn"
                 @onclick="() => OnToggleCollapse.InvokeAsync()"
-                title="Collapse Sidebar (Ctrl+B)"
+                title="Collapse Sidebar"
                 aria-label="Collapse Sidebar">
             ◂
         </button>
     </div>
 
-    <button type="button" class="gs-new-chat-btn" @onclick="CreateNewChat">
-        <span>+</span> New Thread
+    <button type="button" class="gs-new-chat-btn" @onclick="CreateNewChat" title="New Chat (Ctrl+N)">
+        <span class="gs-new-chat-plus" aria-hidden="true">+</span>
+        <span>New Chat</span>
     </button>
 
     <div class="gs-session-search-box">
         <input class="gs-session-search-input"
-               placeholder="Filter threads..."
-               aria-label="Filter threads"
+               placeholder="Search chats..."
+               aria-label="Search conversations"
                @bind="StudioState.SessionSearchQuery"
                @bind:event="oninput" />
         @if (!string.IsNullOrEmpty(StudioState.SessionSearchQuery))
@@ -40,14 +30,14 @@
             <button type="button"
                     class="gs-search-clear-btn"
                     @onclick='() => StudioState.SessionSearchQuery = ""'
-                    aria-label="Clear thread filter"
-                    title="Clear filter">✕</button>
+                    aria-label="Clear search"
+                    title="Clear search">✕</button>
         }
     </div>
 
     <div class="gs-sessions-section">
         <div class="gs-section-label">
-            <span>Threads</span>
+            <span>History</span>
             <span class="gs-session-count-badge">@StudioState.Sessions.Count</span>
         </div>
 
@@ -57,7 +47,7 @@
 
         @if (filtered.Count == 0)
         {
-            <div class="gs-no-sessions">No matching threads</div>
+            <div class="gs-no-sessions">No matching conversations</div>
         }
 
         @foreach (var s in filtered)
@@ -86,7 +76,7 @@
                              title="@s.Title (double-click to rename)"
                              @ondblclick:stopPropagation="true"
                              @ondblclick="() => StartRename(s)">@s.Title</div>
-                        <div class="gs-session-time">@s.UpdatedAt.ToString("HH:mm") · @s.Messages.Count msgs</div>
+                        <div class="gs-session-time">@s.UpdatedAt.ToString("HH:mm")</div>
                     }
                 </div>
                 @if (StudioState.Sessions.Count > 1)
@@ -95,98 +85,21 @@
                             class="gs-session-delete"
                             @onclick:stopPropagation="true"
                             @onclick="() => DeleteSession(s.Id)"
-                            aria-label="Delete thread @s.Title"
-                            title="Delete thread">✕</button>
+                            aria-label="Delete conversation @s.Title"
+                            title="Delete conversation">✕</button>
                 }
             </div>
         }
     </div>
 
-    <div class="gs-projects-section">
-        <div class="gs-section-label">
-            <span>Projects</span>
-            <button type="button"
-                    class="gs-project-add-btn"
-                    @onclick="BrowseOrToggleProjectInputAsync"
-                    aria-label="Select project folder"
-                    title="Select project folder">+</button>
-        </div>
-        @if (ShowAddProjectInput)
-        {
-            <div class="gs-project-input-row">
-                <input class="gs-project-path-input"
-                       placeholder="C:\path\to\project"
-                       aria-label="Project directory path"
-                       @bind="NewProjectPath"
-                       @bind:event="oninput"
-                       @onkeydown="HandleNewProjectKeyDown" />
-                <button type="button" class="gs-project-confirm-btn" @onclick="AddAndSwitchProject" title="Set project">Go</button>
-            </div>
-            @if (!string.IsNullOrEmpty(ProjectSwitchError))
-            {
-                <div class="gs-project-error" role="alert">@ProjectSwitchError</div>
-            }
-        }
-        <div class="gs-projects-list">
-            @foreach (var proj in StudioState.Projects)
-            {
-                bool isActiveProj = string.Equals(proj, StudioState.ActiveWorkspaceRoot, StringComparison.OrdinalIgnoreCase);
-                string projName = Path.GetFileName(proj.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                if (string.IsNullOrEmpty(projName)) projName = proj;
-                <div class="gs-project-item @(isActiveProj ? "active" : "")"
-                     role="button"
-                     tabindex="0"
-                     @onclick="() => SwitchWorkspaceProject(proj)"
-                     @onkeydown="(e) => HandleProjectKeyDown(e, proj)"
-                     title="@proj">
-                    <span class="gs-status-dot @(isActiveProj ? "online" : "idle")"></span>
-                    <span class="gs-project-name">@projName</span>
-                    @if (StudioState.Projects.Count > 1 && !isActiveProj)
-                    {
-                        <button type="button"
-                                class="gs-session-delete"
-                                @onclick:stopPropagation="true"
-                                @onclick="() => RemoveWorkspaceProject(proj)"
-                                aria-label="Remove project @projName"
-                                title="Remove project">✕</button>
-                    }
-                </div>
-            }
-        </div>
-    </div>
-
     <div class="gs-sidebar-footer">
-        <div class="gs-workspace-row">
-            <span class="gs-status-dot online"></span>
-            <button type="button"
-                    class="gs-workspace-pill gs-workspace-btn"
-                    @onclick="BrowseOrToggleProjectInputAsync"
-                    title="@ConsoleService.CurrentWorkingDirectory (click to select project folder)">
-                @Path.GetFileName(ConsoleService.CurrentWorkingDirectory)
-            </button>
-            @if (GraphService.IsIndexing)
-            {
-                <span class="gs-indexing-pill" style="margin-left:auto;">Indexing...</span>
-            }
-            else
-            {
-                <span style="margin-left:auto; color:var(--text-muted); font-size:0.68rem;">@GraphService.NodeCount symbols</span>
-            }
-        </div>
-        <div class="gs-zoom-row" title="UI Zoom">
-            <span class="gs-zoom-label">Zoom</span>
-            <div class="gs-zoom-controls">
-                <button type="button" class="gs-zoom-btn" @onclick="() => StudioState.ZoomOut()" title="Zoom Out (-10%)">-</button>
-                <button type="button" class="gs-zoom-value" @onclick="() => StudioState.ResetZoom()" title="Reset Zoom (100%)">@(StudioState.UiZoomPercent)%</button>
-                <button type="button" class="gs-zoom-btn" @onclick="() => StudioState.ZoomIn()" title="Zoom In (+10%)">+</button>
-            </div>
-        </div>
         <button type="button"
-                class="gs-settings-trigger-btn"
-                @onclick='() => OnOpenSettings.InvokeAsync("models")'
-                title="Configure Models, Runtimes, Cluster, MCP &amp; Security">
-            <span>Settings &amp; Connections</span>
-            <span style="color:var(--text-muted); font-size:0.75rem;">⚙</span>
+                class="gs-settings-trigger-btn gs-settings-cog-btn gs-sidebar-setup-btn"
+                @onclick='() => OnOpenSettings.InvokeAsync("general")'
+                aria-label="Settings and Setup"
+                title="Setup &amp; Settings (Ctrl+,)">
+            <span class="gs-cog-icon" aria-hidden="true">⚙</span>
+            <span class="gs-cog-label">Setup</span>
         </button>
     </div>
 </aside>
@@ -198,9 +111,6 @@
     [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
     [Parameter] public EventCallback OnWorkspaceSwitched { get; set; }
 
-    private bool ShowAddProjectInput { get; set; }
-    private string NewProjectPath { get; set; } = "";
-    private string ProjectSwitchError { get; set; } = "";
     private string? _renamingSessionId;
     private string _renameDraft = "";
 
@@ -255,73 +165,5 @@
         {
             _renamingSessionId = null;
         }
-    }
-
-    private async Task BrowseOrToggleProjectInputAsync()
-    {
-        if (FolderPicker.HasNativePicker)
-        {
-            string? selected = await FolderPicker.PickFolderAsync(StudioState.ActiveWorkspaceRoot);
-            if (!string.IsNullOrWhiteSpace(selected) && StudioState.SwitchProject(selected))
-            {
-                await OnWorkspaceSwitched.InvokeAsync();
-                ShowAddProjectInput = false;
-                ProjectSwitchError = "";
-            }
-            return;
-        }
-
-        ShowAddProjectInput = !ShowAddProjectInput;
-        ProjectSwitchError = "";
-        if (ShowAddProjectInput && string.IsNullOrWhiteSpace(NewProjectPath))
-        {
-            NewProjectPath = StudioState.ActiveWorkspaceRoot;
-        }
-    }
-
-    private async Task AddAndSwitchProject()
-    {
-        ProjectSwitchError = "";
-        if (!StudioState.SwitchProject(NewProjectPath))
-        {
-            ProjectSwitchError = "Directory not found.";
-            return;
-        }
-        await OnWorkspaceSwitched.InvokeAsync();
-        ShowAddProjectInput = false;
-    }
-
-    private async Task HandleNewProjectKeyDown(KeyboardEventArgs e)
-    {
-        if (e.Key == "Enter")
-        {
-            await AddAndSwitchProject();
-        }
-        else if (e.Key == "Escape")
-        {
-            ShowAddProjectInput = false;
-            ProjectSwitchError = "";
-        }
-    }
-
-    private async Task SwitchWorkspaceProject(string projectPath)
-    {
-        if (StudioState.SwitchProject(projectPath))
-        {
-            await OnWorkspaceSwitched.InvokeAsync();
-        }
-    }
-
-    private void HandleProjectKeyDown(KeyboardEventArgs e, string projectPath)
-    {
-        if (e.Key == "Enter" || e.Key == " ")
-        {
-            _ = SwitchWorkspaceProject(projectPath);
-        }
-    }
-
-    private void RemoveWorkspaceProject(string projectPath)
-    {
-        StudioState.RemoveProject(projectPath);
     }
 }

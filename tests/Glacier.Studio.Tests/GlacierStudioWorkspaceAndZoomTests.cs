@@ -58,6 +58,7 @@ public sealed class GlacierStudioWorkspaceAndZoomTests : IDisposable
         var ctx = new TestContext();
         ctx.JSInterop.Mode = JSRuntimeMode.Loose;
         var factory = new StubHttpClientFactory();
+        state.ConfigureStrixHttpClient(factory.CreateClient("strix"));
         var consoleSvc = new GlacierConsoleService(state.ActiveWorkspaceRoot);
         var graphSvc = new GlacierWorkspaceGraphService(state.ActiveWorkspaceRoot);
         var docSvc = new GlacierDocTreePreviewService();
@@ -156,20 +157,26 @@ public sealed class GlacierStudioWorkspaceAndZoomTests : IDisposable
         using var ctx = CreateTestContext(state);
         var cut = ctx.RenderComponent<GlacierStudioMain>();
 
+        // Workspace picker lives in the top-left of the middle chat header (not sidebar footer)
+        Assert.NotEmpty(cut.FindAll(".gs-chat-header .gs-workspace-pill"));
+        Assert.NotEmpty(cut.FindAll(".gs-chat-header .gs-project-add-btn"));
+        Assert.Empty(cut.FindAll(".gs-sidebar-footer .gs-workspace-pill"));
+
         // Open project path input and switch to ProjectBeta
         cut.Find(".gs-project-add-btn").Click();
         cut.Find(".gs-project-path-input").Input(_projectB);
         cut.Find(".gs-project-confirm-btn").Click();
 
         Assert.Equal(_projectB, state.ActiveWorkspaceRoot);
-        Assert.Contains("ProjectBeta", cut.Find(".gs-workspace-pill").TextContent);
+        Assert.Contains("ProjectBeta", cut.Find(".gs-chat-header .gs-workspace-pill").TextContent);
 
-        // Zoom in, zoom out, reset via sidebar zoom controls
-        cut.Find("button[title='Zoom In (+10%)']").Click();
+        // Zoom in, zoom out, reset via Settings -> General & Appearance zoom controls
+        cut.Find("button.gs-settings-trigger-btn").Click();
+        cut.Find("button.gs-zoom-btn[title='Zoom In']").Click();
         Assert.Equal("110", cut.Find(".gs-container").GetAttribute("data-ui-zoom"));
         Assert.Equal("110%", cut.Find(".gs-zoom-value").TextContent.Trim());
 
-        cut.Find("button[title='Zoom Out (-10%)']").Click();
+        cut.Find("button.gs-zoom-btn[title='Zoom Out']").Click();
         Assert.Equal("100", cut.Find(".gs-container").GetAttribute("data-ui-zoom"));
     }
 
