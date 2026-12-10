@@ -1145,7 +1145,8 @@ public class GlacierAgentEngineTests
                           "wire_bytes_saved_pct": 8.0,
                           "members": [
                             {"id":"lead","role":"lead","backend":"local","transport":"local","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"ewma_tok_s":25.3},
-                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"ewma_tok_s":31.8}
+                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"ewma_tok_s":31.8},
+                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","model":"gpt-oss-20b","enabled":true,"healthy":true,"ewma_tok_s":18.4}
                           ]
                         }
                         """,
@@ -1182,6 +1183,256 @@ public class GlacierAgentEngineTests
                 Content = new ByteArrayContent(oversized)
             };
             return Task.FromResult(resp);
+        }
+    }
+
+    [Fact]
+    public void ApplySurgicalTextEdit_PreservesCrLf_EnforcesUniqueness_AndReportsClosestLineHint()
+    {
+        string crlfSource = "int alpha = 1;\r\nint beta = 2;\r\nint gamma = 3;\r\n";
+
+        var (ok1, updated1, count1, err1) = GlacierAgentEngine.ApplySurgicalTextEdit(
+            crlfSource,
+            "int beta = 2;",
+            "int beta = 42;");
+
+        Assert.True(ok1, err1);
+        Assert.Equal(1, count1);
+        Assert.Equal("int alpha = 1;\r\nint beta = 42;\r\nint gamma = 3;\r\n", updated1);
+
+        // Duplicate match requires replace_all or more context
+        string dupSource = "return 0;\nfoo();\nreturn 0;\n";
+        var (okDup, _, _, errDup) = GlacierAgentEngine.ApplySurgicalTextEdit(dupSource, "return 0;", "return 1;", replaceAll: false);
+        Assert.False(okDup);
+        Assert.Contains("matched 2 locations", errDup);
+
+        var (okAll, updatedAll, countAll, errAll) = GlacierAgentEngine.ApplySurgicalTextEdit(dupSource, "return 0;", "return 1;", replaceAll: true);
+        Assert.True(okAll, errAll);
+        Assert.Equal(2, countAll);
+        Assert.DoesNotContain("return 0;", updatedAll);
+
+        // Missing snippet reports closest line numbers
+        var (okMiss, _, _, errMiss) = GlacierAgentEngine.ApplySurgicalTextEdit(crlfSource, "int beta = 999;", "int beta = 0;");
+        Assert.False(okMiss);
+        Assert.Contains("L2:", errMiss);
+    }
+
+    [Fact]
+    public async Task Round4Harness_EditFile_ReadDedup_BinaryGuard_PromptOrder_And_LocalHistoryBudget()
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("glacier_r4_harness_").FullName;
+        string ws = Path.Combine(tempRoot, "ws");
+        Directory.CreateDirectory(ws);
+        File.WriteAllText(Path.Combine(ws, "app.cs"), "public class Demo\r\n{\r\n    public int Value => 10;\r\n}\r\n");
+        File.WriteAllBytes(Path.Combine(ws, "blob.bin"), [0x7F, 0x45, 0x4C, 0x46, 0x00, 0x01, 0x02]);
+
+        try
+        {
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"blob.bin\"}}</tool_call>");
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"app.cs\"}}</tool_call>");
+            mockHttp.QueueResponse("First inspection complete.");
+            // Turn 2 (new user prompt): re-reading unchanged app.cs hits cross-turn _readFileDedupCache!
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"app.cs\"}}</tool_call>");
+            // Surgical edit_file invalidates dedup cache and preserves CRLF
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"app.cs\",\"old_text\":\"public int Value => 10;\",\"new_text\":\"public int Value => 99;\"}}</tool_call>");
+            // Reading after edit_file reads updated content cleanly!
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"app.cs\"}}</tool_call>");
+            // Workspace escape blocked
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"../escape.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}}</tool_call>");
+            mockHttp.QueueResponse("Completed verification.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                SelectedModel = "qwen4-35b-a3b",
+                IsAgentMode = true,
+                MaxAgentTurns = 10,
+                RequireDestructiveApproval = false,
+                EnableThinkingMode = false
+            };
+
+            // Seed > 6 messages & > 8K chars to verify expanded local history retention (up to 24 msgs / 32K chars)
+            for (int i = 0; i < 4; i++)
+            {
+                state.ActiveSession.Messages.Add(new ChatMessage { Role = "user", Content = $"Prior Question {i}: " + new string('q', 1200) });
+                state.ActiveSession.Messages.Add(new ChatMessage { Role = "assistant", Content = $"Prior Answer {i}: " + new string('a', 1200) });
+            }
+
+            using var console = new GlacierConsoleService(ws);
+            var doc = new GlacierDocTreePreviewService(ws);
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, console, doc, new GlacierMcpManager());
+
+            await engine.ProcessUserMessageAsync("Inspect and update app.cs");
+            await engine.ProcessUserMessageAsync("Re-read app.cs, edit it, and verify");
+
+            // Check prefix-cache-stable system prompt ordering & Fast non-thinking flag on Turn 1 request
+            string turn1Body = mockHttp.CapturedRequests[0].Content;
+            using var reqDoc = JsonDocument.Parse(turn1Body);
+            Assert.False(reqDoc.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            var msgs = reqDoc.RootElement.GetProperty("messages");
+            string sysPrompt = msgs[0].GetProperty("content").GetString() ?? "";
+            int idxTools = sysPrompt.IndexOf("## AVAILABLE TOOLS:", StringComparison.Ordinal);
+            int idxDyn = sysPrompt.IndexOf("## CURRENT WORKSPACE & SESSION CONTEXT:", StringComparison.Ordinal);
+            Assert.True(idxTools > 0 && idxDyn > idxTools, "Static tools block must precede dynamic session context.");
+
+            // Prior messages beyond old 6-message / 6K-char cap must be preserved
+            Assert.Contains("Prior Question 0:", turn1Body);
+
+            var toolResults = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Contains("binary file", toolResults[0].Content, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("public int Value => 10;", toolResults[1].Content);
+            Assert.Contains("[Already in context]", toolResults[2].Content);
+            Assert.Contains("Successfully applied 1 edit(s)", toolResults[3].Content);
+            Assert.Contains("public int Value => 99;", toolResults[4].Content);
+            Assert.True(toolResults[5].IsError);
+
+            string diskText = File.ReadAllText(Path.Combine(ws, "app.cs"));
+            Assert.Equal("public class Demo\r\n{\r\n    public int Value => 99;\r\n}\r\n", diskText);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StrixTeam_LiveStreamingTelemetry_And_PreferTeamDispatchMode_Work()
+    {
+        var strixHandler = new StrixMockHttpHandler();
+        string tempWs = Directory.CreateTempSubdirectory("glacier_r4_team_").FullName;
+        Directory.CreateDirectory(Path.Combine(tempWs, "src"));
+        File.WriteAllText(Path.Combine(tempWs, "README.md"), "# R4 Workspace");
+
+        try
+        {
+            using var strixHttp = new HttpClient(strixHandler);
+            using var state = new GlacierStudioState(tempWs, strixHttp)
+            {
+                StrixTeamEnabled = true,
+                StrixTeamEndpoint = "http://127.0.0.1:8085",
+                PreferTeamDispatchMode = true
+            };
+            await state.RefreshStrixTeamAsync();
+            Assert.Equal(3, state.OnlineTeamNodeCount);
+
+            // Verify live state transition helper sequence
+            state.BeginLiveTeamRun([new LiveTeamTaskStatus { Id = "risks", Member = "a7-177", Status = "running" }]);
+            state.ApplyLiveTeamStreamEvent(new Glacier.Agent.Llm.StrixTeamStreamEvent(
+                Glacier.Agent.Llm.StrixTeamStreamEventKind.WorkerDone,
+                "worker_done",
+                TaskId: "risks",
+                Member: "a7-177",
+                Ok: true,
+                LatencyMs: 123.0,
+                Content: "Found 0 risks"));
+            Assert.Equal("done", state.LiveDispatchTasks.Single().Status);
+            Assert.Equal(123.0, state.LiveDispatchTasks.Single().LatencyMs);
+
+            state.ApplyLiveTeamStreamEvent(new Glacier.Agent.Llm.StrixTeamStreamEvent(
+                Glacier.Agent.Llm.StrixTeamStreamEventKind.SynthesisStart,
+                "synthesis_start",
+                Member: "lead"));
+            Assert.True(state.IsSynthesisRunning);
+
+            using var console = new GlacierConsoleService(tempWs);
+            var doc = new GlacierDocTreePreviewService(tempWs);
+            using var engine = new GlacierAgentEngine(strixHttp, state, console, doc, new GlacierMcpManager());
+
+            // Non-slash prompt automatically routes through Team Dispatch when PreferTeamDispatchMode = true!
+            await engine.ProcessUserMessageAsync("Review README.md architecture");
+            Assert.Single(strixHandler.DispatchBodies);
+            using var dispDoc = JsonDocument.Parse(strixHandler.DispatchBodies[0]);
+            var risksTask = dispDoc.RootElement.GetProperty("tasks").EnumerateArray()
+                .First(t => t.GetProperty("id").GetString() == "risks");
+            Assert.Equal("a7-177", risksTask.GetProperty("prefer_member").GetString());
+            string risksPrompt = risksTask.GetProperty("messages")[1].GetProperty("content").GetString() ?? "";
+            Assert.StartsWith("Active Workspace Snapshot:", risksPrompt);
+            Assert.Contains("Merged team synthesis", state.ActiveSession.Messages.Last().Content);
+        }
+        finally
+        {
+            try { Directory.Delete(tempWs, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ContainsSensitiveSecretTarget_BlocksDotEnvAndVaults_AllowsTemplates()
+    {
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget(".env", out _));
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget(@"C:\repo\sub\.env.local", out _));
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget("cat .env.production", out _));
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget("/root/.vault_pass", out _));
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget(".strix_cluster_psk", out _));
+        Assert.True(GlacierAgentEngine.ContainsSensitiveSecretTarget("http-client.private.env.json", out _));
+
+        Assert.False(GlacierAgentEngine.ContainsSensitiveSecretTarget(".env.example", out _));
+        Assert.False(GlacierAgentEngine.ContainsSensitiveSecretTarget("sub/.env.template", out _));
+        Assert.False(GlacierAgentEngine.ContainsSensitiveSecretTarget(".env.sample", out _));
+        Assert.False(GlacierAgentEngine.ContainsSensitiveSecretTarget("Services/EnvironmentHelper.cs", out _));
+    }
+
+    [Fact]
+    public async Task ThinkModeAndSameTurnDuplicateToolCallGuard_WorkAsExpected()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_r4_think_dup_").FullName;
+        try
+        {
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse(
+                "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo hello_once\"}}</tool_call>\n" +
+                "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo hello_once\"}}</tool_call>");
+            mockHttp.QueueResponse("Done.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                SelectedModel = "qwen4-35b-a3b",
+                IsAgentMode = true,
+                MaxAgentTurns = 4,
+                RequireDestructiveApproval = false,
+                EnableThinkingMode = true
+            };
+
+            using var console = new GlacierConsoleService(ws);
+            var doc = new GlacierDocTreePreviewService(ws);
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, console, doc, new GlacierMcpManager());
+
+            await engine.ProcessUserMessageAsync("Run echo hello_once");
+
+            using var reqDoc = JsonDocument.Parse(mockHttp.CapturedRequests[0].Content);
+            Assert.True(reqDoc.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+
+            var toolResults = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Equal(2, toolResults.Count);
+            Assert.Contains("hello_once", toolResults[0].Content);
+            Assert.Contains("[Duplicate call skipped]", toolResults[1].Content);
+            Assert.False(toolResults[1].IsError);
+
+            // Diverse-model resolver picks gpt-oss-20b over qwen siblings and returns null on homogeneous fleets
+            var diverse = new Glacier.Agent.Llm.StrixTeamStatus
+            {
+                Members =
+                [
+                    new() { Id = "lead", Model = "qwen4-35b-a3b", Enabled = true, Healthy = true },
+                    new() { Id = "beast-108", Model = "qwen3.6-35b-a3b", Enabled = true, Healthy = true },
+                    new() { Id = "a7-177", Model = "gpt-oss-20b", Enabled = true, Healthy = true }
+                ]
+            };
+            Assert.Equal("a7-177", GlacierAgentEngine.ResolveDiverseRisksMember(diverse));
+            var homogeneous = new Glacier.Agent.Llm.StrixTeamStatus
+            {
+                Members =
+                [
+                    new() { Id = "lead", Model = "qwen4-35b-a3b", Enabled = true, Healthy = true },
+                    new() { Id = "worker-101", Model = "qwen4-35b-a3b-compact", Enabled = true, Healthy = true }
+                ]
+            };
+            Assert.Null(GlacierAgentEngine.ResolveDiverseRisksMember(homogeneous));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
         }
     }
 }

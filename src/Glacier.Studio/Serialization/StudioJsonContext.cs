@@ -19,6 +19,8 @@ public sealed class StudioPreferencesPayload
     public bool AutoExpandToolCards { get; set; } = false;
     public int MaxAgentTurns { get; set; } = 10;
     public bool RequireDestructiveApproval { get; set; } = true;
+    public bool? EnableThinkingMode { get; set; }
+    public bool? PreferTeamDispatchMode { get; set; }
     public List<RemoteNodeProfile> RemoteNodes { get; set; } = new();
     public string? ActiveRemoteNodeId { get; set; }
     public StrixTeamConfig? StrixTeam { get; set; }

@@ -277,7 +277,39 @@
         }
     </div>
 
-    <!-- 4. Last Parallel Dispatch Card -->
+    <!-- 4. Live & Last Parallel Dispatch Card -->
+    @if (StudioState.IsTeamDispatchActive && StudioState.LiveDispatchTasks.Count > 0)
+    {
+        <div class="gs-agents-card" data-testid="strix-live-dispatch">
+            <div class="gs-agents-section-title">
+                <span>Live Parallel Dispatch</span>
+                @if (StudioState.IsSynthesisRunning)
+                {
+                    <span class="gs-speedup-pill">∑ Synthesizing…</span>
+                }
+            </div>
+            <div class="gs-dispatch-chips">
+                @foreach (var lt in StudioState.LiveDispatchTasks)
+                {
+                    string statusClass = lt.Status == "done" ? "ok" : (lt.Status == "error" ? "err" : "running");
+                    string dotClass = lt.Status == "done" ? "online" : (lt.Status == "error" ? "missing" : "starting");
+                    <span class="gs-dispatch-chip @statusClass">
+                        <span class="gs-status-dot @dotClass"></span>
+                        <span>@lt.Id → @lt.Member</span>
+                        @if (lt.LatencyMs > 0)
+                        {
+                            <span>@FormatDurationMs(lt.LatencyMs)</span>
+                        }
+                        else
+                        {
+                            <span>…</span>
+                        }
+                    </span>
+                }
+            </div>
+        </div>
+    }
+
     @if (StudioState.LastTeamDispatch is { } dispatch)
     {
         <div class="gs-agents-card" data-testid="strix-last-dispatch">
@@ -319,6 +351,22 @@
                             <span>∑ @synth.Member</span>
                             <span>@FormatDurationMs(synth.LatencyMs)</span>
                         </span>
+                    }
+                </div>
+
+                <div class="gs-dispatch-details-list" data-testid="strix-worker-details">
+                    @foreach (var t in dispatch.Tasks)
+                    {
+                        string memberLabel = string.IsNullOrWhiteSpace(t.Member) ? t.Id : t.Member;
+                        <details class="gs-worker-detail-item">
+                            <summary class="gs-worker-detail-summary">
+                                <span><code>@t.Id</code> → <strong>@memberLabel</strong></span>
+                                <span class="text-muted">@FormatDurationMs(t.LatencyMs)</span>
+                            </summary>
+                            <div class="gs-worker-detail-body">
+                                @(t.Ok ? t.Content : $"Error: {t.Error}")
+                            </div>
+                        </details>
                     }
                 </div>
             }

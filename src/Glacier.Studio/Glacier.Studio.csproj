@@ -7,8 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.4.3</Version>
-    <PackageReleaseNotes>v1.4.3: Aligned Glacier.Inference 1.13.1, Glacier.Cluster 1.4.4, Glacier.Rag 1.5.1, and Glacier.Serve 1.9.8 dependencies.</PackageReleaseNotes>
+    <Version>1.5.0</Version>
+    <PackageReleaseNotes>v1.5.0: Added surgical edit_file tool, prefix-cache-stable static-first prompt ordering, 32K/24-msg local history compaction, read_file dedup/binary/PDF guards, SafeAgents secret boundary (.env/vaults), explicit Fast/Think enable_thinking toggle with unmatched &lt;/think&gt; fallback, same-turn duplicate tool call guard, Direct/Team streaming SSE dispatch with dynamic diverse-model PreferMember routing, and Glacier.Agent 1.9.0 / Glacier.Serve 1.9.9 alignment.</PackageReleaseNotes>
     <ApplicationTitle>Glacier Agent Studio (Antigravity 2)</ApplicationTitle>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

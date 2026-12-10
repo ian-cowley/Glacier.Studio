@@ -151,8 +151,32 @@
                                     data-testid="composer-approval-pill"
                                     aria-pressed="@(!StudioState.RequireDestructiveApproval).ToString().ToLowerInvariant()"
                                     @onclick="ToggleApprovalMode"
-                                    title="@(StudioState.RequireDestructiveApproval ? "Ask before write_file, delete_file, or run_command (click to switch to Auto)" : "Auto-approve mutating tools (click to switch to Ask)")">
+                                    title="@(StudioState.RequireDestructiveApproval ? "Ask before edit_file, write_file, delete_file, or run_command (click to switch to Auto)" : "Auto-approve mutating tools (click to switch to Ask)")">
                                 @(StudioState.RequireDestructiveApproval ? "Ask" : "Auto")
+                            </button>
+                        }
+
+                        @if (StudioState.StrixTeamEnabled && StudioState.OnlineTeamNodeCount > 0)
+                        {
+                            <button type="button"
+                                    class="gs-composer-chip @(StudioState.PreferTeamDispatchMode ? "active" : "")"
+                                    data-testid="composer-mode-pill"
+                                    aria-pressed="@StudioState.PreferTeamDispatchMode.ToString().ToLowerInvariant()"
+                                    @onclick="ToggleTeamDispatchMode"
+                                    title="@(StudioState.PreferTeamDispatchMode ? "Route prompts across the 4-node Strix Team (click for Direct mode)" : "Single-node direct chat (click to fan out across Strix Team)")">
+                                @(StudioState.PreferTeamDispatchMode ? $"Team {StudioState.OnlineTeamNodeCount}×" : "Direct")
+                            </button>
+                        }
+
+                        @if (IsLocalModelProviderSelected())
+                        {
+                            <button type="button"
+                                    class="gs-composer-chip @(StudioState.EnableThinkingMode ? "active" : "")"
+                                    data-testid="composer-think-pill"
+                                    aria-pressed="@StudioState.EnableThinkingMode.ToString().ToLowerInvariant()"
+                                    @onclick="ToggleThinkingMode"
+                                    title="@(StudioState.EnableThinkingMode ? "Thinking enabled for deep reasoning (click for Fast non-thinking mode)" : "Fast mode: skips long thinking traces (click to enable Thinking)")">
+                                @(StudioState.EnableThinkingMode ? "Think" : "Fast")
                             </button>
                         }
 
@@ -515,6 +539,25 @@
     {
         StudioState.RequireDestructiveApproval = !StudioState.RequireDestructiveApproval;
     }
+
+    private void ToggleTeamDispatchMode()
+    {
+        StudioState.PreferTeamDispatchMode = !StudioState.PreferTeamDispatchMode;
+    }
+
+    private void ToggleThinkingMode()
+    {
+        StudioState.EnableThinkingMode = !StudioState.EnableThinkingMode;
+    }
+
+    private bool IsLocalModelProviderSelected() =>
+        StudioState.Provider is ModelServerProvider.LocalGlacierInference
+            or ModelServerProvider.LocalGlacierDistributed
+            or ModelServerProvider.LocalNpuSidecar
+            or ModelServerProvider.LocalOllama
+            or ModelServerProvider.LocalLMStudio
+            or ModelServerProvider.LocalCustom
+            or ModelServerProvider.ClusterBeastCoder;
 
     private string GetCompactTargetLabel()
     {

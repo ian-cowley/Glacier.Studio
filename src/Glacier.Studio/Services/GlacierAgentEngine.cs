@@ -32,6 +32,7 @@ public class GlacierAgentEngine : IDisposable
     private readonly SemaphoreSlim _turnLock = new(1, 1);
     private readonly object _ctsLock = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _scheduledTimers = new();
+    private readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, long ByteLen, int CharLen, bool WasTruncated)> _readFileDedupCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _routineRunnerCts = new();
     private CancellationTokenSource? _currentCts;
     private bool _disposed;
@@ -247,6 +248,18 @@ public class GlacierAgentEngine : IDisposable
             return;
         }
 
+        if (_state.PreferTeamDispatchMode &&
+            _state.StrixTeamEnabled &&
+            _state.OnlineTeamNodeCount > 0)
+        {
+            await RunStrixTeamSlashCommandAsync(session, prompt, ct).ConfigureAwait(false);
+            if (_state.Sessions.Contains(session))
+            {
+                await _state.SaveSessionToDiskAsync(session, CancellationToken.None).ConfigureAwait(false);
+            }
+            return;
+        }
+
         await RunAgentLoopAsync(session, workspaceRoot, prompt, ct, isScheduled).ConfigureAwait(false);
     }
 
@@ -292,6 +305,7 @@ public class GlacierAgentEngine : IDisposable
             case "/clear":
             case "/reset":
                 CancelAllScheduledTimers();
+                InvalidateSessionReadCache(session.Id);
                 session.Messages.Clear();
                 session.WorkingMemory = new StudioWorkingMemory();
                 _state.ActiveContextTokens = 0;
@@ -1046,6 +1060,7 @@ public class GlacierAgentEngine : IDisposable
         string mentionedFilesContext = ResolveAtFileMentions(session, initialPrompt, workspaceRoot, isLocalModel);
 
         int turnToolCallsExecuted = 0;
+        int thinkingLoopNudgeCount = 0;
         string lastToolSignature = "";
         int consecutiveDuplicateToolCalls = 0;
         var executedReadOnlyToolSignatures = new HashSet<string>(StringComparer.Ordinal);
@@ -1388,6 +1403,7 @@ public class GlacierAgentEngine : IDisposable
                     _state.ExecutionStatus = AgentExecutionStatus.ExecutingTools;
                     int cycleNewToolCalls = 0;
                     int cycleDuplicateToolCalls = 0;
+                    var sameTurnToolSignatures = new HashSet<string>(StringComparer.Ordinal);
 
                     for (int tcIdx = 0; tcIdx < streamResult.ToolCalls.Count; tcIdx++)
                     {
@@ -1399,6 +1415,7 @@ public class GlacierAgentEngine : IDisposable
 
                         string sig = NormalizeToolSignature(toolCall.Name, toolCall.Arguments);
                         bool isReadOnly = IsReadOnlyCacheableTool(toolCall.Name);
+                        bool isSameTurnDuplicate = !sameTurnToolSignatures.Add(sig);
                         bool isDisallowedByPolicy = analyzedIntent?.AllowedTools is { Count: > 0 } allowed &&
                             !string.Equals(toolCall.Name, "team_dispatch", StringComparison.OrdinalIgnoreCase) &&
                             !allowed.Contains(toolCall.Name, StringComparer.OrdinalIgnoreCase);
@@ -1425,16 +1442,18 @@ public class GlacierAgentEngine : IDisposable
                             toolRecord.ResultOutput = toolResult;
                             _consoleService.AddLog("CLAVIER", $"Blocked disallowed tool call '{toolCall.Name}' under {analyzedIntent!.Archetype} policy.");
                         }
-                        else if (isReadOnly && executedReadOnlyToolSignatures.Contains(sig))
+                        else if (isSameTurnDuplicate || (isReadOnly && executedReadOnlyToolSignatures.Contains(sig)))
                         {
                             cycleDuplicateToolCalls++;
                             isToolSuccess = true;
                             toolRecord.IsPending = false;
                             toolRecord.IsSuccess = true;
                             toolRecord.Duration = TimeSpan.Zero;
-                            toolResult = $"[Duplicate call skipped] `{toolCall.Name}` with these exact arguments was already executed earlier in this turn and its full output is already in your context. Do not repeat it — inspect different files/paths or provide your final answer now.";
+                            toolResult = isSameTurnDuplicate && !isReadOnly
+                                ? $"[Duplicate call skipped] Exact duplicate `{toolCall.Name}` call within this turn was already executed above."
+                                : $"[Duplicate call skipped] `{toolCall.Name}` with these exact arguments was already executed earlier in this turn and its full output is already in your context. Do not repeat it — inspect different files/paths or provide your final answer now.";
                             toolRecord.ResultOutput = toolResult;
-                            _consoleService.AddLog("CLAVIER", $"Short-circuited duplicate read-only tool call: {toolCall.Name}");
+                            _consoleService.AddLog("CLAVIER", $"Short-circuited duplicate tool call: {toolCall.Name}");
                         }
                         else
                         {
@@ -1544,6 +1563,21 @@ public class GlacierAgentEngine : IDisposable
                     // synthesize a ground-truth report from Working Memory, Knowledge Graph, and executed tool outputs.
                     if (currentAssistantMsg != null && string.IsNullOrWhiteSpace(currentAssistantMsg.Content))
                     {
+                        if (!string.IsNullOrWhiteSpace(currentAssistantMsg.ThinkingContent) &&
+                            !isSynthesisTurn &&
+                            currentTurn < maxTurns &&
+                            thinkingLoopNudgeCount == 0)
+                        {
+                            thinkingLoopNudgeCount++;
+                            _consoleService.AddLog("CLAVIER", "Thinking-loop breaker triggered: nudging model to emit a tool call or concise final answer.");
+                            session.Messages.Add(new ChatMessage
+                            {
+                                Role = "user",
+                                Content = "Proceed directly: call the appropriate tool or provide your concise final answer now.",
+                                Timestamp = DateTime.Now
+                            });
+                            continue;
+                        }
                         if (sessionToolCount > 0)
                         {
                             _consoleService.AddLog("CLAVIER", "Local model returned empty completion after tool execution; synthesizing ground-truth report from Working Memory & Knowledge Graph.");
@@ -1551,9 +1585,9 @@ public class GlacierAgentEngine : IDisposable
                             _state.NotifyStateChanged();
                             break;
                         }
-                        else if (string.IsNullOrWhiteSpace(currentAssistantMsg.ReasoningContent))
+                        else
                         {
-                            currentAssistantMsg.Content = $"*(Model `{_state.SelectedModel}` returned an empty response. Try clearing the thread with `/clear` or check the Terminal tab for inference server logs.)*";
+                            currentAssistantMsg.Content = $"*(Model `{_state.SelectedModel}` returned an empty response. Try toggling Fast mode or clearing the thread with `/clear`.)*";
                             _state.NotifyStateChanged();
                             break;
                         }
@@ -1801,8 +1835,9 @@ public class GlacierAgentEngine : IDisposable
         _state.StatusText = $"Strix Team: dispatching parallel workers ({_state.StrixNeuraleseMode})...";
         _state.NotifyStateChanged();
 
-        string workspaceContext = BuildWorkspaceContextSnapshot(ActiveWorkspaceRoot, trimmed, _state.TouchedFiles);
-        var tasks = BuildParallelTasksForTeamPrompt(trimmed, workspaceContext);
+        string workspaceContext = BuildWorkspaceContextSnapshot(ActiveWorkspaceRoot, trimmed, _state.TouchedFiles, _graphService);
+        string? diverseRisksMember = ResolveDiverseRisksMember(_state.TeamStatus);
+        var tasks = BuildParallelTasksForTeamPrompt(trimmed, workspaceContext, diverseRisksMember);
         string workspaceLabel = Path.GetFileName(ActiveWorkspaceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (string.IsNullOrWhiteSpace(workspaceLabel)) workspaceLabel = ActiveWorkspaceRoot;
         string synthesisPrompt =
@@ -1861,11 +1896,49 @@ public class GlacierAgentEngine : IDisposable
         }
     }
 
-    private static List<StrixTeamTaskInput> BuildParallelTasksForTeamPrompt(string prompt, string workspaceContext = "")
+    internal static string NormalizeModelFamily(string? model)
     {
-        string contextBlock = string.IsNullOrWhiteSpace(workspaceContext)
+        if (string.IsNullOrWhiteSpace(model)) return "";
+        string trimmed = model.Trim().ToLowerInvariant();
+        int sep = trimmed.IndexOfAny(['-', '_', '/', ':']);
+        string head = sep > 0 ? trimmed[..sep] : trimmed;
+        int i = head.Length;
+        while (i > 0 && (char.IsDigit(head[i - 1]) || head[i - 1] == '.'))
+        {
+            i--;
+        }
+        return i > 0 ? head[..i] : head;
+    }
+
+    internal static string? ResolveDiverseRisksMember(Glacier.Agent.Llm.StrixTeamStatus? teamStatus)
+    {
+        if (teamStatus?.Members == null || teamStatus.Members.Count == 0) return null;
+
+        var healthy = teamStatus.Members
+            .Where(m => m.Enabled && m.Healthy && !string.IsNullOrWhiteSpace(m.Id) && !string.IsNullOrWhiteSpace(m.Model))
+            .ToList();
+        if (healthy.Count < 2) return null;
+
+        var primary = healthy.FirstOrDefault(m => string.Equals(m.Id, "lead", StringComparison.OrdinalIgnoreCase)) ?? healthy[0];
+        string primaryFamily = NormalizeModelFamily(primary.Model);
+
+        var diverse = healthy.FirstOrDefault(m =>
+            !string.Equals(m.Id, primary.Id, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(NormalizeModelFamily(m.Model)) &&
+            !string.Equals(NormalizeModelFamily(m.Model), primaryFamily, StringComparison.OrdinalIgnoreCase));
+        return diverse?.Id;
+    }
+
+    private static List<StrixTeamTaskInput> BuildParallelTasksForTeamPrompt(
+        string prompt,
+        string workspaceContext = "",
+        string? diverseRisksMember = null)
+    {
+        // Place identical shared workspace context BEFORE each task directive so .200 / .101 hit
+        // shared-prefix coalescing & --cache-disk KV reuse across all concurrent workers!
+        string contextPrefix = string.IsNullOrWhiteSpace(workspaceContext)
             ? ""
-            : $"\n\nActive Workspace Snapshot:\n{workspaceContext}";
+            : $"Active Workspace Snapshot:\n{workspaceContext}\n\n---\nTask:\n";
         const string groundingRule =
             "Base your analysis directly on the provided Active Workspace Snapshot and user objective. Cite real file names and components; do not ask for missing artifacts.";
 
@@ -1883,7 +1956,7 @@ public class GlacierAgentEngine : IDisposable
                 {
                     Id = $"task_{i + 1}",
                     SystemPrompt = $"Be concise and concrete. {groundingRule}",
-                    Prompt = $"{explicitParts[i]}{contextBlock}",
+                    Prompt = $"{contextPrefix}{explicitParts[i]}",
                     Member = "auto",
                     MaxTokens = 220
                 });
@@ -1897,7 +1970,7 @@ public class GlacierAgentEngine : IDisposable
             {
                 Id = "architecture",
                 SystemPrompt = $"Focus on clean architecture, interfaces, data flow, and design trade-offs. Be concise and concrete. {groundingRule}",
-                Prompt = $"Analyze the architecture and core design for: {prompt}{contextBlock}",
+                Prompt = $"{contextPrefix}Analyze the architecture and core design for: {prompt}",
                 Member = "auto",
                 MaxTokens = 220
             },
@@ -1905,7 +1978,7 @@ public class GlacierAgentEngine : IDisposable
             {
                 Id = "implementation",
                 SystemPrompt = $"Focus on concrete implementation steps, algorithms, and key code structures. Be concise and concrete. {groundingRule}",
-                Prompt = $"Propose concrete implementation details for: {prompt}{contextBlock}",
+                Prompt = $"{contextPrefix}Propose concrete implementation details for: {prompt}",
                 Member = "auto",
                 MaxTokens = 220
             },
@@ -1913,15 +1986,16 @@ public class GlacierAgentEngine : IDisposable
             {
                 Id = "risks",
                 SystemPrompt = $"Focus on edge cases, failure modes, concurrency/security hazards, and mitigations. Be concise and concrete. {groundingRule}",
-                Prompt = $"Identify edge cases, pitfalls, and failure modes for: {prompt}{contextBlock}",
+                Prompt = $"{contextPrefix}Identify edge cases, pitfalls, and failure modes for: {prompt}",
                 Member = "auto",
+                PreferMember = string.IsNullOrWhiteSpace(diverseRisksMember) ? null : diverseRisksMember,
                 MaxTokens = 220
             },
             new StrixTeamTaskInput
             {
                 Id = "verification",
                 SystemPrompt = $"Focus on performance bottlenecks, benchmarks, and verification/test strategy. Be concise and concrete. {groundingRule}",
-                Prompt = $"Define performance targets and a verification/test plan for: {prompt}{contextBlock}",
+                Prompt = $"{contextPrefix}Define performance targets and a verification/test plan for: {prompt}",
                 Member = "auto",
                 MaxTokens = 220
             }
@@ -1931,7 +2005,8 @@ public class GlacierAgentEngine : IDisposable
     internal static string BuildWorkspaceContextSnapshot(
         string workspaceRoot,
         string prompt,
-        IReadOnlyList<string>? touchedFiles = null)
+        IReadOnlyList<string>? touchedFiles = null,
+        GlacierWorkspaceGraphService? graphService = null)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot) || !Directory.Exists(workspaceRoot))
             return string.Empty;
@@ -1946,12 +2021,12 @@ public class GlacierAgentEngine : IDisposable
             "dist", "build", "build-win", "__pycache__", ".pytest_cache", "artifacts", "nuget-local"
         };
 
-        var relFiles = new List<string>(64);
+        var relFiles = new List<string>(96);
         var queue = new Queue<(string Dir, int Depth)>();
         queue.Enqueue((rootFull, 0));
         int scanned = 0;
 
-        while (queue.Count > 0 && scanned < 450 && relFiles.Count < 160)
+        while (queue.Count > 0 && scanned < 600 && relFiles.Count < 200)
         {
             var (dir, depth) = queue.Dequeue();
             IEnumerable<string> files;
@@ -1962,7 +2037,7 @@ public class GlacierAgentEngine : IDisposable
             {
                 scanned++;
                 relFiles.Add(Path.GetRelativePath(rootFull, f).Replace('\\', '/'));
-                if (relFiles.Count >= 160 || scanned >= 450) break;
+                if (relFiles.Count >= 200 || scanned >= 600) break;
             }
 
             if (depth >= 3) continue;
@@ -2007,7 +2082,7 @@ public class GlacierAgentEngine : IDisposable
         void TryAddCandidate(string rel, int maxChars)
         {
             string norm = rel.Replace('\\', '/').TrimStart('/');
-            if (chosen.Count >= 4 || !seen.Add(norm)) return;
+            if (chosen.Count >= 6 || !seen.Add(norm)) return;
             string full = Path.Combine(rootFull, norm.Replace('/', Path.DirectorySeparatorChar));
             if (File.Exists(full) && IsReadableTextFile(norm))
             {
@@ -2023,8 +2098,25 @@ public class GlacierAgentEngine : IDisposable
                 if (prompt.Contains(rel, StringComparison.OrdinalIgnoreCase) ||
                     (fileName.Length >= 4 && prompt.Contains(fileName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    TryAddCandidate(rel, 2000);
-                    if (chosen.Count >= 3) break;
+                    TryAddCandidate(rel, 2400);
+                    if (chosen.Count >= 4) break;
+                }
+            }
+
+            if (graphService != null && chosen.Count < 5)
+            {
+                foreach (Match tok in Regex.Matches(prompt, @"\b([A-Za-z_][A-Za-z0-9_\.]{3,})\b"))
+                {
+                    if (chosen.Count >= 5) break;
+                    string? resolved = graphService.TryResolveFilePath(tok.Groups[1].Value);
+                    if (!string.IsNullOrWhiteSpace(resolved))
+                    {
+                        string rel = Path.IsPathRooted(resolved) ? Path.GetRelativePath(rootFull, resolved) : resolved;
+                        if (!rel.StartsWith("..", StringComparison.Ordinal))
+                        {
+                            TryAddCandidate(rel, 2000);
+                        }
+                    }
                 }
             }
         }
@@ -2033,12 +2125,12 @@ public class GlacierAgentEngine : IDisposable
         {
             foreach (var tf in touchedFiles)
             {
-                if (chosen.Count >= 3) break;
+                if (chosen.Count >= 5) break;
                 if (string.IsNullOrWhiteSpace(tf)) continue;
                 string rel = Path.IsPathRooted(tf) ? Path.GetRelativePath(rootFull, tf) : tf;
                 if (!rel.StartsWith("..", StringComparison.Ordinal))
                 {
-                    TryAddCandidate(rel, 1800);
+                    TryAddCandidate(rel, 2000);
                 }
             }
         }
@@ -2049,7 +2141,7 @@ public class GlacierAgentEngine : IDisposable
             {
                 if (rel.Equals("README.md", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryAddCandidate(rel, 2000);
+                    TryAddCandidate(rel, 2400);
                     break;
                 }
             }
@@ -2061,14 +2153,14 @@ public class GlacierAgentEngine : IDisposable
                     fileName.Equals("CMakeLists.txt", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals("package.json", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryAddCandidate(rel, 1200);
+                    TryAddCandidate(rel, 1500);
                     break;
                 }
             }
 
             foreach (var rel in relFiles)
             {
-                if (chosen.Count >= 4) break;
+                if (chosen.Count >= 6) break;
                 string fileName = Path.GetFileName(rel);
                 if (fileName.Equals("Program.cs", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals("GlacierStudioMain.razor", StringComparison.OrdinalIgnoreCase) ||
@@ -2076,19 +2168,19 @@ public class GlacierAgentEngine : IDisposable
                     fileName.Equals("strix_server.cpp", StringComparison.OrdinalIgnoreCase) ||
                     fileName.Equals("App.razor", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryAddCandidate(rel, 1200);
+                    TryAddCandidate(rel, 1500);
                 }
             }
 
             foreach (var rel in relFiles)
             {
-                if (chosen.Count >= 4) break;
+                if (chosen.Count >= 6) break;
                 if (rel.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
                     rel.EndsWith(".razor", StringComparison.OrdinalIgnoreCase) ||
                     rel.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase) ||
                     rel.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryAddCandidate(rel, 1100);
+                    TryAddCandidate(rel, 1400);
                 }
             }
         }
@@ -2096,7 +2188,7 @@ public class GlacierAgentEngine : IDisposable
         var sb = new StringBuilder();
         sb.AppendLine($"Workspace: {rootName} ({rootFull})");
 
-        int pathCount = Math.Min(relFiles.Count, 60);
+        int pathCount = Math.Min(relFiles.Count, 80);
         if (pathCount > 0)
         {
             sb.AppendLine($"Files ({relFiles.Count} indexed, showing {pathCount}):");
@@ -2106,7 +2198,7 @@ public class GlacierAgentEngine : IDisposable
             }
         }
 
-        int totalBudget = 6500;
+        int totalBudget = 12000;
         int usedBudget = 0;
         if (chosen.Count > 0)
         {
@@ -2888,6 +2980,10 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         cmd = rawCmdProp.GetString() ?? "";
                     }
                     if (string.IsNullOrWhiteSpace(cmd)) return (false, "Error: 'command' argument is required.");
+                    if (ContainsSensitiveSecretTarget(cmd, out string secretReason))
+                    {
+                        return (false, $"Error: {secretReason}");
+                    }
                     if (GlacierConsoleService.ContainsDisallowedAgentShellConstruct(cmd, out string cmdRejectReason))
                     {
                         return (false, $"Error: {cmdRejectReason}");
@@ -2913,6 +3009,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         return (false, readErr);
                     }
+                    if (ContainsSensitiveSecretTarget(path, out string readSecretReason) ||
+                        ContainsSensitiveSecretTarget(fullPath, out readSecretReason))
+                    {
+                        return (false, $"Error: {readSecretReason}");
+                    }
                     if (!File.Exists(fullPath))
                     {
                         string? resolvedCandidate = _graphService.TryResolveFilePath(path);
@@ -2921,11 +3022,48 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                             File.Exists(safeResolved))
                         {
                             fullPath = safeResolved;
+                            if (ContainsSensitiveSecretTarget(fullPath, out string resolvedSecretReason))
+                            {
+                                return (false, $"Error: {resolvedSecretReason}");
+                            }
                         }
                         else
                         {
                             return (false, $"Error: File '{path}' does not exist.");
                         }
+                    }
+
+                    var fi = new FileInfo(fullPath);
+                    string dedupKey = BuildReadDedupKey(session.Id, fullPath);
+                    if (_readFileDedupCache.TryGetValue(dedupKey, out var cachedRead) &&
+                        cachedRead.LastWriteUtc == fi.LastWriteTimeUtc &&
+                        cachedRead.ByteLen == fi.Length &&
+                        !cachedRead.WasTruncated)
+                    {
+                        string relCached = _graphService.NormalizeRelativePath(fullPath);
+                        return (true, $"[Already in context] `{relCached}` ({cachedRead.CharLen} chars, unchanged since last read in this session). Reuse the content already in context.");
+                    }
+
+                    if (Path.GetExtension(fullPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (pdfOk, pdfText) = await ExtractPdfTextBoundedAsync(fullPath, ct).ConfigureAwait(false);
+                        if (!pdfOk)
+                        {
+                            return (false, pdfText);
+                        }
+                        string relPdf = _graphService.NormalizeRelativePath(fullPath);
+                        _state.RecordTouchedFile(relPdf);
+                        bool pdfTrunc = pdfText.Length > 8000;
+                        string pdfOut = pdfTrunc ? pdfText[..8000] + "\n...(truncated)" : pdfText;
+                        memory.RecordFileInspection(relPdf, pdfText.Length, Array.Empty<string>());
+                        _readFileDedupCache[dedupKey] = (fi.LastWriteTimeUtc, fi.Length, pdfText.Length, pdfTrunc);
+                        return (true, pdfOut);
+                    }
+
+                    if (LooksLikeBinaryFile(fullPath))
+                    {
+                        string relBin = _graphService.NormalizeRelativePath(fullPath);
+                        return (false, $"Error: `{relBin}` appears to be a binary file ({fi.Length} bytes, extension '{fi.Extension}') and cannot be read as UTF-8 text.");
                     }
 
                     string content = await File.ReadAllTextAsync(fullPath, ct).ConfigureAwait(false);
@@ -2955,7 +3093,83 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         }
                     }
 
-                    return (true, content.Length > 8000 ? content[..8000] + "\n...(truncated)" : content);
+                    bool truncated = content.Length > 8000;
+                    _readFileDedupCache[dedupKey] = (fi.LastWriteTimeUtc, fi.Length, content.Length, truncated);
+                    return (true, truncated ? content[..8000] + "\n...(truncated)" : content);
+
+                case "edit_file":
+                {
+                    string ePath = root.TryGetProperty("path", out var epProp) ? epProp.GetString() ?? "" : "";
+                    if (string.IsNullOrWhiteSpace(ePath) && root.TryGetProperty("raw", out var rawEPathProp))
+                    {
+                        ePath = rawEPathProp.GetString() ?? "";
+                    }
+                    if (!TryResolveWorkspacePath(ePath, workspaceRoot, allowEmptyAsRoot: false, out string fullEPath, out string editErr))
+                    {
+                        return (false, editErr);
+                    }
+                    if (ContainsSensitiveSecretTarget(ePath, out string editSecretReason) ||
+                        ContainsSensitiveSecretTarget(fullEPath, out editSecretReason))
+                    {
+                        return (false, $"Error: {editSecretReason}");
+                    }
+                    if (!File.Exists(fullEPath))
+                    {
+                        return (false, $"Error: File '{ePath}' does not exist. Use `write_file` to create a new file.");
+                    }
+
+                    string oldText = root.TryGetProperty("old_text", out var otProp) ? otProp.GetString() ?? "" : "";
+                    if (string.IsNullOrEmpty(oldText) && root.TryGetProperty("old_string", out var osProp))
+                    {
+                        oldText = osProp.GetString() ?? "";
+                    }
+                    string newText = root.TryGetProperty("new_text", out var ntProp) ? ntProp.GetString() ?? "" : "";
+                    if (string.IsNullOrEmpty(newText) && root.TryGetProperty("new_string", out var nsProp))
+                    {
+                        newText = nsProp.GetString() ?? "";
+                    }
+                    bool replaceAll = root.TryGetProperty("replace_all", out var raProp) && raProp.ValueKind == JsonValueKind.True;
+
+                    if (string.IsNullOrEmpty(oldText))
+                    {
+                        return (false, "Error: 'old_text' cannot be empty. Provide the exact existing snippet to replace.");
+                    }
+
+                    string originalRaw = await File.ReadAllTextAsync(fullEPath, ct).ConfigureAwait(false);
+                    var (editOk, updatedRaw, replacedCount, matchDiag) = ApplySurgicalTextEdit(originalRaw, oldText, newText, replaceAll);
+                    if (!editOk)
+                    {
+                        return (false, matchDiag);
+                    }
+
+                    var editDiff = StudioDiffService.BuildUnifiedDiff(ePath, originalRaw, updatedRaw);
+                    string editDiffPreview = !string.IsNullOrWhiteSpace(editDiff.FormattedText)
+                        ? editDiff.FormattedText
+                        : "(No textual changes)";
+                    if (!await ConfirmDestructiveToolIfNeededAsync("edit_file", $"{ePath} ({replacedCount} replacement{(replacedCount == 1 ? "" : "s")})", editDiffPreview, ct, isScheduled).ConfigureAwait(false))
+                    {
+                        return (false, isScheduled
+                            ? $"Error: Editing '{ePath}' is auto-denied during scheduled routine runs."
+                            : $"Error: Editing '{ePath}' was denied by user.");
+                    }
+
+                    _state.DiffService.RecordBaselineIfMissing(fullEPath, originalRaw);
+                    _state.DiffService.InvalidateWorkspaceIndex(workspaceRoot);
+                    InvalidateReadCacheForPath(fullEPath);
+
+                    await File.WriteAllTextAsync(fullEPath, updatedRaw, ct).ConfigureAwait(false);
+                    await _docPreviewService.LoadFileAsync(fullEPath, ct).ConfigureAwait(false);
+
+                    var editedSymbols = _graphService.IngestFileContent(fullEPath, updatedRaw);
+                    await _graphService.IngestFileContentAsync(fullEPath, updatedRaw, ct).ConfigureAwait(false);
+                    string relEditPath = _graphService.NormalizeRelativePath(fullEPath);
+                    _state.RecordTouchedFile(relEditPath);
+                    memory.RecordFileInspection(relEditPath, updatedRaw.Length, editedSymbols);
+                    memory.RecordFact($"Edited '{relEditPath}' ({replacedCount} occurrence(s))");
+
+                    _consoleService.AddLog("AGENT", $"File edited cleanly: {ePath} ({replacedCount} occurrence(s))");
+                    return (true, $"Successfully applied {replacedCount} edit(s) to '{ePath}'.");
+                }
 
                 case "write_file":
                     string wPath = root.TryGetProperty("path", out var wpProp) ? wpProp.GetString() ?? "" : "";
@@ -2966,6 +3180,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     if (!TryResolveWorkspacePath(wPath, workspaceRoot, allowEmptyAsRoot: false, out string fullWPath, out string writeErr))
                     {
                         return (false, writeErr);
+                    }
+                    if (ContainsSensitiveSecretTarget(wPath, out string writeSecretReason) ||
+                        ContainsSensitiveSecretTarget(fullWPath, out writeSecretReason))
+                    {
+                        return (false, $"Error: {writeSecretReason}");
                     }
                     string wContent = root.TryGetProperty("content", out var wcProp) ? wcProp.GetString() ?? "" : "";
                     string? writeBeforeText = File.Exists(fullWPath) ? ReadFileBoundedForDiff(fullWPath) : null;
@@ -2982,6 +3201,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
                     _state.DiffService.RecordBaselineIfMissing(fullWPath, writeBeforeText);
                     _state.DiffService.InvalidateWorkspaceIndex(workspaceRoot);
+                    InvalidateReadCacheForPath(fullWPath);
 
                     string? dir = Path.GetDirectoryName(fullWPath);
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
@@ -3024,6 +3244,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     }
                     _state.DiffService.RecordBaselineIfMissing(fullDPath, deleteBeforeText);
                     _state.DiffService.InvalidateWorkspaceIndex(workspaceRoot);
+                    InvalidateReadCacheForPath(fullDPath);
                     File.Delete(fullDPath);
                     string relDelPath = _graphService.NormalizeRelativePath(fullDPath);
                     memory.RecordFact($"Deleted file '{relDelPath}'");
@@ -3772,6 +3993,14 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             payload["tool_choice"] = "auto";
         }
 
+        if (IsLocalModelProvider(_state.Provider))
+        {
+            payload["chat_template_kwargs"] = new JsonObject
+            {
+                ["enable_thinking"] = _state.EnableThinkingMode
+            };
+        }
+
         using var request = new HttpRequestMessage(HttpMethod.Post, url);
         request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
         request.Headers.Accept.Clear();
@@ -3944,10 +4173,22 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             .Where(tc => !string.IsNullOrEmpty(tc.Name))
             .ToList();
 
+        string finalContentText = fullContent.ToString();
+        string finalReasoningText = fullReasoning.ToString();
+        if (string.IsNullOrEmpty(finalReasoningText))
+        {
+            int unmatchedEndThink = finalContentText.IndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+            if (unmatchedEndThink >= 0)
+            {
+                finalReasoningText = finalContentText[..unmatchedEndThink].Trim();
+                finalContentText = finalContentText[(unmatchedEndThink + 8)..].TrimStart();
+            }
+        }
+
         return new LlmStreamResult
         {
-            Content = fullContent.ToString(),
-            Reasoning = fullReasoning.ToString(),
+            Content = finalContentText,
+            Reasoning = finalReasoningText,
             ToolCalls = finalToolCalls,
             TotalTokens = totalTokens > 0 ? totalTokens : tokenCount,
             CompletionTokens = completionTokens > 0 ? completionTokens : tokenCount,
@@ -4448,17 +4689,140 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
         bool isLocalModel = IsLocalModelProvider(_state.Provider);
 
-        // System prompt instructing the Stage 4 Super Agent
+        // System prompt instructing the Stage 4 Super Agent.
+        // Static guidance & tool schemas are placed FIRST so Strix VRAM / --cache-disk KV prefixes stay hot across turns;
+        // dynamic per-turn state (Target Scope, WorkingMemory, MemEx recall, @files) is appended LAST.
         var sbSystem = new StringBuilder();
         sbSystem.AppendLine("You are the Glacier Antigravity Super Agent, an autonomous AI assistant and pair programmer embedded in the Glacier .NET 10 Ecosystem.");
         sbSystem.AppendLine($"Workspace Directory: {workspaceRoot}");
         sbSystem.AppendLine("Operating System: Windows (PowerShell)");
-        sbSystem.AppendLine("Zero Secrets Policy: Strictly enforced. Never embed or emit credentials, API keys, or secrets.");
+        sbSystem.AppendLine("Zero Secrets Policy: Strictly enforced. Never embed, read, echo, or emit credentials, API keys, or vault passphrases.");
 
         if (_state.IsAgentMode)
         {
-            string targetEntity = intent?.Target ?? "Workspace";
+            sbSystem.AppendLine();
+            sbSystem.AppendLine("## AUTONOMOUS DECISION & HARNESS GUIDELINES:");
+            sbSystem.AppendLine("1. Act directly: keep reasoning brief (1-3 sentences before tool calls); never repeat " + "\"let me check\"" + " without emitting a tool call or final answer.");
+            sbSystem.AppendLine("2. If no live disk/system state is needed, answer directly and concisely without tools.");
+            sbSystem.AppendLine("3. For existing files, prefer `edit_file` (surgical search/replace) over `write_file`; never patch source files via PowerShell `run_command`.");
+            sbSystem.AppendLine("4. Never re-read unchanged files already present in context; never fabricate file contents, command outputs, or test results.");
+            sbSystem.AppendLine("5. Stay strictly inside Workspace Directory. When installing Python packages, use a project-local `.venv` (never pollute global Python).");
+            sbSystem.AppendLine("6. After code changes, run the relevant build/test command via `run_command` and verify real output before concluding.");
 
+            var allowedTools = intent?.AllowedTools;
+            bool hasTools = allowedTools == null || allowedTools.Count > 0;
+            if (!isSynthesisTurn && hasTools)
+            {
+                sbSystem.AppendLine();
+                sbSystem.AppendLine("## AVAILABLE TOOLS:");
+
+                if (isLocalModel)
+                {
+                    var localToolDescs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["run_command"] = "- `run_command`: Run PowerShell/CLI. Args: `{\"command\": \"...\"}`",
+                        ["read_file"] = "- `read_file`: Read workspace file or PDF text. Args: `{\"path\": \"...\"}`",
+                        ["edit_file"] = "- `edit_file`: Surgical replace in existing file. Args: `{\"path\": \"...\", \"old_text\": \"...\", \"new_text\": \"...\"}`",
+                        ["write_file"] = "- `write_file`: Create or overwrite workspace file. Args: `{\"path\": \"...\", \"content\": \"...\"}`",
+                        ["delete_file"] = "- `delete_file`: Delete workspace file. Args: `{\"path\": \"...\"}`",
+                        ["list_directory"] = "- `list_directory`: List directory contents. Args: `{\"path\": \"...\"}`",
+                        ["search_workspace"] = "- `search_workspace`: Search workspace files. Args: `{\"query\": \"...\"}`",
+                        ["query_knowledge_graph"] = "- `query_knowledge_graph`: Query in-process AST/ontology. Args: `{\"entity\": \"...\"}`",
+                        ["inspect_document"] = "- `inspect_document`: Preview document AST. Args: `{\"path\": \"...\"}`",
+                        ["call_mcp_tool"] = "- `call_mcp_tool`: Call MCP tool. Args: `{\"server\": \"...\", \"tool\": \"...\", \"arguments\": {}}`",
+                        ["fetch_web_url"] = "- `fetch_web_url`: Fetch web URL/RSS markdown. Args: `{\"url\": \"...\"}`",
+                        ["search_web"] = "- `search_web`: Search web/news. Args: `{\"query\": \"...\"}`",
+                        ["search_past_sessions"] = "- `search_past_sessions`: Search prior sessions. Args: `{\"query\": \"...\"}`",
+                        ["load_skill"] = "- `load_skill`: Load full SKILL.md. Args: `{\"name\": \"...\"}`",
+                        ["read_skill_resource"] = "- `read_skill_resource`: Read skill resource. Args: `{\"skill\": \"...\", \"path\": \"...\"}`"
+                    };
+
+                    if (allowedTools != null && allowedTools.Count > 0)
+                    {
+                        foreach (var toolName in allowedTools)
+                        {
+                            if (toolName.Equals("search_past_sessions", StringComparison.OrdinalIgnoreCase) && _state.Sessions.Count <= 1)
+                                continue;
+                            if ((toolName.Equals("load_skill", StringComparison.OrdinalIgnoreCase) || toolName.Equals("read_skill_resource", StringComparison.OrdinalIgnoreCase)) && _state.SkillsService.Skills.Count == 0)
+                                continue;
+                            if (localToolDescs.TryGetValue(toolName, out var desc))
+                                sbSystem.AppendLine(desc);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var kv in localToolDescs)
+                        {
+                            if (kv.Key.Equals("search_past_sessions", StringComparison.OrdinalIgnoreCase) && _state.Sessions.Count <= 1)
+                                continue;
+                            if ((kv.Key.Equals("load_skill", StringComparison.OrdinalIgnoreCase) || kv.Key.Equals("read_skill_resource", StringComparison.OrdinalIgnoreCase)) && _state.SkillsService.Skills.Count == 0)
+                                continue;
+                            sbSystem.AppendLine(kv.Value);
+                        }
+                    }
+                    if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
+                    {
+                        sbSystem.AppendLine("- `team_dispatch`: Fan out parallel subtasks across multi-node Glacier.Strix GPU team. Args: `{\"tasks\": [{\"id\": \"t1\", \"prompt\": \"...\"}], \"synthesize\": true}`");
+                    }
+                }
+                else
+                {
+                    var allToolDescriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["run_command"] = "- `run_command`: Executes a PowerShell / CLI command on the local machine (e.g. `Get-Date`, `dotnet test`, `git status`). Args: `{\"command\": \"<command>\"}`.",
+                        ["read_file"] = "- `read_file`: Reads text or extracted PDF text from a workspace file. Args: `{\"path\": \"<file_path>\"}`.",
+                        ["edit_file"] = "- `edit_file`: Surgically replaces an exact snippet in an existing file. Args: `{\"path\": \"<file_path>\", \"old_text\": \"<exact>\", \"new_text\": \"<replacement>\"}`.",
+                        ["write_file"] = "- `write_file`: Creates or overwrites a file in the workspace. Args: `{\"path\": \"<file_path>\", \"content\": \"<text>\"}`.",
+                        ["delete_file"] = "- `delete_file`: Deletes a file within the workspace. Args: `{\"path\": \"<file_path>\"}`.",
+                        ["list_directory"] = "- `list_directory`: Lists directory contents. Args: `{\"path\": \"<dir_path>\"}` (use \"\" for workspace root).",
+                        ["search_workspace"] = "- `search_workspace`: Searches workspace files for symbols or text. Args: `{\"query\": \"<symbol_or_text>\", \"scope\": \"<optional_dir>\"}`.",
+                        ["query_knowledge_graph"] = "- `query_knowledge_graph`: Queries in-process Glacier.Graph ontology for symbol/project relationships. Args: `{\"entity\": \"<project_or_type_name>\"}`.",
+                        ["inspect_document"] = "- `inspect_document`: Inspects AST structure of Markdown or code file. Args: `{\"path\": \"<file_path>\"}`.",
+                        ["call_mcp_tool"] = "- `call_mcp_tool`: Calls an MCP tool. Args: `{\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {}}`.",
+                        ["fetch_web_url"] = "- `fetch_web_url`: Fetches web page or RSS feed content via HTTP, strips HTML, and returns readable markdown text. Args: `{\"url\": \"<http_url>\"}`.",
+                        ["search_web"] = "- `search_web`: Searches live web, Google News, and online articles. Args: `{\"query\": \"<keywords_or_news_topic>\"}`.",
+                        ["search_past_sessions"] = "- `search_past_sessions`: Searches past workspace sessions (titles, turns, facts, tool results). Args: `{\"query\": \"<keywords>\", \"max_results\": 5}`.",
+                        ["load_skill"] = "- `load_skill`: Loads full Tier-2 instructions for a discovered `SKILL.md`. Args: `{\"name\": \"<skill_name>\"}`.",
+                        ["read_skill_resource"] = "- `read_skill_resource`: Reads a confined supporting resource inside a skill folder. Args: `{\"skill\": \"<skill_name>\", \"path\": \"<rel_path>\"}`."
+                    };
+
+                    if (allowedTools != null && allowedTools.Count > 0)
+                    {
+                        foreach (var toolName in allowedTools)
+                        {
+                            if (toolName.Equals("search_past_sessions", StringComparison.OrdinalIgnoreCase) && _state.Sessions.Count <= 1)
+                                continue;
+                            if ((toolName.Equals("load_skill", StringComparison.OrdinalIgnoreCase) || toolName.Equals("read_skill_resource", StringComparison.OrdinalIgnoreCase)) && _state.SkillsService.Skills.Count == 0)
+                                continue;
+                            if (allToolDescriptions.TryGetValue(toolName, out var desc))
+                                sbSystem.AppendLine(desc);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var desc in allToolDescriptions.Values)
+                            sbSystem.AppendLine(desc);
+                    }
+
+                    if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
+                    {
+                        sbSystem.AppendLine("- `team_dispatch`: Fans out independent parallel subtasks across the 4-node Glacier.Strix GPU team with Neuralese compression and synthesis. Args: `{\"tasks\": [{\"id\": \"<id>\", \"prompt\": \"<prompt>\", \"member\": \"auto\"}], \"synthesize\": true}`.");
+                    }
+                }
+
+                sbSystem.AppendLine();
+                sbSystem.AppendLine("## HOW TO CALL A TOOL:");
+                sbSystem.AppendLine("Invoke the registered tool functions directly via the API tool_calls interface. Only if native tool_calls are unavailable, output:");
+                sbSystem.AppendLine("<tool_call>");
+                sbSystem.AppendLine("{\"name\": \"<tool_name>\", \"arguments\": {\"<arg_name>\": \"<value>\"}}");
+                sbSystem.AppendLine("</tool_call>");
+                sbSystem.AppendLine("If no tool is needed, reply directly to the user in plain Markdown.");
+            }
+
+            // Dynamic per-turn context appended at the END so the static system prefix remains KV-cacheable!
+            sbSystem.AppendLine();
+            sbSystem.AppendLine("## CURRENT WORKSPACE & SESSION CONTEXT:");
+            string targetEntity = intent?.Target ?? "Workspace";
             if (!isLocalModel)
             {
                 if (targetEntity != "Workspace" || intent?.Archetype is DeveloperIntentArchetype.ArchitectureReview or DeveloperIntentArchetype.CodeSearch)
@@ -4480,28 +4844,24 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     }
                 }
             }
-            else
+            else if (targetEntity != "Workspace")
             {
-                if (targetEntity != "Workspace")
+                string candSub = Path.Combine(workspaceRoot, targetEntity, "src", targetEntity);
+                string candRoot = Path.Combine(workspaceRoot, targetEntity);
+                if (Directory.Exists(candSub))
                 {
-                    string candSub = Path.Combine(workspaceRoot, targetEntity, "src", targetEntity);
-                    string candRoot = Path.Combine(workspaceRoot, targetEntity);
-                    if (Directory.Exists(candSub))
-                    {
-                        sbSystem.AppendLine($"Target Scope: `{targetEntity}` (Project Directory: `{targetEntity}/src/{targetEntity}`)");
-                    }
-                    else if (Directory.Exists(candRoot))
-                    {
-                        sbSystem.AppendLine($"Target Scope: `{targetEntity}` (Project Directory: `{targetEntity}`)");
-                    }
-                    else
-                    {
-                        sbSystem.AppendLine($"Target Scope: `{targetEntity}`");
-                    }
+                    sbSystem.AppendLine($"Target Scope: `{targetEntity}` (Project Directory: `{targetEntity}/src/{targetEntity}`)");
+                }
+                else if (Directory.Exists(candRoot))
+                {
+                    sbSystem.AppendLine($"Target Scope: `{targetEntity}` (Project Directory: `{targetEntity}`)");
+                }
+                else
+                {
+                    sbSystem.AppendLine($"Target Scope: `{targetEntity}`");
                 }
             }
 
-            // Inject Session Working Memory if tools have been executed in this session
             string memorySummary = session.WorkingMemory.FormatPromptSummary();
             if (!string.IsNullOrWhiteSpace(memorySummary))
             {
@@ -4534,97 +4894,6 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 sbSystem.AppendLine("1. All required directory, file, and Knowledge Graph inspections have now been executed.");
                 sbSystem.AppendLine("2. Do NOT output any `<tool_call>` or `tool_call` blocks.");
                 sbSystem.AppendLine("3. Deliver a comprehensive, structured Markdown response grounded strictly in observed tool outputs and facts.");
-            }
-            else
-            {
-                sbSystem.AppendLine();
-                sbSystem.AppendLine("## AUTONOMOUS DECISION & TOOL-USE GUIDELINES:");
-                sbSystem.AppendLine("1. Decide autonomously how best to fulfill the user's request:");
-                sbSystem.AppendLine("   - If the request does not require live disk or system state, respond directly and concisely without calling tools.");
-                sbSystem.AppendLine("   - If the request requires inspecting/modifying workspace files or running tests/builds, invoke the appropriate tool first.");
-                sbSystem.AppendLine("2. Never fabricate file contents, command outputs, or system state.");
-
-                var allowedTools = intent?.AllowedTools;
-                bool hasTools = allowedTools == null || allowedTools.Count > 0;
-                if (hasTools)
-                {
-                    sbSystem.AppendLine();
-                    sbSystem.AppendLine("## AVAILABLE TOOLS:");
-
-                    if (isLocalModel)
-                    {
-                        sbSystem.AppendLine("- `run_command`: Run PowerShell/CLI. Args: `{\"command\": \"...\"}`");
-                        sbSystem.AppendLine("- `read_file`: Read workspace file. Args: `{\"path\": \"...\"}`");
-                        sbSystem.AppendLine("- `write_file`: Write workspace file. Args: `{\"path\": \"...\", \"content\": \"...\"}`");
-                        sbSystem.AppendLine("- `list_directory`: List directory contents. Args: `{\"path\": \"...\"}`");
-                        sbSystem.AppendLine("- `search_workspace`: Search workspace files. Args: `{\"query\": \"...\"}`");
-                        sbSystem.AppendLine("- `query_knowledge_graph`: Query in-process AST/ontology. Args: `{\"entity\": \"...\"}`");
-                        if (_state.Sessions.Count > 1)
-                        {
-                            sbSystem.AppendLine("- `search_past_sessions`: Search prior chat sessions. Args: `{\"query\": \"...\"}`");
-                        }
-                        if (_state.SkillsService.Skills.Count > 0)
-                        {
-                            sbSystem.AppendLine("- `load_skill`: Load full SKILL.md instructions. Args: `{\"name\": \"...\"}`");
-                            sbSystem.AppendLine("- `read_skill_resource`: Read skill supporting file. Args: `{\"skill\": \"...\", \"path\": \"...\"}`");
-                        }
-                        if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
-                        {
-                            sbSystem.AppendLine("- `team_dispatch`: Fan out parallel subtasks across the multi-node Glacier.Strix GPU team with Neuralese & synthesis. Args: `{\"tasks\": [{\"id\": \"t1\", \"prompt\": \"...\"}], \"synthesize\": true}`");
-                        }
-                    }
-                    else
-                    {
-                        var allToolDescriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                        {
-                            ["run_command"] = "- `run_command`: Executes a PowerShell / CLI command on the local machine (e.g. `Get-Date`, `dotnet test`, `git status`). Args: `{\"command\": \"<command>\"}`.",
-                            ["read_file"] = "- `read_file`: Reads file content from the workspace. Args: `{\"path\": \"<file_path>\"}`.",
-                            ["write_file"] = "- `write_file`: Creates or updates a file in the workspace. Args: `{\"path\": \"<file_path>\", \"content\": \"<text>\"}`.",
-                            ["delete_file"] = "- `delete_file`: Deletes a file within the workspace. Args: `{\"path\": \"<file_path>\"}`.",
-                            ["list_directory"] = "- `list_directory`: Lists directory contents. Args: `{\"path\": \"<dir_path>\"}` (use \"\" for workspace root).",
-                            ["search_workspace"] = "- `search_workspace`: Searches workspace files for symbols or text. Args: `{\"query\": \"<symbol_or_text>\", \"scope\": \"<optional_dir>\"}`.",
-                            ["query_knowledge_graph"] = "- `query_knowledge_graph`: Queries in-process Glacier.Graph ontology for symbol/project relationships. Args: `{\"entity\": \"<project_or_type_name>\"}`.",
-                            ["inspect_document"] = "- `inspect_document`: Inspects AST structure of Markdown or code file. Args: `{\"path\": \"<file_path>\"}`.",
-                            ["call_mcp_tool"] = "- `call_mcp_tool`: Calls an MCP tool. Args: `{\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {}}`.",
-                            ["fetch_web_url"] = "- `fetch_web_url`: Fetches web page or RSS feed content via HTTP, strips HTML, and returns readable markdown text. Args: `{\"url\": \"<http_url>\"}`.",
-                            ["search_web"] = "- `search_web`: Searches live web, Google News, and online articles. Args: `{\"query\": \"<keywords_or_news_topic>\"}`.",
-                            ["search_past_sessions"] = "- `search_past_sessions`: Searches past workspace sessions (titles, turns, facts, tool results). Args: `{\"query\": \"<keywords>\", \"max_results\": 5}`.",
-                            ["load_skill"] = "- `load_skill`: Loads full Tier-2 instructions for a discovered `SKILL.md`. Args: `{\"name\": \"<skill_name>\"}`.",
-                            ["read_skill_resource"] = "- `read_skill_resource`: Reads a confined supporting resource inside a skill folder. Args: `{\"skill\": \"<skill_name>\", \"path\": \"<rel_path>\"}`."
-                        };
-
-                        if (allowedTools != null && allowedTools.Count > 0)
-                        {
-                            foreach (var toolName in allowedTools)
-                            {
-                                if (toolName.Equals("search_past_sessions", StringComparison.OrdinalIgnoreCase) && _state.Sessions.Count <= 1)
-                                    continue;
-                                if ((toolName.Equals("load_skill", StringComparison.OrdinalIgnoreCase) || toolName.Equals("read_skill_resource", StringComparison.OrdinalIgnoreCase)) && _state.SkillsService.Skills.Count == 0)
-                                    continue;
-                                if (allToolDescriptions.TryGetValue(toolName, out var desc))
-                                    sbSystem.AppendLine(desc);
-                            }
-                        }
-                        else
-                        {
-                            foreach (var desc in allToolDescriptions.Values)
-                                sbSystem.AppendLine(desc);
-                        }
-
-                        if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
-                        {
-                            sbSystem.AppendLine("- `team_dispatch`: Fans out independent parallel subtasks across the 4-node Glacier.Strix GPU team with Neuralese compression and synthesis. Args: `{\"tasks\": [{\"id\": \"<id>\", \"prompt\": \"<prompt>\", \"member\": \"auto\"}], \"synthesize\": true}`.");
-                        }
-                    }
-
-                    sbSystem.AppendLine();
-                    sbSystem.AppendLine("## HOW TO CALL A TOOL:");
-                    sbSystem.AppendLine("Invoke the registered tool functions directly via the API tool_calls interface. Only if native tool_calls are unavailable, output:");
-                    sbSystem.AppendLine("<tool_call>");
-                    sbSystem.AppendLine("{\"name\": \"<tool_name>\", \"arguments\": {\"<arg_name>\": \"<value>\"}}");
-                    sbSystem.AppendLine("</tool_call>");
-                    sbSystem.AppendLine("If no tool is needed, reply directly to the user in plain Markdown.");
-                }
             }
         }
 
@@ -4665,8 +4934,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
 
         // 2. Context budgeting & turn-boundary slicing (never slice off the assistant message before a tool result)
-        int maxTotalChars = isLocalModel ? 6000 : 48000;
-        int maxMessageCount = isLocalModel ? 6 : cleanedHistory.Count;
+        int maxTotalChars = isLocalModel ? 32000 : 48000;
+        int maxMessageCount = isLocalModel ? 24 : cleanedHistory.Count;
         int startIndex = 0;
 
         if (cleanedHistory.Count > 0)
@@ -4700,7 +4969,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
 
         var activeMessages = cleanedHistory.Skip(startIndex).ToList();
-        int recentMaxChars = isLocalModel ? 1000 : 6000;
+        int recentMaxChars = isLocalModel ? 2400 : 6000;
         var toolMessages = activeMessages.Where(m => m.Role == "tool").ToList();
         int totalToolMessages = toolMessages.Count;
         int currentToolIdx = 0;
@@ -4720,17 +4989,23 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     continue;
                 }
 
-                bool isRecentTool = (totalToolMessages - currentToolIdx) < 2;
+                bool isRecentTool = (totalToolMessages - currentToolIdx) < 4;
                 string rawToolContent = msg.Content ?? "";
-                if (!isRecentTool && rawToolContent.Length > 1000)
+                if (!isRecentTool && rawToolContent.Length > 1200)
                 {
-                    rawToolContent = rawToolContent[..500] +
-                        $"\n... [Compacted {rawToolContent.Length - 500} chars from older turn; AST symbols & facts preserved in Session Working Memory & Knowledge Graph]";
+                    int headLen = 700;
+                    int tailLen = 350;
+                    rawToolContent = rawToolContent[..headLen] +
+                        $"\n... [Compacted {rawToolContent.Length - headLen - tailLen} chars from older turn; AST symbols & facts preserved in Session Working Memory] ...\n" +
+                        rawToolContent[^tailLen..];
                 }
                 else if (isRecentTool && rawToolContent.Length > recentMaxChars)
                 {
-                    rawToolContent = rawToolContent[..recentMaxChars] +
-                        $"\n... [Compacted {rawToolContent.Length - recentMaxChars} chars to fit active context window; AST symbols & facts indexed in Knowledge Graph]";
+                    int headLen = recentMaxChars - 500;
+                    int tailLen = 400;
+                    rawToolContent = rawToolContent[..headLen] +
+                        $"\n... [Compacted {rawToolContent.Length - headLen - tailLen} chars to fit active context window; AST symbols & facts indexed in Knowledge Graph] ...\n" +
+                        rawToolContent[^tailLen..];
                 }
 
                 list.Add(new JsonObject
@@ -4919,7 +5194,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
 
         // 4. Match direct function call syntax: list_directory("Glacier.Gpu") or read_file("path")
-        var directCallMatches = Regex.Matches(working, @"\b(run_command|read_file|write_file|delete_file|list_directory|search_workspace|query_knowledge_graph|inspect_document|call_mcp_tool|fetch_web_url|search_web)\s*\(\s*(?:(?:path|command|file|query|entity|url)\s*=\s*)?[""']([^""']*)[""']\s*\)", RegexOptions.IgnoreCase);
+        var directCallMatches = Regex.Matches(working, @"\b(run_command|read_file|edit_file|write_file|delete_file|list_directory|search_workspace|query_knowledge_graph|inspect_document|call_mcp_tool|fetch_web_url|search_web)\s*\(\s*(?:(?:path|command|file|query|entity|url)\s*=\s*)?[""']([^""']*)[""']\s*\)", RegexOptions.IgnoreCase);
         foreach (Match match in directCallMatches)
         {
             string fn = match.Groups[1].Value.Trim();
@@ -5078,7 +5353,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             DefaultSynthesize = true,
             DefaultSynthesizer = _state.StrixSynthesizer,
             DefaultNeuralese = _state.StrixNeuraleseMode,
-            DefaultHedgeMs = _state.StrixHedgeMs
+            DefaultHedgeMs = _state.StrixHedgeMs,
+            SharedContextProvider = query => BuildWorkspaceContextSnapshot(
+                ActiveWorkspaceRoot,
+                query,
+                _state.TouchedFiles,
+                _graphService),
+            OnStreamEvent = _state.ApplyLiveTeamStreamEvent
         };
 
         return new StrixTeamDispatchTool(
@@ -5094,6 +5375,220 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     error: evt.Kind == StrixTeamDispatchEventKind.Failed ? evt.Error : null);
                 _consoleService.AddLog("TEAM", evt.Summary, isError: evt.Kind == StrixTeamDispatchEventKind.Failed);
             });
+    }
+
+    internal static (bool Ok, string UpdatedText, int ReplacedCount, string DiagnosticError) ApplySurgicalTextEdit(
+        string originalRaw,
+        string oldText,
+        string newText,
+        bool replaceAll = false)
+    {
+        if (string.IsNullOrEmpty(oldText))
+        {
+            return (false, originalRaw, 0, "Error: 'old_text' cannot be empty.");
+        }
+
+        bool usesCrLf = originalRaw.Contains("\r\n", StringComparison.Ordinal);
+        string normContent = originalRaw.Replace("\r\n", "\n");
+        string normOld = oldText.Replace("\r\n", "\n");
+        string normNew = newText.Replace("\r\n", "\n");
+
+        var indices = new List<int>();
+        int scan = 0;
+        while (scan <= normContent.Length - normOld.Length)
+        {
+            int idx = normContent.IndexOf(normOld, scan, StringComparison.Ordinal);
+            if (idx < 0) break;
+            indices.Add(idx);
+            scan = idx + normOld.Length;
+        }
+
+        if (indices.Count == 0)
+        {
+            string[] fileLines = normContent.Split('\n');
+            string needleFirstLine = normOld.Split('\n')[0].Trim();
+            var candidates = new List<(int LineNo, int Score, string Line)>();
+            string[] needleTokens = Regex.Split(needleFirstLine, @"\W+")
+                .Where(static t => t.Length >= 3)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            for (int i = 0; i < fileLines.Length; i++)
+            {
+                string trimmed = fileLines[i].Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                int score = 0;
+                if (!string.IsNullOrEmpty(needleFirstLine) &&
+                    trimmed.Contains(needleFirstLine, StringComparison.OrdinalIgnoreCase))
+                {
+                    score += 100;
+                }
+                foreach (string tok in needleTokens)
+                {
+                    if (trimmed.Contains(tok, StringComparison.OrdinalIgnoreCase)) score += 10;
+                }
+                if (score > 0)
+                {
+                    string preview = trimmed.Length > 100 ? trimmed[..100] + "..." : trimmed;
+                    candidates.Add((i + 1, score, preview));
+                }
+            }
+
+            string topHint = candidates.Count > 0
+                ? " Closest matching lines: " + string.Join("; ", candidates
+                    .OrderByDescending(static c => c.Score)
+                    .Take(3)
+                    .Select(static c => $"L{c.LineNo}: `{c.Line}`"))
+                : "";
+            return (false, originalRaw, 0,
+                $"Error: 'old_text' was not found in the file.{topHint} Call `read_file` to inspect exact lines before retrying.");
+        }
+
+        if (indices.Count > 1 && !replaceAll)
+        {
+            return (false, originalRaw, 0,
+                $"Error: 'old_text' matched {indices.Count} locations. Include surrounding lines for a unique match or pass `\"replace_all\": true`.");
+        }
+
+        string replacedNorm = replaceAll
+            ? normContent.Replace(normOld, normNew, StringComparison.Ordinal)
+            : string.Concat(normContent.AsSpan(0, indices[0]), normNew, normContent.AsSpan(indices[0] + normOld.Length));
+
+        string finalOut = usesCrLf ? replacedNorm.Replace("\n", "\r\n", StringComparison.Ordinal) : replacedNorm;
+        return (true, finalOut, replaceAll ? indices.Count : 1, "");
+    }
+
+    internal static bool ContainsSensitiveSecretTarget(string input, out string reason)
+    {
+        reason = "";
+        if (string.IsNullOrWhiteSpace(input)) return false;
+
+        string[] blockedTargets =
+        [
+            ".vault_pass",
+            ".strix_cluster_psk",
+            "secrets.enc.json",
+            "http-client.private.env.json",
+            "GLACIER_VAULT_PASSPHRASE",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "/proc/self/environ"
+        ];
+
+        foreach (string target in blockedTargets)
+        {
+            if (input.Contains(target, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"Access to sensitive credential target '{target}' is blocked by Zero Secrets Policy.";
+                return true;
+            }
+        }
+
+        if (Regex.IsMatch(
+                input,
+                @"(?:^|[\s""'/\\])\.env(?:\.(?!example\b|template\b|sample\b)[a-zA-Z0-9_-]+)?(?=$|[\s""'/\\:;])",
+                RegexOptions.IgnoreCase))
+        {
+            reason = "Access to sensitive credential target '.env' is blocked by Zero Secrets Policy.";
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool LooksLikeBinaryFile(string fullPath)
+    {
+        try
+        {
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            byte[] buf = new byte[Math.Min(4096, (int)Math.Min(fs.Length, 4096L))];
+            int read = fs.Read(buf, 0, buf.Length);
+            for (int i = 0; i < read; i++)
+            {
+                if (buf[i] == 0) return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task<(bool Ok, string Output)> ExtractPdfTextBoundedAsync(string fullPath, CancellationToken ct)
+    {
+        static async Task<(int ExitCode, string StdOut, string StdErr)> RunHelperAsync(string exe, string[] args, CancellationToken token)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (string a in args) psi.ArgumentList.Add(a);
+            using var proc = Process.Start(psi);
+            if (proc == null) return (-1, "", $"Failed to start {exe}");
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            Task<string> errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            return (proc.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
+        }
+
+        try
+        {
+            var (code, stdout, _) = await RunHelperAsync("pdftotext", [fullPath, "-"], ct).ConfigureAwait(false);
+            if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                return (true, stdout.Trim());
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { }
+
+        try
+        {
+            const string pyScript = "import sys\np=sys.argv[1]\ntry:\n import pypdf as m\n r=m.PdfReader(p)\n print('\\n'.join(pg.extract_text() or '' for pg in r.pages))\nexcept Exception:\n import fitz\n d=fitz.open(p)\n print('\\n'.join(pg.get_text() for pg in d))";
+            var (code, stdout, _) = await RunHelperAsync("python", ["-c", pyScript, fullPath], ct).ConfigureAwait(false);
+            if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                return (true, stdout.Trim());
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { }
+
+        return (false, $"Error: Unable to extract text from PDF '{Path.GetFileName(fullPath)}'. Install `pdftotext` or Python `pypdf`/`pymupdf` so PDFs can be read cleanly.");
+    }
+
+    private static string BuildReadDedupKey(string sessionId, string fullPath)
+        => $"{sessionId}|{Path.GetFullPath(fullPath)}";
+
+    private void InvalidateReadCacheForPath(string fullPath)
+    {
+        string normalized = Path.GetFullPath(fullPath);
+        foreach (string key in _readFileDedupCache.Keys)
+        {
+            if (key.EndsWith("|" + normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                _readFileDedupCache.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private void InvalidateSessionReadCache(string sessionId)
+    {
+        string prefix = sessionId + "|";
+        foreach (string key in _readFileDedupCache.Keys)
+        {
+            if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                _readFileDedupCache.TryRemove(key, out _);
+            }
+        }
     }
 
     private JsonArray GetToolsSchema(AnalyzedDeveloperIntent? intent = null)
@@ -5156,7 +5651,33 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             });
         }
 
-        // 3. write_file
+        // 3. edit_file (surgical replace — preferred over full write_file)
+        if (IsAllowed("edit_file") || IsAllowed("write_file"))
+        {
+            tools.Add(new JsonObject
+            {
+                ["type"] = "function",
+                ["function"] = new JsonObject
+                {
+                    ["name"] = "edit_file",
+                    ["description"] = "Surgically replaces exact text in an existing workspace file without rewriting the whole file.",
+                    ["parameters"] = new JsonObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = new JsonObject
+                        {
+                            ["path"] = new JsonObject { ["type"] = "string", ["description"] = "Target file path." },
+                            ["old_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact existing snippet to replace." },
+                            ["new_text"] = new JsonObject { ["type"] = "string", ["description"] = "Replacement snippet." },
+                            ["replace_all"] = new JsonObject { ["type"] = "boolean", ["description"] = "Optional: replace all occurrences (default false)." }
+                        },
+                        ["required"] = new JsonArray { "path", "old_text", "new_text" }
+                    }
+                }
+            });
+        }
+
+        // 4. write_file
         if (IsAllowed("write_file"))
         {
             tools.Add(new JsonObject

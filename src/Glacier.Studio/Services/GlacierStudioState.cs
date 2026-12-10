@@ -45,6 +45,8 @@ public class GlacierStudioState : IDisposable
     private string _strixSynthesizer = "fastest";
     private int _strixHedgeMs = 0;
     private bool _allowAutonomousTeamDispatch = true;
+    private bool _enableThinkingMode = true;
+    private bool _preferTeamDispatchMode = false;
 
     private bool _isRightPanelOpen = false;
     private bool _showAdvancedDrawerTabs = false;
@@ -498,6 +500,30 @@ public class GlacierStudioState : IDisposable
         }
     }
 
+    public bool EnableThinkingMode
+    {
+        get => _enableThinkingMode;
+        set
+        {
+            if (_enableThinkingMode == value) return;
+            _enableThinkingMode = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public bool PreferTeamDispatchMode
+    {
+        get => _preferTeamDispatchMode;
+        set
+        {
+            if (_preferTeamDispatchMode == value) return;
+            _preferTeamDispatchMode = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
     public StrixTeamConfig StrixTeam => new()
     {
         StrixTeamEnabled = _strixTeamEnabled,
@@ -509,13 +535,118 @@ public class GlacierStudioState : IDisposable
     };
 
     // Live Strix Team State
+    private readonly List<LiveTeamTaskStatus> _liveDispatchTasks = new();
     public StrixTeamStatus? TeamStatus { get; private set; }
     public bool IsProbingTeam { get; private set; }
     public bool IsTeamDispatchActive { get; private set; }
+    public bool IsSynthesisRunning { get; private set; }
     public string? ActiveDispatchSummary { get; private set; }
     public StrixTeamDispatchResponse? LastTeamDispatch { get; private set; }
     public string? LastTeamError { get; private set; }
     public DateTimeOffset? LastTeamProbeUtc { get; private set; }
+    public IReadOnlyList<LiveTeamTaskStatus> LiveDispatchTasks
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _liveDispatchTasks
+                    .Select(static t => new LiveTeamTaskStatus
+                    {
+                        Id = t.Id,
+                        Member = t.Member,
+                        Status = t.Status,
+                        Hedged = t.Hedged,
+                        LatencyMs = t.LatencyMs,
+                        Content = t.Content,
+                        Error = t.Error
+                    })
+                    .ToList();
+            }
+        }
+    }
+
+    internal void BeginLiveTeamRun(IEnumerable<LiveTeamTaskStatus> tasks)
+    {
+        lock (_stateLock)
+        {
+            _liveDispatchTasks.Clear();
+            _liveDispatchTasks.AddRange(tasks);
+        }
+        IsSynthesisRunning = false;
+        NotifyStateChanged();
+    }
+
+    internal void ApplyLiveTeamStreamEvent(StrixTeamStreamEvent evt)
+    {
+        bool changed = false;
+        lock (_stateLock)
+        {
+            switch (evt.Kind)
+            {
+                case StrixTeamStreamEventKind.DispatchStart:
+                    if (evt.Tasks != null)
+                    {
+                        foreach (var st in evt.Tasks)
+                        {
+                            var match = _liveDispatchTasks.FirstOrDefault(t => string.Equals(t.Id, st.Id, StringComparison.OrdinalIgnoreCase));
+                            if (match != null)
+                            {
+                                match.Member = string.IsNullOrWhiteSpace(st.Member) ? match.Member : st.Member;
+                                match.Status = "running";
+                            }
+                            else
+                            {
+                                _liveDispatchTasks.Add(new LiveTeamTaskStatus
+                                {
+                                    Id = st.Id,
+                                    Member = st.Member,
+                                    Status = "running"
+                                });
+                            }
+                        }
+                        changed = true;
+                    }
+                    break;
+
+                case StrixTeamStreamEventKind.WorkerDone:
+                    if (!string.IsNullOrWhiteSpace(evt.TaskId))
+                    {
+                        var match = _liveDispatchTasks.FirstOrDefault(t => string.Equals(t.Id, evt.TaskId, StringComparison.OrdinalIgnoreCase));
+                        if (match == null)
+                        {
+                            match = new LiveTeamTaskStatus { Id = evt.TaskId };
+                            _liveDispatchTasks.Add(match);
+                        }
+                        if (!string.IsNullOrWhiteSpace(evt.Member)) match.Member = evt.Member;
+                        match.Status = evt.Ok ? "done" : "error";
+                        match.Hedged = evt.Hedged;
+                        match.LatencyMs = evt.LatencyMs;
+                        match.Content = evt.Content ?? "";
+                        match.Error = evt.Error ?? "";
+                        int doneCount = _liveDispatchTasks.Count(static t => t.Status is "done" or "error");
+                        ActiveDispatchSummary = $"Workers {doneCount}/{_liveDispatchTasks.Count} done ({match.Member} in {evt.LatencyMs:F0}ms)...";
+                        changed = true;
+                    }
+                    break;
+
+                case StrixTeamStreamEventKind.SynthesisStart:
+                    IsSynthesisRunning = true;
+                    ActiveDispatchSummary = $"Synthesizing on {evt.Member ?? "lead"}...";
+                    changed = true;
+                    break;
+
+                case StrixTeamStreamEventKind.Complete:
+                    IsSynthesisRunning = false;
+                    changed = true;
+                    break;
+            }
+        }
+        if (changed)
+        {
+            NotifyStateChanged();
+        }
+    }
 
     public int OnlineTeamNodeCount => TeamStatus?.HealthyCount ?? 0;
     public int TotalTeamNodeCount => TeamStatus?.EnabledCount ?? 0;
@@ -770,18 +901,28 @@ public class GlacierStudioState : IDisposable
         }
 
         var toolInputs = new List<StrixTeamToolTaskInput>(tasks.Count);
+        var initialLiveTasks = new List<LiveTeamTaskStatus>(tasks.Count);
         for (int i = 0; i < tasks.Count; i++)
         {
             var t = tasks[i];
             if (t == null || string.IsNullOrWhiteSpace(t.Prompt)) continue;
+            string tid = string.IsNullOrWhiteSpace(t.Id) ? $"task_{i + 1}" : t.Id.Trim();
+            string tmember = string.IsNullOrWhiteSpace(t.Member) ? "auto" : t.Member.Trim();
             toolInputs.Add(new StrixTeamToolTaskInput
             {
-                Id = string.IsNullOrWhiteSpace(t.Id) ? $"task_{i + 1}" : t.Id.Trim(),
+                Id = tid,
                 Prompt = t.Prompt.Trim(),
                 System = t.SystemPrompt,
-                Member = string.IsNullOrWhiteSpace(t.Member) ? "auto" : t.Member.Trim(),
+                Member = tmember,
+                PreferMember = string.IsNullOrWhiteSpace(t.PreferMember) ? null : t.PreferMember.Trim(),
                 MaxTokens = t.MaxTokens,
                 Temperature = t.Temperature
+            });
+            initialLiveTasks.Add(new LiveTeamTaskStatus
+            {
+                Id = tid,
+                Member = string.IsNullOrWhiteSpace(t.PreferMember) ? tmember : t.PreferMember.Trim(),
+                Status = "running"
             });
         }
 
@@ -802,6 +943,7 @@ public class GlacierStudioState : IDisposable
             defaultMaxTokens: 220);
         request.SynthesisMaxTokens = 650;
 
+        BeginLiveTeamRun(initialLiveTasks);
         UpdateTeamDispatchActivity(
             isActive: true,
             summary: $"Dispatching {toolInputs.Count} parallel task(s) (neuralese: {_strixNeuraleseMode}, synth: {_strixSynthesizer})...",
@@ -810,7 +952,8 @@ public class GlacierStudioState : IDisposable
         try
         {
             var client = GetOrCreateStrixTeamClient();
-            var response = await client.DispatchAsync(request, ct).ConfigureAwait(false);
+            var response = await client.DispatchStreamAsync(request, ApplyLiveTeamStreamEvent, ct).ConfigureAwait(false);
+            IsSynthesisRunning = false;
 
             if (response.Ok)
             {
@@ -830,11 +973,13 @@ public class GlacierStudioState : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            IsSynthesisRunning = false;
             UpdateTeamDispatchActivity(isActive: false, summary: "Dispatch cancelled.", error: "Cancelled.");
             return null;
         }
         catch (Exception ex)
         {
+            IsSynthesisRunning = false;
             UpdateTeamDispatchActivity(isActive: false, summary: $"Dispatch error: {ex.Message}", error: ex.Message);
             return null;
         }
@@ -1132,6 +1277,8 @@ public class GlacierStudioState : IDisposable
             _autoExpandToolCards = payload.AutoExpandToolCards;
             _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 10 : Math.Clamp(payload.MaxAgentTurns, 1, 50);
             _requireDestructiveApproval = payload.RequireDestructiveApproval;
+            _enableThinkingMode = payload.EnableThinkingMode ?? true;
+            _preferTeamDispatchMode = payload.PreferTeamDispatchMode ?? false;
 
             if (payload.StrixTeam != null)
             {
@@ -1202,6 +1349,8 @@ public class GlacierStudioState : IDisposable
                     AutoExpandToolCards = _autoExpandToolCards,
                     MaxAgentTurns = _maxAgentTurns,
                     RequireDestructiveApproval = _requireDestructiveApproval,
+                    EnableThinkingMode = _enableThinkingMode,
+                    PreferTeamDispatchMode = _preferTeamDispatchMode,
                     RemoteNodes = _remoteNodes.ToList(),
                     ActiveRemoteNodeId = _activeRemoteNodeId,
                     StrixTeam = new StrixTeamConfig

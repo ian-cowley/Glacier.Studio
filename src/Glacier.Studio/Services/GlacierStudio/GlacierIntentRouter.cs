@@ -71,6 +71,7 @@ public static class GlacierIntentRouter
     [
         "run_command",
         "read_file",
+        "edit_file",
         "write_file",
         "delete_file",
         "list_directory",
@@ -599,10 +600,10 @@ public static class GlacierIntentRouter
 {telemetryHeader}
 - **Execution Roadmap**:
   1. **Phase 1: Target Inspection**: Inspect `{target}` using `read_file` or `search_workspace`.
-  2. **Phase 2: Semantic Modification**: Apply changes using `write_file`.
-  3. **Phase 3: Verification**: Verify with `run_command` if needed.",
+  2. **Phase 2: Targeted Modification**: Apply surgical changes using `edit_file` (or `write_file` for new files).
+  3. **Phase 3: Verification**: Verify with `run_command` (build/tests) before concluding.",
                 $"Proceed autonomously with the modification on `{target}`.",
-                $"Inspect real code with `read_file`, apply updates with `write_file`, and verify with `run_command`."
+                $"Inspect real code with `read_file`, apply targeted edits with `edit_file` (or `write_file` for new files), and verify with `run_command`."
             ),
 
             DeveloperIntentArchetype.CodeSearch => (

@@ -81,8 +81,20 @@ public sealed class StrixTeamTaskInput
     public string Prompt { get; set; } = "";
     public string? SystemPrompt { get; set; }
     public string Member { get; set; } = "auto";
+    public string? PreferMember { get; set; }
     public int? MaxTokens { get; set; }
     public float? Temperature { get; set; }
+}
+
+public sealed class LiveTeamTaskStatus
+{
+    public string Id { get; set; } = "";
+    public string Member { get; set; } = "auto";
+    public string Status { get; set; } = "running"; // queued | running | done | error
+    public bool Hedged { get; set; }
+    public double LatencyMs { get; set; }
+    public string Content { get; set; } = "";
+    public string Error { get; set; } = "";
 }
 
 public sealed class PendingToolApproval

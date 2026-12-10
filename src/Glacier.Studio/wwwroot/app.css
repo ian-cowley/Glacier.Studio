@@ -3786,6 +3786,45 @@ input, textarea, select, button {
     color: var(--status-err);
 }
 
+.gs-dispatch-chip.running {
+    border-color: rgba(59, 130, 246, 0.35);
+    color: var(--accent-text);
+}
+
+.gs-dispatch-details-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.gs-worker-detail-item {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background-color: var(--bg-base);
+    padding: 4px 8px;
+}
+
+.gs-worker-detail-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.69rem;
+    cursor: pointer;
+    list-style: none;
+}
+
+.gs-worker-detail-body {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 0.68rem;
+    white-space: pre-wrap;
+    color: var(--text-secondary);
+    max-height: 180px;
+    overflow-y: auto;
+}
+
 .gs-neuralese-strip {
     display: flex;
     align-items: center;
