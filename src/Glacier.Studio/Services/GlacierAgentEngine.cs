@@ -1065,7 +1065,7 @@ public class GlacierAgentEngine : IDisposable
 
         var stopwatch = Stopwatch.StartNew();
 
-        int maxTurns = _state.IsAgentMode ? Math.Clamp(_state.MaxAgentTurns, 1, 50) : 1;
+        int maxTurns = _state.IsAgentMode ? Math.Clamp(_state.MaxAgentTurns, 1, 100) : 1;
         int currentTurn = 0;
         int totalCompletionTokens = 0;
         ChatMessage? currentAssistantMsg = null;
@@ -1107,6 +1107,9 @@ public class GlacierAgentEngine : IDisposable
         int consecutiveDuplicateToolCalls = 0;
         var executedReadOnlyToolSignatures = new HashSet<string>(StringComparer.Ordinal);
         int consecutiveDuplicateToolCycles = 0;
+        var recentExecutedToolSignatures = new List<string>();
+        int toolCycleNudgeCount = 0;
+        bool forceCycleBreakSynthesis = false;
         var turnToolNames = new List<string>();
         string lastToolSummary = "";
 
@@ -1125,6 +1128,7 @@ public class GlacierAgentEngine : IDisposable
                     (currentTurn >= maxTurns ||
                      consecutiveDuplicateToolCalls >= 2 ||
                      consecutiveDuplicateToolCycles >= 2 ||
+                     forceCycleBreakSynthesis ||
                      (turnToolCallsExecuted >= maxToolTurnsBeforeSynthesis && currentTurn > maxToolTurnsBeforeSynthesis));
 
                 _state.StatusText = isSynthesisTurn
@@ -1380,6 +1384,24 @@ public class GlacierAgentEngine : IDisposable
                         }
                         _state.NotifyStateChanged();
                     }
+                    else
+                    {
+                        string stripped = StripLeakedToolCallMarkup(currentAssistantMsg.Content);
+                        if (!string.Equals(stripped, currentAssistantMsg.Content, StringComparison.Ordinal))
+                        {
+                            currentAssistantMsg.Content = stripped;
+                            _state.NotifyStateChanged();
+                        }
+                    }
+                }
+                else if (streamResult.ToolCalls.Count > 0 && !string.IsNullOrWhiteSpace(currentAssistantMsg.Content))
+                {
+                    string stripped = StripLeakedToolCallMarkup(currentAssistantMsg.Content);
+                    if (!string.Equals(stripped, currentAssistantMsg.Content, StringComparison.Ordinal))
+                    {
+                        currentAssistantMsg.Content = stripped;
+                        _state.NotifyStateChanged();
+                    }
                 }
 
                 // Clavier Autonomous Auto-Bootstrapping for Turn 1 WebResearchAndNews
@@ -1529,6 +1551,7 @@ public class GlacierAgentEngine : IDisposable
                                 turnToolCallsExecuted++;
                                 cycleNewToolCalls++;
                                 turnToolNames.Add(toolCall.Name);
+                                recentExecutedToolSignatures.Add(sig);
                                 if (!string.IsNullOrWhiteSpace(toolResult))
                                 {
                                     lastToolSummary = toolResult.Length > 180 ? toolResult[..180] : toolResult;
@@ -1589,6 +1612,24 @@ public class GlacierAgentEngine : IDisposable
                     else if (cycleNewToolCalls > 0)
                     {
                         consecutiveDuplicateToolCycles = 0;
+                        if (HasRepeatingToolCycle(recentExecutedToolSignatures))
+                        {
+                            if (toolCycleNudgeCount == 0)
+                            {
+                                toolCycleNudgeCount++;
+                                _consoleService.AddLog("CLAVIER", "Detected repeating multi-step tool cycle; injecting recovery directive.");
+                                var lastToolMsg = session.Messages.LastOrDefault(m => m.Role == "tool");
+                                if (lastToolMsg != null && !lastToolMsg.Content.Contains("[Loop detected]", StringComparison.Ordinal))
+                                {
+                                    lastToolMsg.Content = $"{lastToolMsg.Content}\n\n[Loop detected] You repeated the exact same sequence of tool calls without making progress. Do NOT repeat those commands — switch to a different approach (for example, edit or write the file directly instead of retrying a failing CLI command) or summarize the blocker and stop.";
+                                }
+                            }
+                            else
+                            {
+                                forceCycleBreakSynthesis = true;
+                                _consoleService.AddLog("CLAVIER", "Repeating tool cycle persisted after recovery directive; forcing final synthesis turn.");
+                            }
+                        }
                     }
 
                     if (!ct.IsCancellationRequested)
@@ -3049,7 +3090,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
                     var (exitCode, output) = await _consoleService.ExecuteCommandAsync(cmd, "AGENT", ct).ConfigureAwait(false);
                     memory.AddTrace($"Ran command '{cmd}' (Exit: {exitCode})");
-                    return (exitCode == 0, $"Exit Code: {exitCode}\nOutput:\n{output}");
+                    return (exitCode == 0, $"Exit Code: {exitCode}\nOutput:\n{TruncateCommandOutput(output)}");
 
                 case "read_file":
                     string path = root.TryGetProperty("path", out var pProp) ? pProp.GetString() ?? "" : "";
@@ -4833,7 +4874,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
     }
 
-    private List<JsonObject> BuildMessagesPayload(
+    internal List<JsonObject> BuildMessagesPayload(
         StudioSession session,
         string workspaceRoot,
         string? strategicPlan = null,
@@ -4846,6 +4887,85 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         var list = new List<JsonObject>();
 
         bool isLocalModel = IsLocalModelProvider(_state.Provider);
+
+        // Compute cleanedHistory & sliding-window startIndex before building sbSystem so WorkingMemory is only injected when history evicts or during synthesis, preserving KV prefix cache hits across active tool turns.
+        var cleanedHistory = new List<ChatMessage>(session.Messages.Count);
+        for (int idx = 0; idx < session.Messages.Count; idx++)
+        {
+            var msg = session.Messages[idx];
+            if (msg.Role == "assistant")
+            {
+                if (idx == 0 && msg.Content != null && msg.Content.StartsWith("### Glacier Studio", StringComparison.Ordinal))
+                    continue;
+                if (msg.IsError)
+                    continue;
+                if (msg.ToolCalls.Count == 0 &&
+                    (string.IsNullOrWhiteSpace(msg.Content) ||
+                     msg.Content.Trim() == "*(Execution was cancelled)*"))
+                    continue;
+            }
+            else if (msg.Role == "user" && idx < session.Messages.Count - 1)
+            {
+                var nextMsg = session.Messages[idx + 1];
+                if (nextMsg.Role == "assistant" &&
+                    (nextMsg.IsError ||
+                     (nextMsg.ToolCalls.Count == 0 &&
+                      (string.IsNullOrWhiteSpace(nextMsg.Content) || nextMsg.Content.Trim() == "*(Execution was cancelled)*"))))
+                {
+                    continue;
+                }
+            }
+            cleanedHistory.Add(msg);
+        }
+
+        int maxTotalChars = 240000;
+        int maxMessageCount = isLocalModel ? 160 : cleanedHistory.Count;
+        int startIndex = 0;
+
+        if (cleanedHistory.Count > 0)
+        {
+            int runningChars = 0;
+            int keptCount = 0;
+            startIndex = cleanedHistory.Count;
+
+            for (int k = cleanedHistory.Count - 1; k >= 0; k--)
+            {
+                int msgChars = (cleanedHistory[k].Content?.Length ?? 0) + 128;
+                if (keptCount > 0 && (keptCount >= maxMessageCount || runningChars + msgChars > maxTotalChars))
+                {
+                    break;
+                }
+                runningChars += msgChars;
+                keptCount++;
+                startIndex = k;
+            }
+
+            if (startIndex > 0)
+            {
+                int quantized = ((startIndex + 19) / 20) * 20;
+                if (quantized < cleanedHistory.Count)
+                {
+                    startIndex = quantized;
+                }
+            }
+
+            while (startIndex > 0 && cleanedHistory[startIndex].Role == "tool")
+            {
+                startIndex--;
+            }
+            if (startIndex > 0 && cleanedHistory[startIndex].Role == "assistant" && cleanedHistory[startIndex - 1].Role == "user")
+            {
+                startIndex--;
+            }
+        }
+
+        int lastUserIdx = cleanedHistory.FindLastIndex(m => m.Role == "user");
+        var activeMessages = new List<ChatMessage>();
+        if (lastUserIdx >= 0 && startIndex > lastUserIdx)
+        {
+            activeMessages.Add(cleanedHistory[lastUserIdx]);
+        }
+        activeMessages.AddRange(cleanedHistory.Skip(startIndex));
 
         // System prompt instructing the Glacier Studio Autonomous Agent.
         // Static guidance & tool schemas are placed FIRST so Strix VRAM / --cache-disk KV prefixes stay hot across turns;
@@ -4921,7 +5041,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     }
                     if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
                     {
-                        sbSystem.AppendLine("- `team_dispatch`: Fan out parallel subtasks across multi-node Glacier.Strix GPU team. Args: `{\"tasks\": [{\"id\": \"t1\", \"prompt\": \"...\"}], \"synthesize\": true}`");
+                        sbSystem.AppendLine("- `team_dispatch`: Fan out parallel subtasks across the 4-node Glacier.Strix GPU team. For multi-project builds, architecture design, or multi-file tasks, call `team_dispatch` upfront to parallelize architecture, concurrency/risk review, and test planning before writing code. Args: `{\"tasks\": [{\"id\": \"t1\", \"prompt\": \"...\"}], \"synthesize\": true}`");
                     }
                 }
                 else
@@ -4966,7 +5086,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
                     if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
                     {
-                        sbSystem.AppendLine("- `team_dispatch`: Fans out independent parallel subtasks across the 4-node Glacier.Strix GPU team with Neuralese compression and synthesis. Args: `{\"tasks\": [{\"id\": \"<id>\", \"prompt\": \"<prompt>\", \"member\": \"auto\"}], \"synthesize\": true}`.");
+                        sbSystem.AppendLine("- `team_dispatch`: Fans out independent parallel subtasks across the 4-node Glacier.Strix GPU team with Neuralese compression and synthesis. For multi-project builds, architecture design, or multi-file tasks, call `team_dispatch` upfront to parallelize architecture, concurrency/risk review, and test planning across the 4-node team before writing code. Args: `{\"tasks\": [{\"id\": \"<id>\", \"prompt\": \"<prompt>\", \"member\": \"auto\"}], \"synthesize\": true}`.");
                     }
                 }
 
@@ -4976,6 +5096,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 sbSystem.AppendLine("<tool_call>");
                 sbSystem.AppendLine("{\"name\": \"<tool_name>\", \"arguments\": {\"<arg_name>\": \"<value>\"}}");
                 sbSystem.AppendLine("</tool_call>");
+                sbSystem.AppendLine("- Batch independent `write_file`, `read_file`, or `run_command` tool calls into a single turn instead of spending separate turns on trivial single checks.");
+                sbSystem.AppendLine("- On multi-file build tasks, continue implementing and verifying until all requested source files, tests, and sample workflows exist and pass `dotnet build` and `dotnet test`.");
                 sbSystem.AppendLine("If no tool is needed, reply directly to the user in plain Markdown.");
             }
 
@@ -5022,11 +5144,14 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 }
             }
 
-            string memorySummary = session.WorkingMemory.FormatPromptSummary();
-            if (!string.IsNullOrWhiteSpace(memorySummary))
+            if (isSynthesisTurn)
             {
-                sbSystem.AppendLine();
-                sbSystem.AppendLine(memorySummary);
+                string memorySummary = session.WorkingMemory.FormatPromptSummary();
+                if (!string.IsNullOrWhiteSpace(memorySummary))
+                {
+                    sbSystem.AppendLine();
+                    sbSystem.AppendLine(memorySummary);
+                }
             }
 
             if (memoryInjection != null && !string.IsNullOrWhiteSpace(memoryInjection.FormattedContext))
@@ -5063,76 +5188,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             ["content"] = sbSystem.ToString().Trim()
         });
 
-        // 1. Clean out welcome banner, error cards, empty/cancelled assistant turns, and orphaned user turns
-        var cleanedHistory = new List<ChatMessage>(session.Messages.Count);
-        for (int idx = 0; idx < session.Messages.Count; idx++)
-        {
-            var msg = session.Messages[idx];
-            if (msg.Role == "assistant")
-            {
-                if (idx == 0 && msg.Content != null && msg.Content.StartsWith("### Glacier Studio", StringComparison.Ordinal))
-                    continue;
-                if (msg.IsError)
-                    continue;
-                if (msg.ToolCalls.Count == 0 &&
-                    (string.IsNullOrWhiteSpace(msg.Content) ||
-                     msg.Content.Trim() == "*(Execution was cancelled)*"))
-                    continue;
-            }
-            else if (msg.Role == "user" && idx < session.Messages.Count - 1)
-            {
-                var nextMsg = session.Messages[idx + 1];
-                if (nextMsg.Role == "assistant" &&
-                    (nextMsg.IsError ||
-                     (nextMsg.ToolCalls.Count == 0 &&
-                      (string.IsNullOrWhiteSpace(nextMsg.Content) || nextMsg.Content.Trim() == "*(Execution was cancelled)*"))))
-                {
-                    continue;
-                }
-            }
-            cleanedHistory.Add(msg);
-        }
-
-        // 2. Context budgeting & turn-boundary slicing (never slice off the assistant message before a tool result)
-        int maxTotalChars = isLocalModel ? 32000 : 48000;
-        int maxMessageCount = isLocalModel ? 24 : cleanedHistory.Count;
-        int startIndex = 0;
-
-        if (cleanedHistory.Count > 0)
-        {
-            int runningChars = 0;
-            int keptCount = 0;
-            startIndex = cleanedHistory.Count;
-
-            for (int k = cleanedHistory.Count - 1; k >= 0; k--)
-            {
-                int msgChars = (cleanedHistory[k].Content?.Length ?? 0) + 128;
-                if (keptCount > 0 && (keptCount >= maxMessageCount || runningChars + msgChars > maxTotalChars))
-                {
-                    break;
-                }
-                runningChars += msgChars;
-                keptCount++;
-                startIndex = k;
-            }
-
-            // Walk backward if startIndex landed on a "tool" message so its parent assistant(tool_calls) is never orphaned
-            while (startIndex > 0 && cleanedHistory[startIndex].Role == "tool")
-            {
-                startIndex--;
-            }
-            // If we stepped back to an assistant message that still has an earlier user prompt right before it, include the user prompt too
-            if (startIndex > 0 && cleanedHistory[startIndex].Role == "assistant" && cleanedHistory[startIndex - 1].Role == "user")
-            {
-                startIndex--;
-            }
-        }
-
-        var activeMessages = cleanedHistory.Skip(startIndex).ToList();
-        int recentMaxChars = isLocalModel ? 2400 : 6000;
-        var toolMessages = activeMessages.Where(m => m.Role == "tool").ToList();
-        int totalToolMessages = toolMessages.Count;
-        int currentToolIdx = 0;
+        // 2. Serialize activeMessages with strictly position-independent formatting so KV prefixes stay 100% append-only across turns.
+        int toolMaxChars = isLocalModel ? 4000 : 8000;
         var activeToolCallIds = new HashSet<string>(StringComparer.Ordinal);
 
         for (int i = 0; i < activeMessages.Count; i++)
@@ -5141,7 +5198,6 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
             if (msg.Role == "tool")
             {
-                currentToolIdx++;
                 string tcId = msg.ToolCallId ?? "call_0";
                 if (activeToolCallIds.Count == 0 || !activeToolCallIds.Contains(tcId))
                 {
@@ -5149,22 +5205,13 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     continue;
                 }
 
-                bool isRecentTool = (totalToolMessages - currentToolIdx) < 4;
                 string rawToolContent = msg.Content ?? "";
-                if (!isRecentTool && rawToolContent.Length > 1200)
+                if (rawToolContent.Length > toolMaxChars)
                 {
-                    int headLen = 700;
-                    int tailLen = 350;
+                    int headLen = toolMaxChars / 3;
+                    int tailLen = toolMaxChars - headLen - 140;
                     rawToolContent = rawToolContent[..headLen] +
-                        $"\n... [Compacted {rawToolContent.Length - headLen - tailLen} chars from older turn; AST symbols & facts preserved in Session Working Memory] ...\n" +
-                        rawToolContent[^tailLen..];
-                }
-                else if (isRecentTool && rawToolContent.Length > recentMaxChars)
-                {
-                    int headLen = recentMaxChars - 500;
-                    int tailLen = 400;
-                    rawToolContent = rawToolContent[..headLen] +
-                        $"\n... [Compacted {rawToolContent.Length - headLen - tailLen} chars to fit active context window; AST symbols & facts indexed in Knowledge Graph] ...\n" +
+                        $"\n... [Compacted {rawToolContent.Length - headLen - tailLen} chars to fit active context window] ...\n" +
                         rawToolContent[^tailLen..];
                 }
 
@@ -5192,19 +5239,9 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                             assistantContent = $"[Executed: {summaryLines}]";
                         }
                     }
-                    else
+                    else if (!string.IsNullOrWhiteSpace(assistantContent))
                     {
-                        var tcBlocks = string.Join("\n", msg.ToolCalls.Select(tc =>
-                            $"<tool_call>\n{{\"name\": \"{tc.ToolName}\", \"arguments\": {tc.ArgumentsJson}}}\n</tool_call>"));
-
-                        if (string.IsNullOrWhiteSpace(assistantContent))
-                        {
-                            assistantContent = tcBlocks;
-                        }
-                        else if (!assistantContent.Contains("<tool_call>") && !assistantContent.Contains("```tool_call"))
-                        {
-                            assistantContent = (assistantContent.Trim() + "\n\n" + tcBlocks).Trim();
-                        }
+                        assistantContent = StripLeakedToolCallMarkup(assistantContent);
                     }
                 }
 
@@ -5217,9 +5254,10 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 if (msg.ToolCalls.Count > 0 && !isSynthesisTurn)
                 {
                     var toolCallsArray = new JsonArray();
-                    foreach (var tc in msg.ToolCalls)
+                    for (int tcIdx = 0; tcIdx < msg.ToolCalls.Count; tcIdx++)
                     {
-                        string tcId = string.IsNullOrEmpty(tc.Id) ? $"call_{Guid.NewGuid():N}"[..12] : tc.Id;
+                        var tc = msg.ToolCalls[tcIdx];
+                        string tcId = string.IsNullOrEmpty(tc.Id) ? $"call_hist_{i}_{tcIdx}" : tc.Id;
                         activeToolCallIds.Add(tcId);
                         toolCallsArray.Add(new JsonObject
                         {
@@ -5304,7 +5342,66 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return sb.ToString().Trim();
     }
 
-    private static (List<ToolCallItem> ToolCalls, string CleanedContent) ExtractToolCallsFromContent(string content)
+    /// <summary>
+    /// Detects repeating single- or multi-step tool call cycles (e.g. A,B,A,B or A,B,C,A,B,C or A,A,A)
+    /// so oscillating tool loops can be broken instead of consuming the entire turn budget.
+    /// </summary>
+    internal static bool HasRepeatingToolCycle(IReadOnlyList<string> recentSignatures, int minRepeats = 2, int maxPeriod = 3)
+    {
+        if (recentSignatures == null || recentSignatures.Count == 0 || minRepeats < 2 || maxPeriod < 1)
+            return false;
+
+        int n = recentSignatures.Count;
+        for (int p = 1; p <= maxPeriod; p++)
+        {
+            int effectiveRepeats = p == 1 ? minRepeats + 1 : minRepeats;
+            int window = p * effectiveRepeats;
+            if (n < window) continue;
+
+            int start = n - window;
+            bool match = true;
+            for (int i = p; i < window; i++)
+            {
+                if (!string.Equals(recentSignatures[start + i], recentSignatures[start + (i % p)], StringComparison.Ordinal))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Bounds terminal command output using head+tail truncation so verbose build/restore logs cannot evict working context.
+    /// </summary>
+    internal static string TruncateCommandOutput(string? output, int maxChars = 12000)
+    {
+        if (string.IsNullOrEmpty(output)) return "";
+        if (output.Length <= maxChars) return output;
+
+        int headLen = maxChars / 3;
+        int tailLen = maxChars - headLen;
+        int omitted = output.Length - maxChars;
+        return $"{output[..headLen]}\n... [truncated {omitted} chars of command output] ...\n{output[^tailLen..]}";
+    }
+
+    /// <summary>
+    /// Removes leaked XML tool-call markup (complete or dangling &lt;tool_call&gt; / &lt;function=...&gt; tags) from visible assistant prose.
+    /// </summary>
+    internal static string StripLeakedToolCallMarkup(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return content ?? "";
+
+        string cleaned = Regex.Replace(content, @"<tool_call>\s*.*?\s*</tool_call>", "", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"<function=[a-zA-Z0-9_\-\.]+>\s*.*?\s*</function>", "", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"</?(?:tool_call|function)(?:=[^>\r\n]*)?>", "", RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"(\r?\n){3,}", "\n\n");
+        return cleaned.Trim();
+    }
+
+    internal static (List<ToolCallItem> ToolCalls, string CleanedContent) ExtractToolCallsFromContent(string content)
     {
         var toolCalls = new List<ToolCallItem>();
         if (string.IsNullOrWhiteSpace(content)) return (toolCalls, content);
@@ -5323,6 +5420,19 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 working = working.Replace(match.Value, "");
             }
         }
+
+        // 1b. Match bare <function=name>...</function> blocks (e.g., when opening <tool_call> tag was omitted)
+        var bareFnMatches = Regex.Matches(working, @"<function=([a-zA-Z0-9_\-\.]+)>\s*(.*?)\s*</function>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        foreach (Match match in bareFnMatches)
+        {
+            var tc = TryParseQwenXmlFunctionCall(match.Value);
+            if (tc != null)
+            {
+                toolCalls.Add(tc);
+                working = working.Replace(match.Value, "");
+            }
+        }
+        working = Regex.Replace(working, @"</?tool_call>", "", RegexOptions.IgnoreCase);
 
         // 2. Match ```tool_call ... ``` or ```tool ... ``` blocks
         var codeBlockMatches = Regex.Matches(working, @"```(?:tool_call|tool|action|json)?\s*(\{\s*""(?:name|tool|function|action)""\s*:.*?\}?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);

@@ -17,7 +17,8 @@ public sealed class StudioPreferencesPayload
     public int FontSizePx { get; set; } = 14;
     public bool ShowThinkingByDefault { get; set; } = false;
     public bool AutoExpandToolCards { get; set; } = false;
-    public int MaxAgentTurns { get; set; } = 10;
+    public int MaxAgentTurns { get; set; } = 50;
+    public int MaxTokens { get; set; } = 16384;
     public bool RequireDestructiveApproval { get; set; } = true;
     public bool? EnableThinkingMode { get; set; }
     public bool? PreferTeamDispatchMode { get; set; }

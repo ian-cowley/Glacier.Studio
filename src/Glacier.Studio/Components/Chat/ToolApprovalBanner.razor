@@ -29,6 +29,13 @@
                 Deny
             </button>
             <button type="button"
+                    class="gs-btn-approve-auto"
+                    data-testid="btn-approve-auto"
+                    title="Approve this tool and switch to Auto mode for subsequent mutating tools"
+                    @onclick="ApproveAllAuto">
+                Approve All (Auto)
+            </button>
+            <button type="button"
                     class="gs-btn-approve"
                     @onclick="() => StudioState.ResolveToolApproval(true)">
                 Approve &amp; Run
@@ -39,4 +46,10 @@
 
 @code {
     [Parameter] public long StateTick { get; set; }
+
+    private void ApproveAllAuto()
+    {
+        StudioState.RequireDestructiveApproval = false;
+        StudioState.ResolveToolApproval(true);
+    }
 }

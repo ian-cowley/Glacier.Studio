@@ -36,7 +36,8 @@ public class GlacierStudioState : IDisposable
     private int _fontSizePx = 14;
     private bool _showThinkingByDefault = false;
     private bool _autoExpandToolCards = false;
-    private int _maxAgentTurns = 10;
+    private int _maxAgentTurns = 50;
+    private int _maxTokens = 16384;
     private bool _requireDestructiveApproval = true;
 
     private bool _strixTeamEnabled = true;
@@ -288,7 +289,7 @@ public class GlacierStudioState : IDisposable
         get => _maxAgentTurns;
         set
         {
-            int clamped = Math.Clamp(value, 1, 50);
+            int clamped = Math.Clamp(value, 1, 100);
             if (_maxAgentTurns == clamped) return;
             _maxAgentTurns = clamped;
             SavePreferencesToDisk();
@@ -376,7 +377,18 @@ public class GlacierStudioState : IDisposable
 
     public float Temperature { get; set; } = 0.2f;
     public float RepetitionPenalty { get; set; } = 1.15f;
-    public int MaxTokens { get; set; } = 4096;
+    public int MaxTokens
+    {
+        get => _maxTokens;
+        set
+        {
+            int clamped = Math.Clamp(value, 256, 65536);
+            if (_maxTokens == clamped) return;
+            _maxTokens = clamped;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
     public bool IsAgentMode { get; set; } = true;
 
     // Agent status & cancellation / streaming health
@@ -790,6 +802,7 @@ public class GlacierStudioState : IDisposable
         // Load existing persisted sessions & studio preferences from disk
         LoadSessionsFromDisk();
         LoadPreferencesFromDisk();
+        defaultSession.WorkspaceRoot = ActiveWorkspaceRoot;
 
         if (memoryService != null)
         {
@@ -1382,7 +1395,8 @@ public class GlacierStudioState : IDisposable
             _fontSizePx = payload.FontSizePx == 0 ? 14 : Math.Clamp(payload.FontSizePx, 11, 22);
             _showThinkingByDefault = payload.ShowThinkingByDefault;
             _autoExpandToolCards = payload.AutoExpandToolCards;
-            _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 10 : Math.Clamp(payload.MaxAgentTurns, 1, 50);
+            _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 50 : Math.Clamp(payload.MaxAgentTurns, 1, 100);
+            _maxTokens = payload.MaxTokens <= 0 ? 16384 : Math.Clamp(payload.MaxTokens, 256, 65536);
             _requireDestructiveApproval = payload.RequireDestructiveApproval;
             _enableThinkingMode = payload.EnableThinkingMode ?? true;
             _preferTeamDispatchMode = payload.PreferTeamDispatchMode ?? false;
@@ -1456,6 +1470,7 @@ public class GlacierStudioState : IDisposable
                     ShowThinkingByDefault = _showThinkingByDefault,
                     AutoExpandToolCards = _autoExpandToolCards,
                     MaxAgentTurns = _maxAgentTurns,
+                    MaxTokens = _maxTokens,
                     RequireDestructiveApproval = _requireDestructiveApproval,
                     EnableThinkingMode = _enableThinkingMode,
                     PreferTeamDispatchMode = _preferTeamDispatchMode,
