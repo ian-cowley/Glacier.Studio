@@ -1,8 +1,10 @@
 namespace Glacier.Studio.Tests;
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Glacier.Studio.Services;
 using Xunit;
 
@@ -203,6 +205,85 @@ public sealed class StudioDiffServiceTests : IDisposable
                     Directory.Delete(outsideDir, recursive: true);
             }
             catch { }
+        }
+    }
+
+    [Fact]
+    public async Task TryBuildGitHeadDiffAsync_HandlesModifiedTracked_Untracked_Gitignored_AndNonGit()
+    {
+        var svc = new StudioDiffService();
+
+        // 1. Non-git folder returns null cleanly
+        File.WriteAllText(Path.Combine(_tempRoot, "plain.txt"), "hello");
+        Assert.Null(await svc.TryBuildGitHeadDiffAsync(_tempRoot, "plain.txt"));
+
+        // 2. Initialize real git repo in subdirectory
+        string repoRoot = Path.Combine(_tempRoot, "repo");
+        Directory.CreateDirectory(repoRoot);
+        if (!TryRunGit(repoRoot, "init") ||
+            !TryRunGit(repoRoot, "config user.email test@glacier.local") ||
+            !TryRunGit(repoRoot, "config user.name GlacierTest"))
+        {
+            return; // git unavailable in environment
+        }
+
+        File.WriteAllText(Path.Combine(repoRoot, ".gitignore"), "*.log\n");
+        string trackedPath = Path.Combine(repoRoot, "Demo.cs");
+        File.WriteAllText(trackedPath, "line1\nline2\nline3\n");
+        Assert.True(TryRunGit(repoRoot, "add .gitignore Demo.cs"));
+        Assert.True(TryRunGit(repoRoot, "commit -m init"));
+
+        // Clean committed file has HasChanges = false
+        var cleanDiff = await svc.TryBuildGitHeadDiffAsync(repoRoot, "Demo.cs");
+        Assert.NotNull(cleanDiff);
+        Assert.False(cleanDiff!.HasChanges);
+        Assert.Equal(DiffSource.GitHeadFallback, cleanDiff.Source);
+
+        // External edit shows diff against HEAD without session baseline
+        File.WriteAllText(trackedPath, "line1\nline2-external\nline3\nline4\n");
+        var modDiff = await svc.TryBuildGitHeadDiffAsync(repoRoot, "Demo.cs");
+        Assert.NotNull(modDiff);
+        Assert.True(modDiff!.HasChanges);
+        Assert.Equal(DiffSource.GitHeadFallback, modDiff.Source);
+        Assert.Equal(2, modDiff.AddedCount);
+        Assert.Equal(1, modDiff.RemovedCount);
+
+        // Untracked non-ignored file returns UntrackedNew
+        File.WriteAllText(Path.Combine(repoRoot, "BrandNew.cs"), "public class BrandNew {}\n");
+        var newDiff = await svc.TryBuildGitHeadDiffAsync(repoRoot, "BrandNew.cs");
+        Assert.NotNull(newDiff);
+        Assert.True(newDiff!.IsNewFile);
+        Assert.Equal(DiffSource.UntrackedNew, newDiff.Source);
+
+        // Gitignored file returns null
+        File.WriteAllText(Path.Combine(repoRoot, "debug.log"), "secret log");
+        Assert.Null(await svc.TryBuildGitHeadDiffAsync(repoRoot, "debug.log"));
+
+        // Traversal outside workspace returns null
+        Assert.Null(await svc.TryBuildGitHeadDiffAsync(repoRoot, "../plain.txt"));
+    }
+
+    private static bool TryRunGit(string workingDir, string args)
+    {
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "git",
+                Arguments = args,
+                WorkingDirectory = workingDir,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            if (proc == null) return false;
+            proc.WaitForExit(5000);
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

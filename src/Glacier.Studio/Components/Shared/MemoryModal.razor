@@ -1,4 +1,7 @@
 @using System.Globalization
+@using System.IO
+@using System.Text
+@using Microsoft.AspNetCore.Components.Forms
 @using Glacier.Studio.Services
 @inject GlacierStudioState StudioState
 
@@ -14,64 +17,131 @@
              @onkeydown="HandleKeyDown">
             <div class="gs-modal-header">
                 <div class="d-flex align-items-center gap-2">
-                    <span aria-hidden="true">🧠</span>
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <ellipse cx="8" cy="4" rx="5" ry="2" />
+                        <path d="M3 4v4c0 1.1 2.24 2 5 2s5-.9 5-2V4M3 8v4c0 1.1 2.24 2 5 2s5-.9 5-2V8" />
+                    </svg>
                     <span class="gs-modal-title">Memory &amp; Knowledge</span>
                 </div>
-                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Memory Modal" title="Close (Esc)">✕</button>
+                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Memory Modal" title="Close (Esc)">
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" />
+                    </svg>
+                </button>
             </div>
 
             <div class="gs-modal-body">
                 <nav class="gs-modal-nav" aria-label="Memory Sections">
                     <button type="button"
                             data-testid="memory-tab-curated"
-                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "curated" ? "active" : "")"
+                            class="gs-modal-nav-item @(StudioState.ActiveMemoryModalTab == "curated" ? "active" : "")"
                             @onclick='() => SelectTab("curated")'>
                         <span>Curated Memory</span>
                     </button>
                     <button type="button"
                             data-testid="memory-tab-traces"
-                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "traces" ? "active" : "")"
+                            class="gs-modal-nav-item @(StudioState.ActiveMemoryModalTab == "traces" ? "active" : "")"
                             @onclick='() => SelectTab("traces")'>
                         <span>Episodic Traces (@StudioState.MemoryService.TraceCount)</span>
                     </button>
                     <button type="button"
                             data-testid="memory-tab-sessions"
-                            class="gs-modal-nav-item @(!_viewingSkills && StudioState.ActiveMemoryModalTab == "sessions" ? "active" : "")"
+                            class="gs-modal-nav-item @(StudioState.ActiveMemoryModalTab == "sessions" ? "active" : "")"
                             @onclick='() => SelectTab("sessions")'>
                         <span>Past Sessions (@StudioState.Sessions.Count)</span>
                     </button>
                     <button type="button"
                             data-testid="memory-tab-skills"
-                            class="gs-modal-nav-item @(_viewingSkills ? "active" : "")"
-                            @onclick="SelectSkillsTab">
-                        <span>Skills (@StudioState.SkillsService.Skills.Count)</span>
+                            class="gs-modal-nav-item @(StudioState.ActiveMemoryModalTab == "skills" ? "active" : "")"
+                            @onclick='() => SelectTab("skills")'>
+                        <span>Skills (@StudioState.SkillsService.AllSkills.Count)</span>
                     </button>
                 </nav>
 
                 <div class="gs-modal-content">
-                    @if (_viewingSkills)
+                    @if (StudioState.ActiveMemoryModalTab == "skills")
                     {
+                        var allSkills = StudioState.SkillsService.AllSkills;
                         <div class="gs-settings-section gs-settings-stack">
-                            <div class="d-flex align-items-center justify-content-between">
+                            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
                                 <div>
-                                    <div class="gs-settings-section-title">Discovered SKILL.md Catalog</div>
-                                    <div class="gs-settings-section-desc">Read-only view of loaded skills from <code>~/.glacier/skills</code> and <code>.glacier/skills</code>. Invoke with <code>/skill:&lt;name&gt;</code> or draft with <code>/learn</code>.</div>
+                                    <div class="gs-settings-section-title">SKILL.md Catalog</div>
+                                    <div class="gs-settings-section-desc">Create, edit, enable/disable per workspace, or import <code>SKILL.md</code> packages. Invoke with <code>/skill:&lt;name&gt;</code>.</div>
                                 </div>
-                                <button type="button" class="gs-btn-export" @onclick="() => StudioState.SkillsService.Reload(StudioState.ActiveWorkspaceRoot)">Reload</button>
+                                <div class="d-flex align-items-center gap-1 flex-wrap">
+                                    <button type="button"
+                                            class="gs-btn-send"
+                                            data-testid="new-skill-btn"
+                                            style="height: 26px; padding: 2px 10px; font-size: 0.72rem;"
+                                            @onclick="BeginNewSkill">
+                                        + New Skill
+                                    </button>
+                                    <label class="gs-btn-export" style="margin: 0; cursor: pointer;">
+                                        Import SKILL.md
+                                        <InputFile OnChange="ImportSkillFileAsync"
+                                                   accept=".md,.markdown"
+                                                   data-testid="import-skill-input"
+                                                   style="display: none;" />
+                                    </label>
+                                    <button type="button" class="gs-btn-export" @onclick="ReloadSkills">Reload</button>
+                                </div>
                             </div>
 
-                            @if (StudioState.SkillsService.Skills.Count == 0)
+                            @if (!string.IsNullOrEmpty(_skillStatus))
+                            {
+                                <div class="gs-memory-status @(_skillStatusIsError ? "err" : "ok")" data-testid="skill-status-msg">@_skillStatus</div>
+                            }
+
+                            @if (_isEditingSkill)
+                            {
+                                <div class="gs-setting-card gs-settings-stack" data-testid="skill-editor-card" style="gap: 8px;">
+                                    <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                                        <span style="font-weight: 600; font-size: 0.8rem; color: var(--text-primary);">
+                                            @(string.IsNullOrEmpty(_editingSkillName) ? "Create New Skill" : $"Edit Skill: {_editingSkillName}")
+                                        </span>
+                                        <div class="d-flex align-items-center gap-2">
+                                            <select class="gs-select"
+                                                    data-testid="skill-editor-scope"
+                                                    style="width: auto; font-size: 0.72rem; padding: 3px 8px;"
+                                                    @bind="_skillEditorScope">
+                                                <option value="@SkillScope.Workspace">Workspace (.glacier/skills)</option>
+                                                <option value="@SkillScope.Global">Global (~/.glacier/skills)</option>
+                                            </select>
+                                            <button type="button" class="gs-btn-export" @onclick="CancelSkillEdit">Cancel</button>
+                                            <button type="button"
+                                                    class="gs-btn-send"
+                                                    data-testid="save-skill-btn"
+                                                    style="height: 26px; padding: 2px 12px; font-size: 0.72rem;"
+                                                    @onclick="SaveSkillDraft">
+                                                Save Skill
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <textarea class="gs-memory-textarea"
+                                              data-testid="skill-editor-textarea"
+                                              aria-label="SKILL.md markdown content"
+                                              rows="9"
+                                              @bind="_skillEditorDraft"
+                                              @bind:event="oninput"></textarea>
+                                </div>
+                            }
+
+                            @if (allSkills.Count == 0 && !_isEditingSkill)
                             {
                                 <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
-                                    No <code>SKILL.md</code> skills discovered yet. Use <code>/learn [topic]</code> in chat to draft one from a session.
+                                    No <code>SKILL.md</code> skills discovered yet. Click <strong>+ New Skill</strong>, import a file, or use <code>/learn [topic]</code> in chat.
                                 </div>
                             }
                             else
                             {
-                                @foreach (var skill in StudioState.SkillsService.Skills)
+                                @foreach (var skill in allSkills)
                                 {
-                                    <div class="gs-setting-card gs-settings-stack" style="gap: 6px;" data-testid="memory-skill-card">
-                                        <div class="d-flex align-items-center justify-content-between gap-2">
+                                    bool isEnabled = StudioState.SkillsService.IsSkillEnabled(skill.Name);
+                                    <div class="gs-setting-card gs-settings-stack @(isEnabled ? "" : "gs-skill-card-disabled")"
+                                         style="gap: 6px;"
+                                         data-testid="memory-skill-card"
+                                         data-skill-name="@skill.Name">
+                                        <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
                                             <div class="d-flex align-items-center gap-2" style="min-width: 0;">
                                                 <code style="font-weight: 600;">/skill:@skill.Name</code>
                                                 <span class="gs-slash-category-tag">@skill.Scope</span>
@@ -79,15 +149,43 @@
                                                 {
                                                     <span class="gs-slash-category-tag">Read-Only</span>
                                                 }
+                                                @if (!isEnabled)
+                                                {
+                                                    <span class="gs-slash-category-tag">Disabled</span>
+                                                }
                                             </div>
-                                            @if (OnInsertComposerText.HasDelegate)
-                                            {
+                                            <div class="d-flex align-items-center gap-1 flex-shrink-0">
                                                 <button type="button"
                                                         class="gs-btn-export"
-                                                        @onclick="() => InsertSkillPromptAsync(skill.Name)">
-                                                    Use
+                                                        data-testid="skill-toggle-btn"
+                                                        @onclick="() => ToggleSkillEnabled(skill.Name, !isEnabled)">
+                                                    @(isEnabled ? "Disable" : "Enable")
                                                 </button>
-                                            }
+                                                <button type="button"
+                                                        class="gs-btn-export"
+                                                        data-testid="skill-edit-btn"
+                                                        @onclick="() => BeginEditSkill(skill)">
+                                                    Edit
+                                                </button>
+                                                @if (skill.Scope == SkillScope.Workspace)
+                                                {
+                                                    <button type="button"
+                                                            class="gs-btn-deny"
+                                                            data-testid="skill-delete-btn"
+                                                            style="padding: 3px 8px; font-size: 0.7rem;"
+                                                            @onclick="() => DeleteWorkspaceSkill(skill.Name)">
+                                                        Delete
+                                                    </button>
+                                                }
+                                                @if (isEnabled && OnInsertComposerText.HasDelegate)
+                                                {
+                                                    <button type="button"
+                                                            class="gs-btn-export"
+                                                            @onclick="() => InsertSkillPromptAsync(skill.Name)">
+                                                        Use
+                                                    </button>
+                                                }
+                                            </div>
                                         </div>
                                         @if (!string.IsNullOrWhiteSpace(skill.Description))
                                         {
@@ -177,20 +275,34 @@
                     {
                         var traces = StudioState.MemoryService.ListTraces(_traceFilter, limit: 100);
                         <div class="gs-settings-section gs-settings-stack">
-                            <div class="d-flex align-items-center justify-content-between gap-2">
+                            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
                                 <div>
                                     <div class="gs-settings-section-title">MemEx Episodic Traces</div>
                                     <div class="gs-settings-section-desc">Cross-session traces stored in <code>.glacier/studio/memex.jsonl</code>.</div>
                                 </div>
-                                <button type="button"
-                                        class="gs-btn-deny"
-                                        data-testid="clear-traces-btn"
-                                        style="height: 26px; padding: 3px 10px; font-size: 0.72rem;"
-                                        disabled="@(StudioState.MemoryService.TraceCount == 0)"
-                                        @onclick="ClearTraces">
-                                    Clear All
-                                </button>
+                                <div class="d-flex align-items-center gap-2">
+                                    <button type="button"
+                                            class="gs-btn-export"
+                                            data-testid="consolidate-traces-btn"
+                                            disabled="@(StudioState.MemoryService.TraceCount == 0)"
+                                            @onclick="ConsolidateTracesToWorkspaceDraft">
+                                        Consolidate Traces -&gt; MEMORY.md
+                                    </button>
+                                    <button type="button"
+                                            class="gs-btn-deny"
+                                            data-testid="clear-traces-btn"
+                                            style="height: 26px; padding: 3px 10px; font-size: 0.72rem;"
+                                            disabled="@(StudioState.MemoryService.TraceCount == 0)"
+                                            @onclick="ClearTraces">
+                                        Clear All
+                                    </button>
+                                </div>
                             </div>
+
+                            @if (!string.IsNullOrEmpty(_traceStatus))
+                            {
+                                <div class="gs-memory-status ok" data-testid="traces-status-msg">@_traceStatus</div>
+                            }
 
                             <input class="gs-input"
                                    data-testid="traces-filter-input"
@@ -214,7 +326,7 @@
                                             <div class="d-flex align-items-center justify-content-between gap-2">
                                                 <div class="d-flex align-items-center gap-2">
                                                     <span class="gs-slash-category-tag">@trace.Kind</span>
-                                                    <span style="font-size: 0.7rem; color: var(--text-muted); font-family: 'JetBrains Mono', Consolas, monospace;">
+                                                    <span style="font-size: 0.7rem; color: var(--text-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums;">
                                                         @DateTimeOffset.FromUnixTimeMilliseconds(trace.TimestampUs / 1000L).LocalDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
                                                     </span>
                                                     <span style="font-size: 0.7rem; color: var(--text-muted);">
@@ -319,7 +431,6 @@
 
     private bool _wasOpen;
     private string _loadedWorkspace = "";
-    private bool _viewingSkills;
     private string _userDraft = "";
     private string _workspaceDraft = "";
     private string _userStatus = "";
@@ -327,7 +438,15 @@
     private string _workspaceStatus = "";
     private bool _workspaceStatusIsError;
     private string _traceFilter = "";
+    private string _traceStatus = "";
     private string _sessionQuery = "";
+
+    private bool _isEditingSkill;
+    private string _editingSkillName = "";
+    private SkillScope _skillEditorScope = SkillScope.Workspace;
+    private string _skillEditorDraft = "";
+    private string _skillStatus = "";
+    private bool _skillStatusIsError;
 
     protected override void OnParametersSet()
     {
@@ -335,7 +454,9 @@
         {
             _wasOpen = true;
             _loadedWorkspace = StudioState.ActiveWorkspaceRoot;
-            _viewingSkills = false;
+            _isEditingSkill = false;
+            _skillStatus = "";
+            _traceStatus = "";
             LoadCuratedDrafts();
         }
         else if (!StudioState.IsMemoryModalOpen)
@@ -357,13 +478,151 @@
 
     private void SelectTab(string tab)
     {
-        _viewingSkills = false;
         StudioState.ActiveMemoryModalTab = tab;
     }
 
-    private void SelectSkillsTab()
+    private void ConsolidateTracesToWorkspaceDraft()
     {
-        _viewingSkills = true;
+        var suggestion = StudioState.MemoryService.BuildConsolidationSuggestion();
+        if (suggestion.CandidateCount == 0 || string.IsNullOrWhiteSpace(suggestion.MarkdownSnippet))
+        {
+            _traceStatus = "No new high-signal episodic traces to consolidate.";
+            return;
+        }
+
+        _workspaceDraft = string.IsNullOrWhiteSpace(_workspaceDraft)
+            ? suggestion.MarkdownSnippet
+            : _workspaceDraft.TrimEnd() + Environment.NewLine + Environment.NewLine + suggestion.MarkdownSnippet;
+        _workspaceStatusIsError = false;
+        _workspaceStatus = $"Staged {suggestion.CandidateCount} trace insight(s). Review and click Save MEMORY.md.";
+        _traceStatus = "";
+        StudioState.ActiveMemoryModalTab = "curated";
+    }
+
+    private void BeginNewSkill()
+    {
+        _editingSkillName = "";
+        _skillEditorScope = SkillScope.Workspace;
+        _skillEditorDraft =
+            """
+            ---
+            name: my-skill
+            description: Concise engineering workflow skill
+            triggers: [keyword1, keyword2]
+            read-only: false
+            user-invocable: true
+            ---
+            # Instructions
+            1. Inspect relevant workspace files first.
+            2. Verify changes with targeted tests.
+            """;
+        _skillStatus = "";
+        _skillStatusIsError = false;
+        _isEditingSkill = true;
+    }
+
+    private void BeginEditSkill(StudioSkillDescriptor skill)
+    {
+        if (StudioState.SkillsService.TryReadRawSkillFile(skill.Name, out string raw, out string err))
+        {
+            _editingSkillName = skill.Name;
+            _skillEditorScope = skill.Scope;
+            _skillEditorDraft = raw;
+            _skillStatus = "";
+            _skillStatusIsError = false;
+            _isEditingSkill = true;
+        }
+        else
+        {
+            _skillStatusIsError = true;
+            _skillStatus = err;
+        }
+    }
+
+    private void CancelSkillEdit()
+    {
+        _isEditingSkill = false;
+        _editingSkillName = "";
+    }
+
+    private void SaveSkillDraft()
+    {
+        if (StudioState.SkillsService.TryImportSkillContent(_skillEditorDraft, _skillEditorScope, out _, out bool redacted, out string err))
+        {
+            _isEditingSkill = false;
+            _editingSkillName = "";
+            _skillStatusIsError = false;
+            _skillStatus = redacted
+                ? "Saved SKILL.md (potential secrets redacted)."
+                : "Saved SKILL.md.";
+            StudioState.NotifyStateChanged();
+        }
+        else
+        {
+            _skillStatusIsError = true;
+            _skillStatus = err;
+        }
+    }
+
+    private async Task ImportSkillFileAsync(InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        if (file == null) return;
+        try
+        {
+            using var stream = file.OpenReadStream(maxAllowedSize: StudioSkillsService.MaxSkillFileBytes);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            string raw = await reader.ReadToEndAsync();
+            if (StudioState.SkillsService.TryImportSkillContent(raw, SkillScope.Workspace, out _, out bool redacted, out string err))
+            {
+                _skillStatusIsError = false;
+                _skillStatus = redacted
+                    ? $"Imported '{file.Name}' (potential secrets redacted)."
+                    : $"Imported '{file.Name}' into workspace skills.";
+                StudioState.NotifyStateChanged();
+            }
+            else
+            {
+                _skillStatusIsError = true;
+                _skillStatus = err;
+            }
+        }
+        catch (Exception ex)
+        {
+            _skillStatusIsError = true;
+            _skillStatus = $"Import failed: {ex.Message}";
+        }
+    }
+
+    private void ToggleSkillEnabled(string skillName, bool enabled)
+    {
+        if (StudioState.SkillsService.SetSkillEnabled(skillName, enabled))
+        {
+            _skillStatusIsError = false;
+            _skillStatus = $"{(enabled ? "Enabled" : "Disabled")} '/skill:{skillName}' for this workspace.";
+            StudioState.NotifyStateChanged();
+        }
+    }
+
+    private void DeleteWorkspaceSkill(string skillName)
+    {
+        if (StudioState.SkillsService.TryDeleteWorkspaceSkill(skillName, out string err))
+        {
+            _skillStatusIsError = false;
+            _skillStatus = $"Deleted workspace skill '{skillName}'.";
+            StudioState.NotifyStateChanged();
+        }
+        else
+        {
+            _skillStatusIsError = true;
+            _skillStatus = err;
+        }
+    }
+
+    private void ReloadSkills()
+    {
+        StudioState.SkillsService.Reload(StudioState.ActiveWorkspaceRoot);
+        StudioState.NotifyStateChanged();
     }
 
     private void SaveUserMemory()

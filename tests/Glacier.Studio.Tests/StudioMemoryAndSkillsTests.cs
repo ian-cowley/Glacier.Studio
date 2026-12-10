@@ -4,7 +4,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Studio.Services;
 using Xunit;
@@ -413,6 +417,197 @@ public sealed class StudioMemoryAndSkillsTests : IDisposable
         Assert.True(File.Exists(savedPath));
         Assert.NotNull(svc.FindSkill("aot-verify"));
         Assert.False(svc.TrySaveSkillDraft("../bad-name", draft.MarkdownContent, SkillScope.Workspace, out _, out _, out _));
+    }
+
+    [Fact]
+    public void MemoryService_RedactsPrefixedEnvSecretVars_And_ConsolidatesTraces()
+    {
+        string input = "GEMINI_API_KEY=custom_gemini_value_123456\nOPENAI_API_KEY=\"custom_openai_value_abcdef\"\nGLACIER_VAULT_PASSPHRASE=my_long_vault_passphrase_99";
+        string redacted = StudioMemoryService.RedactSecrets(input, out bool any);
+        Assert.True(any);
+        Assert.DoesNotContain("custom_gemini_value_123456", redacted);
+        Assert.DoesNotContain("custom_openai_value_abcdef", redacted);
+        Assert.DoesNotContain("my_long_vault_passphrase_99", redacted);
+        Assert.Contains("GEMINI_API_KEY=[REDACTED_SECRET]", redacted);
+        Assert.Contains("OPENAI_API_KEY=[REDACTED_SECRET]", redacted);
+        Assert.Contains("GLACIER_VAULT_PASSPHRASE=[REDACTED_SECRET]", redacted);
+    }
+
+    [Fact]
+    public async Task MemoryService_ConsolidationSuggestion_And_OptInNpuFallback_Work()
+    {
+        using var svc = new StudioMemoryService(_workspaceDir, _homeDir);
+        Assert.True(svc.TryWriteWorkspaceMemory("- Existing note: Keep TreatWarningsAsErrors enabled.", out _, out _));
+
+        await svc.RememberAsync(
+            "Existing note: Keep TreatWarningsAsErrors enabled.",
+            entities: new[] { "TreatWarningsAsErrors" },
+            breadcrumbs: new[] { "Build" });
+
+        await svc.RememberAsync(
+            "StudioDiffService runs bounded git diff HEAD fallbacks via ArgumentList with a 2s timeout.",
+            entities: new[] { "StudioDiffService" },
+            breadcrumbs: new[] { "Architecture", "Diff" },
+            importance: 4.2f);
+
+        var suggestion = svc.BuildConsolidationSuggestion(maxCandidates: 8);
+        Assert.Equal(1, suggestion.CandidateCount);
+        Assert.Contains("## Consolidated Insights", suggestion.MarkdownSnippet);
+        Assert.Contains("StudioDiffService", suggestion.MarkdownSnippet);
+        Assert.DoesNotContain("Existing note: Keep TreatWarningsAsErrors enabled.", suggestion.MarkdownSnippet);
+
+        // Chat-only NPU server failing /v1/embeddings falls back cleanly to FastHash
+        using var chatOnlyHttp = new HttpClient(new StubNpuEmbeddingHandler(supportsEmbeddings: false));
+        bool chatOnlyOk = await svc.TryConfigureNpuEmbeddingsAsync("http://127.0.0.1:52625/v1", "qwen3.5-9b", chatOnlyHttp, CancellationToken.None);
+        Assert.False(chatOnlyOk);
+        Assert.False(svc.IsUsingNpuEmbeddings);
+        Assert.Equal("fast-hash", svc.ActiveEmbeddingModelId);
+
+        // NPU server serving an embedding model upgrades cleanly and preserves trace recall
+        using var embedHttp = new HttpClient(new StubNpuEmbeddingHandler(supportsEmbeddings: true));
+        bool npuOk = await svc.TryConfigureNpuEmbeddingsAsync("http://127.0.0.1:52625/v1", "qwen3.5-9b", embedHttp, CancellationToken.None);
+        Assert.True(npuOk);
+        Assert.True(svc.IsUsingNpuEmbeddings);
+        Assert.Equal("nomic-embed-text", svc.ActiveEmbeddingModelId);
+
+        var recalled = await svc.BuildTurnOneMemoryContextAsync(
+            "How does StudioDiffService compute git diff?",
+            isLocalModel: false,
+            sessionMessageCount: 1);
+        Assert.Contains("StudioDiffService", recalled.FormattedContext);
+
+        // Passing null/empty endpoint reverts cleanly to FastHash
+        bool disabled = await svc.TryConfigureNpuEmbeddingsAsync(null, null, null, CancellationToken.None);
+        Assert.False(disabled);
+        Assert.False(svc.IsUsingNpuEmbeddings);
+        Assert.Equal("fast-hash", svc.ActiveEmbeddingModelId);
+    }
+
+    [Fact]
+    public void SkillsService_EnforcesEditFileReadOnly_SecretResources_TogglePersistence_Import_And_Delete()
+    {
+        string globalSkillDir = Path.Combine(_homeDir, ".glacier", "skills", "global-ro");
+        WriteSkill(
+            globalSkillDir,
+            """
+            ---
+            name: global-ro
+            description: "Read-only global audit"
+            allowed-tools: [read_file, edit_file, write_file, delete_file, run_command]
+            read-only: true
+            ---
+            Audit only.
+            """);
+
+        string wsSkillDir = Path.Combine(_workspaceDir, ".glacier", "skills", "ws-helper");
+        WriteSkill(
+            wsSkillDir,
+            """
+            ---
+            name: ws-helper
+            description: "Workspace helper"
+            triggers: [helper]
+            ---
+            Run helper checks.
+            """);
+        File.WriteAllText(Path.Combine(wsSkillDir, ".env.local"), "SECRET=1234567890123456");
+        File.WriteAllText(Path.Combine(wsSkillDir, "notes.md"), "Use GEMINI_API_KEY=super_secret_key_value_999");
+
+        var svc = new StudioSkillsService(_workspaceDir, _homeDir);
+        var globalRo = svc.FindSkill("global-ro");
+        Assert.NotNull(globalRo);
+
+        // P1: read-only skill must strip edit_file in addition to write_file/delete_file/run_command
+        var narrowed = StudioSkillsService.NarrowAllowedTools(
+            new[] { "read_file", "edit_file", "write_file", "delete_file", "run_command" },
+            globalRo,
+            promptExplicitlyRequestsMutation: false);
+        Assert.Equal(new[] { "read_file" }, narrowed);
+
+        // P1: secret resource target blocked & resource content redacted
+        Assert.False(svc.TryReadSkillResource("ws-helper", ".env.local", out _, out string secErr));
+        Assert.Contains("Zero Secrets", secErr);
+        Assert.True(svc.TryReadSkillResource("ws-helper", "notes.md", out string notesOut, out string notesErr), notesErr);
+        Assert.DoesNotContain("super_secret_key_value_999", notesOut);
+        Assert.Contains("GEMINI_API_KEY=[REDACTED_SECRET]", notesOut);
+
+        // Per-workspace disable/enable persists across Reload
+        Assert.True(svc.IsSkillEnabled("ws-helper"));
+        Assert.True(svc.SetSkillEnabled("ws-helper", enabled: false));
+        Assert.False(svc.IsSkillEnabled("ws-helper"));
+        Assert.Null(svc.FindSkill("ws-helper"));
+        Assert.NotNull(svc.FindSkill("ws-helper", includeDisabled: true));
+        Assert.DoesNotContain("/skill:ws-helper", svc.BuildTier1CatalogPrompt(isLocalModel: false));
+
+        var reloaded = new StudioSkillsService(_workspaceDir, _homeDir);
+        Assert.False(reloaded.IsSkillEnabled("ws-helper"));
+        Assert.Equal(2, reloaded.AllSkills.Count);
+        Assert.Single(reloaded.Skills);
+
+        // TryReadRawSkillFile works even while disabled
+        Assert.True(reloaded.TryReadRawSkillFile("ws-helper", out string rawSkill, out string rawErr), rawErr);
+        Assert.Contains("name: ws-helper", rawSkill);
+
+        // Import new skill with secret redaction
+        string importedMd = """
+            ---
+            name: imported-skill
+            description: "Imported check"
+            ---
+            # Imported
+            Do not leak OPENAI_API_KEY=very_secret_openai_token_12345.
+            """;
+        Assert.True(reloaded.TryImportSkillContent(importedMd, SkillScope.Workspace, out string importedPath, out bool redacted, out string impErr), impErr);
+        Assert.True(redacted);
+        Assert.True(File.Exists(importedPath));
+        Assert.NotNull(reloaded.FindSkill("imported-skill"));
+
+        // Delete workspace skill succeeds, global skill refused
+        Assert.False(reloaded.TryDeleteWorkspaceSkill("global-ro", out string delGlobalErr));
+        Assert.Contains("global", delGlobalErr, StringComparison.OrdinalIgnoreCase);
+        Assert.True(reloaded.TryDeleteWorkspaceSkill("imported-skill", out string delOkErr), delOkErr);
+        Assert.Null(reloaded.FindSkill("imported-skill", includeDisabled: true));
+    }
+
+    private sealed class StubNpuEmbeddingHandler(bool supportsEmbeddings) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri?.AbsolutePath ?? "";
+            if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
+            {
+                string modelsJson = supportsEmbeddings
+                    ? """{"data":[{"id":"qwen3.5-9b"},{"id":"nomic-embed-text"}]}"""
+                    : """{"data":[{"id":"qwen3.5-9b"}]}""";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(modelsJson, Encoding.UTF8, "application/json")
+                });
+            }
+
+            if (path.EndsWith("/embeddings", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!supportsEmbeddings)
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                    {
+                        Content = new StringContent("{\"error\":\"embeddings not supported\"}", Encoding.UTF8, "application/json")
+                    });
+                }
+
+                float[] vec = Enumerable.Range(0, 64).Select(i => (i + 1) / 64.0f).ToArray();
+                string payload = JsonSerializer.Serialize(new
+                {
+                    data = new[] { new { index = 0, embedding = vec } }
+                });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
     }
 
     private static void WriteSkill(string dir, string content)

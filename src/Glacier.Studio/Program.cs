@@ -57,11 +57,11 @@ public class Program
 <head>
     <meta charset=""utf-8"" />
     <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"" />
-    <title>Glacier Agent Studio</title>
+    <title>Glacier Studio</title>
     <base href=""/"" />
     <link href=""app.css"" rel=""stylesheet"" />
 </head>
-<body style=""background-color: #080c14; margin: 0; padding: 0; overflow: hidden;"">
+<body style=""background-color: #0f1014; color: #f3f4f6; margin: 0; padding: 0; overflow: hidden;"">
     <div id=""app"">Loading Glacier Studio...</div>
     <script src=""_framework/blazor.webview.js""></script>
 </body>
@@ -126,9 +126,9 @@ public class Program
                         ? folders[0]
                         : null);
 
-            // Native OS Desktop Window Configuration (Antigravity 2 Style)
+            // Native OS Desktop Window Configuration
             app.MainWindow
-                .SetTitle("Glacier Agent Studio — Antigravity 2")
+                .SetTitle("Glacier Studio")
                 .SetUseOsDefaultSize(false)
                 .SetSize(1480, 940)
                 .SetMinSize(1080, 720)
@@ -138,6 +138,12 @@ public class Program
                     DisposeServicesOnce(rootServices);
                     return false;
                 });
+
+            string appIconPath = Path.Combine(baseDir, "wwwroot", OperatingSystem.IsWindows() ? "app.ico" : "app-icon.png");
+            if (File.Exists(appIconPath))
+            {
+                app.MainWindow.SetIconFile(appIconPath);
+            }
 
             app.Run();
         }

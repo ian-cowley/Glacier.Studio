@@ -1,4 +1,5 @@
 @using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
 
 <div class="gs-settings-section gs-settings-stack">
@@ -101,8 +102,14 @@
         </div>
     </div>
 
-    <div class="gs-setting-card" style="line-height: 1.7; font-size: 0.78rem; color: var(--text-secondary);">
-        <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary); margin-bottom: 4px;">About Glacier Studio</div>
+    <div class="gs-setting-card" data-testid="about-glacier-card" style="line-height: 1.7; font-size: 0.78rem; color: var(--text-secondary);">
+        <div class="d-flex align-items-center gap-2" style="margin-bottom: 6px;">
+            <GlacierBrandMark SizePx="28" Decorative="true" />
+            <div>
+                <div style="font-weight: 600; font-size: 0.84rem; color: var(--text-primary);">Glacier Studio</div>
+                <div style="font-size: 0.71rem; color: var(--text-muted);">Glacier Studio v1.5.0 · Glacier Software</div>
+            </div>
+        </div>
         <ul style="padding-left: 18px; margin: 0;">
             <li><strong>Decision Engine</strong>: Glacier.Clavier System-1 intent routing &amp; step supervision</li>
             <li><strong>Knowledge Graph</strong>: Glacier.Graph in-process workspace AST symbol &amp; RAG index</li>

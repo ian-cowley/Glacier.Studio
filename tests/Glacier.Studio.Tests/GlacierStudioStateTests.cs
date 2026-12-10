@@ -831,4 +831,109 @@ public class GlacierStudioStateTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Wave2B1_SkillsTab_NpuOptIn_Toasts_RefreshNoOp_And_CanEditActiveDocument_Work()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_wave2b_state_2_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            // 1. ActiveMemoryModalTab supports "skills" & EnableNpuMemoryEmbeddings persists
+            using var state = new GlacierStudioState(tempRoot);
+            state.OpenMemoryModal("skills");
+            Assert.Equal("skills", state.ActiveMemoryModalTab);
+
+            Assert.False(state.EnableNpuMemoryEmbeddings);
+            state.EnableNpuMemoryEmbeddings = true;
+            Assert.True(state.EnableNpuMemoryEmbeddings);
+            Assert.False(await state.TryConfigureMemoryNpuAsync(null));
+
+            using var reloaded = new GlacierStudioState(tempRoot);
+            Assert.True(reloaded.EnableNpuMemoryEmbeddings);
+
+            // 2. Bounded toast notifications (max 5) & dismiss
+            for (int i = 1; i <= 7; i++)
+            {
+                state.PushNotification($"Routine {i}", $"Body {i}", isError: i == 7, routineId: $"r{i}");
+            }
+            Assert.Equal(5, state.Notifications.Count);
+            Assert.Equal("Routine 7", state.Notifications[0].Title);
+            Assert.True(state.Notifications[0].IsError);
+            Assert.True(state.DismissNotification(state.Notifications[0].Id));
+            Assert.Equal(4, state.Notifications.Count);
+
+            // 3. RefreshStrixTeamAsync (probe=false) emits zero extra notifications when disabled/unchanged
+            state.StrixTeamEnabled = false;
+            await state.RefreshStrixTeamAsync(probe: false); // transitions LastTeamError -> "Strix Team is disabled."
+            int notifyCount = 0;
+            state.OnStateChanged += () => notifyCount++;
+            await state.RefreshStrixTeamAsync(probe: false);
+            Assert.Equal(0, notifyCount);
+
+            // 4. GlacierDocTreePreviewService.CanEditActiveDocument fails closed on synthetic/binary/truncated/secret
+            var preview = new GlacierDocTreePreviewService(tempRoot);
+            Assert.False(preview.CanEditActiveDocument); // synthetic welcome.md not on disk
+
+            string normalFile = Path.Combine(tempRoot, "notes.md");
+            File.WriteAllText(normalFile, "# Notes\nHello");
+            await preview.LoadFileAsync(normalFile);
+            Assert.True(preview.CanEditActiveDocument);
+
+            string secretFile = Path.Combine(tempRoot, ".env");
+            File.WriteAllText(secretFile, "SECRET=123");
+            await preview.LoadFileAsync(secretFile);
+            Assert.False(preview.CanEditActiveDocument);
+
+            string binFile = Path.Combine(tempRoot, "bin.dat");
+            File.WriteAllBytes(binFile, [0x01, 0x00, 0x02]);
+            await preview.LoadFileAsync(binFile);
+            Assert.False(preview.CanEditActiveDocument);
+
+            string bigFile = Path.Combine(tempRoot, "huge.txt");
+            File.WriteAllText(bigFile, new string('a', GlacierDocTreePreviewService.MaxPreviewBytes + 64));
+            await preview.LoadFileAsync(bigFile);
+            Assert.False(preview.CanEditActiveDocument);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DeleteSessions_RemovesBatchFromMemoryAndDisk_And_CreatesFreshDefaultWhenAllDeleted()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "glacier_batch_del_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var state = new GlacierStudioState(tempRoot);
+            var s1 = state.ActiveSession;
+            var s2 = state.CreateNewSession("Temp Alpha");
+            var s3 = state.CreateNewSession("Keep Beta");
+
+            string sessionsDir = Path.Combine(tempRoot, ".glacier", "studio", "sessions");
+            Assert.True(File.Exists(Path.Combine(sessionsDir, $"{s2.Id}.json")));
+            Assert.True(File.Exists(Path.Combine(sessionsDir, $"{s3.Id}.json")));
+
+            int removed = state.DeleteSessions([s1.Id, s2.Id, "missing-id"]);
+            Assert.Equal(2, removed);
+            Assert.Single(state.Sessions);
+            Assert.Equal(s3.Id, state.ActiveSession.Id);
+            Assert.False(File.Exists(Path.Combine(sessionsDir, $"{s2.Id}.json")));
+            Assert.True(File.Exists(Path.Combine(sessionsDir, $"{s3.Id}.json")));
+
+            // Deleting the last remaining session creates a fresh fallback session
+            int removedLast = state.DeleteSessions([s3.Id]);
+            Assert.Equal(1, removedLast);
+            Assert.Single(state.Sessions);
+            Assert.NotEqual(s3.Id, state.ActiveSession.Id);
+            Assert.False(File.Exists(Path.Combine(sessionsDir, $"{s3.Id}.json")));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

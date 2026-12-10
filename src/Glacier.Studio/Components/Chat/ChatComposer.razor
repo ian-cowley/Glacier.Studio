@@ -72,7 +72,11 @@
                         <button type="button"
                                 class="gs-search-clear-btn"
                                 @onclick="() => _isTargetPopoverOpen = false"
-                                aria-label="Close target switcher">✕</button>
+                                aria-label="Close target switcher">
+                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                                <path d="M4 4l8 8M12 4l-8 8" />
+                            </svg>
+                        </button>
                     </div>
 
                     <div class="gs-target-popover-list">
@@ -203,7 +207,7 @@
                         }
                     </div>
 
-                    <div>
+                    <div class="gs-composer-submit-group">
                         @if (StudioState.IsExecutingTurn)
                         {
                             <button type="button"
@@ -568,11 +572,7 @@
 
     private bool IsContextWarning()
     {
-        bool isLocal = StudioState.Provider is ModelServerProvider.LocalGlacierInference
-            or ModelServerProvider.LocalGlacierDistributed
-            or ModelServerProvider.LocalNpuSidecar
-            or ModelServerProvider.LocalOllama
-            or ModelServerProvider.LocalLMStudio;
+        bool isLocal = IsLocalModelProviderSelected();
         int threshold = isLocal ? 12_000 : 32_000;
         return StudioState.ActiveContextTokens >= threshold;
     }

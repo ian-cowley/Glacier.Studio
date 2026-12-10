@@ -13,6 +13,7 @@ using Glacier.Inference.Hardware;
 using Glacier.Studio.Services;
 using Xunit;
 
+[Trait("Category", "Unit")]
 public sealed class Tier5M7Phase2HardeningTests : IDisposable
 {
     private sealed class StubStudioHandler : HttpMessageHandler

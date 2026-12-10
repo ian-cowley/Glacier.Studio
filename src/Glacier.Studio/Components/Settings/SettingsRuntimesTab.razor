@@ -104,6 +104,23 @@
             <span>Prefer NPU for lightweight local tool turns</span>
         </label>
 
+        <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+            <label class="d-flex align-items-center gap-2" style="font-size: 0.75rem; cursor: pointer;">
+                <input type="checkbox"
+                       data-testid="npu-memory-embeddings-toggle"
+                       checked="@StudioState.EnableNpuMemoryEmbeddings"
+                       @onchange="ToggleNpuMemoryEmbeddingsAsync" />
+                <span>Use NPU semantic embeddings for MemEx recall</span>
+            </label>
+            <span class="gs-slash-category-tag" data-testid="npu-memory-embeddings-status">
+                @(_configuringNpuMemory
+                    ? "Probing NPU…"
+                    : StudioState.MemoryService.IsUsingNpuEmbeddings
+                        ? $"NPU ({StudioState.MemoryService.ActiveEmbeddingModelId})"
+                        : "Hash fallback (384d)")
+            </span>
+        </div>
+
         <div class="gs-form-group">
             <label class="gs-form-label">CUSTOM NPU SIDECAR URL OVERRIDE</label>
             <input type="text"
@@ -116,4 +133,26 @@
 
 @code {
     [Parameter] public IReadOnlyList<DeviceInfo> Devices { get; set; } = Array.Empty<DeviceInfo>();
+
+    private bool _configuringNpuMemory;
+
+    private async Task ToggleNpuMemoryEmbeddingsAsync(ChangeEventArgs e)
+    {
+        bool enabled = e.Value is bool b
+            ? b
+            : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+
+        StudioState.EnableNpuMemoryEmbeddings = enabled;
+        _configuringNpuMemory = true;
+        StateHasChanged();
+        try
+        {
+            await StudioState.TryConfigureMemoryNpuAsync(RuntimeLauncher);
+        }
+        finally
+        {
+            _configuringNpuMemory = false;
+            StateHasChanged();
+        }
+    }
 }

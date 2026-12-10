@@ -28,12 +28,17 @@ public class GlacierAgentEngineTests
         Assert.True(session.Messages.Count >= 2); // User prompt + Assistant response
         var assistantMsg = session.Messages.Last();
         Assert.Equal("assistant", assistantMsg.Role);
-        Assert.Contains("Glacier Super Agent Studio Slash Commands", assistantMsg.Content);
+        Assert.Contains("Glacier Studio Slash Commands", assistantMsg.Content);
         Assert.Contains("/help", assistantMsg.Content);
         Assert.Contains("/reset", assistantMsg.Content);
         Assert.Contains("/clear", assistantMsg.Content);
         Assert.Contains("/status", assistantMsg.Content);
         Assert.Contains("/mcp", assistantMsg.Content);
+        Assert.Contains("/compact", assistantMsg.Content);
+        Assert.Contains("/btw", assistantMsg.Content);
+        Assert.Contains("/browser", assistantMsg.Content);
+        Assert.Contains("/grill-me", assistantMsg.Content);
+        Assert.Contains("/runtimes", assistantMsg.Content);
     }
 
     [Fact]
@@ -49,6 +54,7 @@ public class GlacierAgentEngineTests
         var assistantMsg = session.Messages.Last();
         Assert.Equal("assistant", assistantMsg.Role);
         Assert.Contains("Glacier Studio Status", assistantMsg.Content);
+        Assert.DoesNotContain("📊", assistantMsg.Content);
         Assert.Contains("Glacier-Grandmaster-7B-Q4_K_M", assistantMsg.Content);
         Assert.Contains("LocalGlacierInference", assistantMsg.Content);
         Assert.Contains(session.Id, assistantMsg.Content);
@@ -110,7 +116,7 @@ public class GlacierAgentEngineTests
         Assert.Equal("system", systemMsg.GetProperty("role").GetString());
         string systemContent = systemMsg.GetProperty("content").GetString() ?? "";
 
-        Assert.Contains("Glacier Antigravity Super Agent", systemContent);
+        Assert.Contains("Glacier Studio Autonomous Agent", systemContent);
         Assert.Contains("Zero Secrets Policy", systemContent);
         Assert.Contains("AVAILABLE TOOLS", systemContent);
         Assert.Contains("run_command", systemContent);
@@ -1434,5 +1440,194 @@ public class GlacierAgentEngineTests
         {
             try { Directory.Delete(ws, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task Wave2B1_SecretBoundary_DeleteInspectMentionsAndSnapshot_BlockSecrets()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_w2b1_secrets_").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(ws, ".env.local"), "SECRET_TOKEN=super_secret_value_123456");
+            File.WriteAllText(Path.Combine(ws, "secrets.enc.json"), "{\"Version\":2,\"Secret\":\"ENC_SECRET_DATA_999\"}");
+            File.WriteAllText(Path.Combine(ws, "README.md"), "# Safe Workspace");
+
+            string snapshot = GlacierAgentEngine.BuildWorkspaceContextSnapshot(
+                ws,
+                "Check .env.local and secrets.enc.json",
+                touchedFiles: [".env.local", "secrets.enc.json", "README.md"]);
+            Assert.DoesNotContain(".env.local", snapshot);
+            Assert.DoesNotContain("secrets.enc.json", snapshot);
+            Assert.Contains("README.md", snapshot);
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse(
+                "<tool_call>{\"name\":\"delete_file\",\"arguments\":{\"path\":\".env.local\"}}</tool_call>\n" +
+                "<tool_call>{\"name\":\"inspect_document\",\"arguments\":{\"path\":\"secrets.enc.json\"}}</tool_call>");
+            mockHttp.QueueResponse("Blocked cleanly.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                MaxAgentTurns = 4
+            };
+            using var console = new GlacierConsoleService(ws);
+            var doc = new GlacierDocTreePreviewService(ws);
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, console, doc, new GlacierMcpManager());
+
+            await engine.ProcessUserMessageAsync("Delete @.env.local and inspect @secrets.enc.json and @README.md");
+
+            Assert.True(File.Exists(Path.Combine(ws, ".env.local")));
+            Assert.Equal(2, mockHttp.CapturedRequests.Count);
+            var toolMsgs = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Equal(2, toolMsgs.Count);
+            Assert.All(toolMsgs, tm =>
+            {
+                Assert.True(tm.IsError);
+                Assert.Contains("Zero Secrets Policy", tm.Content);
+            });
+            string sysPrompt = JsonDocument.Parse(mockHttp.CapturedRequests[0].Content)
+                .RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            Assert.DoesNotContain("super_secret_value_123456", sysPrompt);
+            Assert.DoesNotContain("ENC_SECRET_DATA_999", sysPrompt);
+            Assert.DoesNotContain("#### `secrets.enc.json`", sysPrompt);
+            Assert.Contains("Safe Workspace", sysPrompt);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Wave2B1_ClusterAndLocalCustom_EnableThinking_And_EditFileBlocksBinary()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_w2b1_local_").FullName;
+        try
+        {
+            File.WriteAllBytes(Path.Combine(ws, "data.bin"), [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]);
+            Assert.True(GlacierAgentEngine.IsLocalModelProvider(ModelServerProvider.ClusterBeastCoder));
+            Assert.True(GlacierAgentEngine.IsLocalModelProvider(ModelServerProvider.LocalCustom));
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"data.bin\",\"old_text\":\"PNG\",\"new_text\":\"TXT\"}}</tool_call>");
+            mockHttp.QueueResponse("Skipped binary edit.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.ClusterBeastCoder,
+                SelectedModel = "qwen3.5-coder",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                EnableThinkingMode = false,
+                MaxAgentTurns = 4
+            };
+            using var console = new GlacierConsoleService(ws);
+            var doc = new GlacierDocTreePreviewService(ws);
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, console, doc, new GlacierMcpManager());
+
+            await engine.ProcessUserMessageAsync("Patch data.bin");
+
+            using var reqDoc = JsonDocument.Parse(mockHttp.CapturedRequests[0].Content);
+            Assert.False(reqDoc.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+
+            var toolMsg = state.ActiveSession.Messages.First(m => m.Role == "tool");
+            Assert.True(toolMsg.IsError);
+            Assert.Contains("binary file", toolMsg.Content, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Wave2B1_WriteMemory_ApprovalGated_And_ScheduledTeamBypassBlocked()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_w2b1_mem_").FullName;
+        string home = Directory.CreateTempSubdirectory("glacier_w2b1_mem_home_").FullName;
+        try
+        {
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            // Turn 1 (approved write_memory)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_memory\",\"arguments\":{\"target\":\"workspace\",\"content\":\"- Use Span<char> in hot loops\"}}</tool_call>");
+            mockHttp.QueueResponse("Memory updated.");
+            // Turn 2 (scheduled routine even with PreferTeamDispatchMode=true + online Strix team)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_memory\",\"arguments\":{\"target\":\"workspace\",\"content\":\"- Should be auto-denied\"}}</tool_call>");
+            mockHttp.QueueResponse("Scheduled check complete.");
+
+            var mem = new StudioMemoryService(ws, home);
+            var routines = new StudioRoutinesService(Path.Combine(home, ".glacier", "studio", "routines.json"));
+            var state = new GlacierStudioState(ws, memoryService: mem, routinesService: routines)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                IsAgentMode = true,
+                RequireDestructiveApproval = true,
+                HasUiApprovalSubscriber = true,
+                StrixTeamEnabled = true,
+                PreferTeamDispatchMode = true,
+                MaxAgentTurns = 4
+            };
+            using var console = new GlacierConsoleService(ws);
+            var doc = new GlacierDocTreePreviewService(ws);
+            using var engine = new GlacierAgentEngine(new HttpClient(mockHttp), state, console, doc, new GlacierMcpManager());
+
+            // 1. Interactive approved write_memory
+            var runTask = engine.ProcessUserMessageAsync("Remember to use Span<char> in hot loops");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (state.PendingApproval == null && sw.ElapsedMilliseconds < 3000)
+            {
+                await Task.Delay(15);
+            }
+            Assert.NotNull(state.PendingApproval);
+            Assert.Equal("write_memory", state.PendingApproval!.ToolName);
+            Assert.True(state.PendingApproval.IsDestructive);
+            state.ResolveToolApproval(true);
+            await runTask;
+
+            Assert.True(mem.TryReadWorkspaceMemory(out string wsMem, out _));
+            Assert.Contains("Use Span<char> in hot loops", wsMem);
+
+            // 2. Weekday schedule command + scheduled run auto-denies write_memory + emits toast notification
+            await engine.ProcessUserMessageAsync("/schedule weekdays 09:00 Check repo health");
+            var savedRoutine = state.RoutinesService.List(ws).Single();
+            Assert.Equal(RoutineScheduleKind.Weekly, savedRoutine.ScheduleKind);
+
+            await engine.ProcessUserMessageAsync("/schedule Mon,Wed,Fri badtime /status");
+            Assert.True(state.ActiveSession.Messages.Last().IsError);
+
+            bool ok = await engine.RunRoutineNowAsync(savedRoutine.Id, isManualRunNow: true);
+            Assert.True(ok);
+            Assert.DoesNotContain("Should be auto-denied", mem.TryReadWorkspaceMemory(out string wsAfter, out _) ? wsAfter : "");
+            Assert.NotEmpty(state.Notifications);
+            Assert.False(state.Notifications[0].IsError);
+            Assert.Equal(savedRoutine.Id, state.Notifications[0].RoutineId);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+            try { Directory.Delete(home, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task FirstRealPrompt_RenamesWorkspaceSessionCleanly_And_IgnoresUtilitySlashCommands()
+    {
+        var (engine, state, _) = CreateTestEngine();
+        Assert.Equal("Workspace Session", state.ActiveSession.Title);
+
+        // Bare utility slash commands must not steal the session title
+        await engine.ProcessUserMessageAsync("/status");
+        Assert.Equal("Workspace Session", state.ActiveSession.Title);
+
+        // First real prompt generates a clean word-boundary title (stripping /plan, filler, and @path prefixes)
+        await engine.ProcessUserMessageAsync("/plan Can you please refactor @src/Services/GlacierStudioState.cs so sidebar history groups cleanly by folder and day?");
+        Assert.NotEqual("Workspace Session", state.ActiveSession.Title);
+        Assert.DoesNotContain("/plan", state.ActiveSession.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Can you please", state.ActiveSession.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith("Refactor GlacierStudioState.cs", state.ActiveSession.Title, StringComparison.Ordinal);
+        Assert.True(state.ActiveSession.Title.Length <= 42);
     }
 }

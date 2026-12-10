@@ -108,7 +108,7 @@ public class GlacierConsoleService : IDisposable
         _currentWorkingDirectory = _workspaceRoot;
         _shellExecutable = ResolveShellExecutable();
 
-        AddLog("SYSTEM", "Glacier Antigravity 2 Studio Console Initialized. Ready for User & Agent commands.");
+        AddLog("SYSTEM", "Glacier Studio Console Initialized. Ready for User & Agent commands.");
         AddLog("SYSTEM", $"Workspace Root: {_workspaceRoot}");
         AddLog("SYSTEM", $"Active Shell: {_shellExecutable} (CWD: {CurrentWorkingDirectory})");
     }

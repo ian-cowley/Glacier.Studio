@@ -62,6 +62,8 @@ public class GlacierStudioState : IDisposable
     private string _accentPreset = StudioThemeService.DefaultAccentPresetId;
     private bool _isCompactHudMode = false;
     private string _activeMemoryModalTab = "curated";
+    private bool _enableNpuMemoryEmbeddings = false;
+    private readonly List<StudioToastNotification> _notifications = new();
 
     private HttpClient? _strixHttpClient;
     private StrixTeamClient? _strixTeamClient;
@@ -111,11 +113,94 @@ public class GlacierStudioState : IDisposable
         set
         {
             string norm = string.IsNullOrWhiteSpace(value) ? "curated" : value.Trim().ToLowerInvariant();
-            if (norm is not ("curated" or "traces" or "sessions")) norm = "curated";
+            if (norm is not ("curated" or "traces" or "sessions" or "skills")) norm = "curated";
             if (_activeMemoryModalTab == norm) return;
             _activeMemoryModalTab = norm;
             NotifyStateChanged();
         }
+    }
+
+    public bool EnableNpuMemoryEmbeddings
+    {
+        get => _enableNpuMemoryEmbeddings;
+        set
+        {
+            if (_enableNpuMemoryEmbeddings == value) return;
+            _enableNpuMemoryEmbeddings = value;
+            SavePreferencesToDisk();
+            NotifyStateChanged();
+        }
+    }
+
+    public IReadOnlyList<StudioToastNotification> Notifications
+    {
+        get { lock (_stateLock) return _notifications.ToList(); }
+    }
+
+    public void PushNotification(
+        string title,
+        string message,
+        bool isError = false,
+        string? routineId = null,
+        string? sessionId = null)
+    {
+        var toast = new StudioToastNotification
+        {
+            Title = string.IsNullOrWhiteSpace(title) ? "Glacier Studio" : title.Trim(),
+            Message = message?.Trim() ?? "",
+            IsError = isError,
+            RoutineId = routineId,
+            SessionId = sessionId,
+            CreatedUtc = DateTimeOffset.UtcNow
+        };
+        lock (_stateLock)
+        {
+            _notifications.Insert(0, toast);
+            while (_notifications.Count > 5)
+            {
+                _notifications.RemoveAt(_notifications.Count - 1);
+            }
+        }
+        NotifyStateChanged();
+    }
+
+    public bool DismissNotification(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        bool removed = false;
+        lock (_stateLock)
+        {
+            int idx = _notifications.FindIndex(n => string.Equals(n.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                _notifications.RemoveAt(idx);
+                removed = true;
+            }
+        }
+        if (removed)
+        {
+            NotifyStateChanged();
+        }
+        return removed;
+    }
+
+    public async Task<bool> TryConfigureMemoryNpuAsync(GlacierRuntimeLauncherService? launcher, CancellationToken ct = default)
+    {
+        if (!_enableNpuMemoryEmbeddings)
+        {
+            await _memoryService.TryConfigureNpuEmbeddingsAsync(null, ct: ct).ConfigureAwait(false);
+            NotifyStateChanged();
+            return false;
+        }
+
+        if (launcher == null || !launcher.TryGetOnlineNpuConfig(out string endpoint, out string model))
+        {
+            return false;
+        }
+
+        bool ok = await _memoryService.TryConfigureNpuEmbeddingsAsync(endpoint, model, ct).ConfigureAwait(false);
+        NotifyStateChanged();
+        return ok;
     }
 
     public bool IsRoutinesModalOpen { get; private set; }
@@ -241,6 +326,8 @@ public class GlacierStudioState : IDisposable
             string query = SessionSearchQuery.Trim();
             return snapshot.Where(s =>
                 s.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                Glacier.Studio.Components.Shared.StudioUiHelpers.GetEffectiveSessionTitle(s).Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                Glacier.Studio.Components.Shared.StudioUiHelpers.GetSessionProjectLabel(s.WorkspaceRoot).Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 s.Messages.Any(m => m.Content.Contains(query, StringComparison.OrdinalIgnoreCase)));
         }
     }
@@ -694,7 +781,7 @@ public class GlacierStudioState : IDisposable
         defaultSession.Messages.Add(new ChatMessage
         {
             Role = "assistant",
-            Content = "### Glacier Studio\n\nAutonomous engineering environment powered by the **Glacier .NET 10 Ecosystem**.\n\n- **Decision Engine (`Glacier.Clavier`)**: Sub-millisecond intent routing, dynamic skill gating, and step supervision.\n- **Workspace Graph (`Glacier.Graph`)**: Live AST symbol & project dependency graph in the **Graph** panel.\n- **Document AST (`Glacier.DocTree`)**: Zero-copy markdown and source outline navigation in the **Document** panel.\n- **Integrated Terminal**: Shared PowerShell execution environment in the **Terminal** panel."
+            Content = "### Glacier Studio\n\nPure C# .NET 10 autonomous engineering IDE powered by **Glacier Software**.\n\n- **Decision Engine (`Glacier.Clavier`)**: Sub-millisecond intent routing, `SKILL.md` gating (`/learn`), and `Think`/`Fast` turn supervision.\n- **Files & Diffs (`Glacier.DocTree`)**: Filterable workspace tree, inline **Raw** editing, and unified diffs (session baselines + `git diff HEAD`).\n- **Memory & Routines (`Glacier.MemEx`)**: Cross-session trace recall, curated `MEMORY.md` / `USER.md` (`/memory`), and persistent schedules (`/routines`).\n- **Graph, Output & Strix Team**: Live C# AST (`Glacier.Graph`), PowerShell **Output** console, and multi-node GPU/NPU orchestration (`Agents` / `Ctrl+B`, `Ctrl+K` palette, `Ctrl+Shift+H` Compact HUD)."
         });
 
         _sessions.Add(defaultSession);
@@ -775,24 +862,38 @@ public class GlacierStudioState : IDisposable
         NotifyStateChanged();
     }
 
-    public async Task<StrixTeamStatus?> RefreshStrixTeamAsync(bool probe = false, CancellationToken ct = default)
+    public async Task<StrixTeamStatus?> RefreshStrixTeamAsync(bool probe = false, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return null;
+
         if (!_strixTeamEnabled)
         {
+            bool changed = IsProbingTeam || !string.Equals(LastTeamError, "Strix Team is disabled.", StringComparison.Ordinal);
             IsProbingTeam = false;
             LastTeamError = "Strix Team is disabled.";
-            NotifyStateChanged();
+            if (changed) NotifyStateChanged();
             return null;
         }
 
-        IsProbingTeam = true;
-        LastTeamError = null;
-        NotifyStateChanged();
+        var prevStatus = TeamStatus;
+        string? prevError = LastTeamError;
+        bool prevProbing = IsProbingTeam;
+
+        if (probe)
+        {
+            IsProbingTeam = true;
+            LastTeamError = null;
+            if (!prevProbing || prevError != null)
+            {
+                NotifyStateChanged();
+            }
+        }
 
         try
         {
             var client = GetOrCreateStrixTeamClient();
-            var status = await client.GetTeamStatusAsync(probe, ct).ConfigureAwait(false);
+            var status = await client.GetTeamStatusAsync(probe, cancellationToken).ConfigureAwait(false);
             LastTeamProbeUtc = DateTimeOffset.UtcNow;
 
             if (status.Ok)
@@ -808,7 +909,7 @@ public class GlacierStudioState : IDisposable
                 : $"Strix coordinator returned HTTP {status.StatusCode}.";
             return status;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             LastTeamError = "Team probe cancelled.";
             return null;
@@ -821,8 +922,14 @@ public class GlacierStudioState : IDisposable
         }
         finally
         {
+            bool probingChanged = IsProbingTeam;
             IsProbingTeam = false;
-            NotifyStateChanged();
+            bool statusChanged = !ReferenceEquals(prevStatus, TeamStatus);
+            bool errorChanged = !string.Equals(prevError, LastTeamError, StringComparison.Ordinal);
+            if (probingChanged || statusChanged || errorChanged)
+            {
+                NotifyStateChanged();
+            }
         }
     }
 
@@ -1079,7 +1186,7 @@ public class GlacierStudioState : IDisposable
     public void OpenMemoryModal(string tab = "curated")
     {
         string norm = string.IsNullOrWhiteSpace(tab) ? "curated" : tab.Trim().ToLowerInvariant();
-        if (norm is not ("curated" or "traces" or "sessions")) norm = "curated";
+        if (norm is not ("curated" or "traces" or "sessions" or "skills")) norm = "curated";
         _activeMemoryModalTab = norm;
         IsMemoryModalOpen = true;
         NotifyStateChanged();
@@ -1279,6 +1386,7 @@ public class GlacierStudioState : IDisposable
             _requireDestructiveApproval = payload.RequireDestructiveApproval;
             _enableThinkingMode = payload.EnableThinkingMode ?? true;
             _preferTeamDispatchMode = payload.PreferTeamDispatchMode ?? false;
+            _enableNpuMemoryEmbeddings = payload.EnableNpuMemoryEmbeddings;
 
             if (payload.StrixTeam != null)
             {
@@ -1351,6 +1459,7 @@ public class GlacierStudioState : IDisposable
                     RequireDestructiveApproval = _requireDestructiveApproval,
                     EnableThinkingMode = _enableThinkingMode,
                     PreferTeamDispatchMode = _preferTeamDispatchMode,
+                    EnableNpuMemoryEmbeddings = _enableNpuMemoryEmbeddings,
                     RemoteNodes = _remoteNodes.ToList(),
                     ActiveRemoteNodeId = _activeRemoteNodeId,
                     StrixTeam = new StrixTeamConfig
@@ -1751,6 +1860,90 @@ public class GlacierStudioState : IDisposable
             return;
         }
         NotifyStateChanged();
+    }
+
+    public int DeleteSessions(IEnumerable<string> sessionIds)
+    {
+        if (sessionIds == null) return 0;
+        var targetIds = new HashSet<string>(
+            sessionIds.Where(id => !string.IsNullOrWhiteSpace(id)),
+            StringComparer.Ordinal);
+        if (targetIds.Count == 0) return 0;
+
+        var deletedIds = new List<string>();
+        bool activeDeleted = false;
+        bool needNewDefault = false;
+
+        lock (_stateLock)
+        {
+            for (int i = _sessions.Count - 1; i >= 0; i--)
+            {
+                var session = _sessions[i];
+                if (!targetIds.Contains(session.Id))
+                    continue;
+
+                if (string.Equals(session.Id, _activeSessionId, StringComparison.Ordinal))
+                {
+                    activeDeleted = true;
+                }
+                deletedIds.Add(session.Id);
+                _sessions.RemoveAt(i);
+            }
+
+            if (deletedIds.Count == 0)
+            {
+                return 0;
+            }
+
+            if (activeDeleted)
+            {
+                _touchedFiles.Clear();
+                var next = _sessions.FirstOrDefault();
+                if (next != null)
+                {
+                    _activeSessionId = next.Id;
+                }
+                else
+                {
+                    _activeSessionId = "";
+                    needNewDefault = true;
+                }
+            }
+        }
+
+        if (activeDeleted)
+        {
+            ActiveContextTokens = 0;
+            _diffService.ClearSessionBaselines();
+        }
+
+        foreach (string id in deletedIds)
+        {
+            if (!IsValidSessionId(id)) continue;
+            try
+            {
+                string filePath = Path.Combine(_sessionsDir, $"{id}.json");
+                if (File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[GlacierStudioState] Failed to delete session file '{id}': {ex.Message}");
+            }
+        }
+
+        if (needNewDefault)
+        {
+            CreateNewSession();
+        }
+        else
+        {
+            NotifyStateChanged();
+        }
+
+        return deletedIds.Count;
     }
 
     public string ExportActiveSessionAsJson()

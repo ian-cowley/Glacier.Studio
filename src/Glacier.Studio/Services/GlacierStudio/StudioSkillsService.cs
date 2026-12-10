@@ -1,11 +1,29 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Glacier.Studio.Services;
+
+internal sealed class WorkspaceSkillsStatePayload
+{
+    public int Version { get; set; } = 1;
+    public List<string> DisabledSkills { get; set; } = new();
+}
+
+[JsonSourceGenerationOptions(
+    WriteIndented = true,
+    PropertyNameCaseInsensitive = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(WorkspaceSkillsStatePayload))]
+internal sealed partial class StudioSkillsJsonContext : JsonSerializerContext
+{
+}
 
 public enum SkillScope
 {
@@ -55,6 +73,7 @@ public sealed partial class StudioSkillsService
     private static readonly HashSet<string> MutatingTools = new(StringComparer.OrdinalIgnoreCase)
     {
         "write_file",
+        "edit_file",
         "delete_file",
         "run_command"
     };
@@ -65,6 +84,7 @@ public sealed partial class StudioSkillsService
     private readonly string _userHomeDir;
     private string _workspaceRoot;
     private List<StudioSkillDescriptor> _skills = new();
+    private HashSet<string> _disabledSkills = new(StringComparer.OrdinalIgnoreCase);
 
     public StudioSkillsService(string? workspaceRoot = null, string? userHomeDirectory = null)
     {
@@ -86,9 +106,20 @@ public sealed partial class StudioSkillsService
         get { lock (_sync) return Path.Combine(_workspaceRoot, ".glacier", "skills"); }
     }
 
-    public IReadOnlyList<StudioSkillDescriptor> Skills
+    public IReadOnlyList<StudioSkillDescriptor> AllSkills
     {
         get { lock (_sync) return _skills.ToList(); }
+    }
+
+    public IReadOnlyList<StudioSkillDescriptor> Skills
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _skills.Where(s => !_disabledSkills.Contains(s.Name)).ToList();
+            }
+        }
     }
 
     public void Reload(string? workspaceRoot = null)
@@ -99,6 +130,8 @@ public sealed partial class StudioSkillsService
             {
                 _workspaceRoot = Path.GetFullPath(workspaceRoot);
             }
+
+            _disabledSkills = LoadDisabledSkillsLocked();
 
             var merged = new Dictionary<string, StudioSkillDescriptor>(StringComparer.OrdinalIgnoreCase);
 
@@ -116,8 +149,50 @@ public sealed partial class StudioSkillsService
         }
     }
 
+    public bool IsSkillEnabled(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string trimmed = name.Trim();
+        lock (_sync)
+        {
+            return !_disabledSkills.Contains(trimmed);
+        }
+    }
+
+    public bool SetSkillEnabled(string name, bool enabled)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string clean = name.Trim().ToLowerInvariant();
+        if (!IsValidSkillName(clean)) return false;
+
+        lock (_sync)
+        {
+            bool changed = enabled
+                ? _disabledSkills.Remove(clean)
+                : _disabledSkills.Add(clean);
+
+            if (!changed)
+                return true;
+
+            return SaveDisabledSkillsLocked();
+        }
+    }
+
     public StudioSkillDescriptor? FindSkill(string? name)
     {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string trimmed = name.Trim();
+        lock (_sync)
+        {
+            return _skills.FirstOrDefault(s =>
+                string.Equals(s.Name, trimmed, StringComparison.OrdinalIgnoreCase) &&
+                !_disabledSkills.Contains(s.Name));
+        }
+    }
+
+    public StudioSkillDescriptor? FindSkill(string? name, bool includeDisabled)
+    {
+        if (!includeDisabled) return FindSkill(name);
         if (string.IsNullOrWhiteSpace(name)) return null;
         string trimmed = name.Trim();
         lock (_sync)
@@ -279,8 +354,20 @@ public sealed partial class StudioSkillsService
             return false;
         }
 
+        if (GlacierAgentEngine.ContainsSensitiveSecretTarget(relativePath, out string secretReason))
+        {
+            error = $"Error: {secretReason}";
+            return false;
+        }
+
         if (!GlacierAgentEngine.TryResolveWorkspacePath(relativePath, skill.DirectoryPath, allowEmptyAsRoot: false, out string safePath, out error))
         {
+            return false;
+        }
+
+        if (GlacierAgentEngine.ContainsSensitiveSecretTarget(safePath, out secretReason))
+        {
+            error = $"Error: {secretReason}";
             return false;
         }
 
@@ -298,9 +385,159 @@ public sealed partial class StudioSkillsService
         }
 
         string text = File.ReadAllText(safePath, Encoding.UTF8);
-        content = text.Length > maxChars ? text[..maxChars] + "\n...(truncated)" : text;
+        string sanitized = StudioMemoryService.RedactSecrets(text, out _);
+        content = sanitized.Length > maxChars ? sanitized[..maxChars] + "\n...(truncated)" : sanitized;
         error = string.Empty;
         return true;
+    }
+
+    public bool TryReadRawSkillFile(string name, out string rawMarkdown, out string error)
+    {
+        rawMarkdown = string.Empty;
+        error = string.Empty;
+
+        var skill = FindSkill(name, includeDisabled: true);
+        if (skill == null)
+        {
+            error = $"Error: Skill '{name}' not found.";
+            return false;
+        }
+
+        try
+        {
+            string expectedBase = skill.Scope == SkillScope.Global ? GlobalSkillsRoot : WorkspaceSkillsRoot;
+            string canonicalBase = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(expectedBase));
+            string canonicalFile = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(skill.SkillFilePath));
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!canonicalFile.StartsWith(canonicalBase + Path.DirectorySeparatorChar, cmp))
+            {
+                error = $"Error: Skill file '{skill.SkillFilePath}' escapes skills root '{canonicalBase}'.";
+                return false;
+            }
+
+            if (!File.Exists(canonicalFile))
+            {
+                error = $"Error: SKILL.md for '{skill.Name}' no longer exists on disk.";
+                return false;
+            }
+
+            var info = new FileInfo(canonicalFile);
+            if (info.Length > MaxSkillFileBytes)
+            {
+                error = $"Error: SKILL.md for '{skill.Name}' exceeds {MaxSkillFileBytes / 1024} KB limit.";
+                return false;
+            }
+
+            rawMarkdown = File.ReadAllText(canonicalFile, Encoding.UTF8);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Error reading skill '{name}': {ex.Message}";
+            return false;
+        }
+    }
+
+    public bool TryImportSkillContent(
+        string rawMarkdown,
+        SkillScope scope,
+        out string savedPath,
+        out bool secretsRedacted,
+        out string error)
+    {
+        savedPath = string.Empty;
+        secretsRedacted = false;
+
+        string sanitized = StudioMemoryService.RedactSecrets(rawMarkdown ?? string.Empty, out secretsRedacted);
+        if (!ValidateSkillDraft(sanitized, out string? parsedName, out error) || string.IsNullOrWhiteSpace(parsedName))
+            return false;
+
+        bool ok = TrySaveSkillDraft(parsedName, sanitized, scope, out savedPath, out bool saveRedacted, out error);
+        secretsRedacted |= saveRedacted;
+        return ok;
+    }
+
+    public bool TryDeleteWorkspaceSkill(string name, out string error)
+    {
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            error = "Skill name is required.";
+            return false;
+        }
+
+        string cleanName = name.Trim().ToLowerInvariant();
+        if (!IsValidSkillName(cleanName))
+        {
+            error = $"Invalid skill name '{name}'.";
+            return false;
+        }
+
+        var descriptor = FindSkill(cleanName, includeDisabled: true);
+        if (descriptor == null)
+        {
+            error = $"Skill '{name}' not found.";
+            return false;
+        }
+        if (descriptor.Scope != SkillScope.Workspace)
+        {
+            error = $"Cannot delete global skill '{descriptor.Name}' from workspace scope.";
+            return false;
+        }
+
+        try
+        {
+            string wsRoot = WorkspaceRoot;
+            string canonicalWsBase = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(wsRoot));
+            string canonicalSkillsRoot = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(WorkspaceSkillsRoot));
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!canonicalSkillsRoot.StartsWith(canonicalWsBase + Path.DirectorySeparatorChar, cmp))
+            {
+                error = $"Error: Workspace skills root escapes '{wsRoot}'.";
+                return false;
+            }
+
+            string candidateDir = Path.Combine(canonicalSkillsRoot, cleanName);
+            string canonicalDir = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(candidateDir));
+            if (!canonicalDir.StartsWith(canonicalSkillsRoot + Path.DirectorySeparatorChar, cmp))
+            {
+                error = $"Error: Skill directory '{candidateDir}' escapes workspace skills root.";
+                return false;
+            }
+
+            string skillFile = Path.Combine(canonicalDir, "SKILL.md");
+            string canonicalFile = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(skillFile));
+            if (!canonicalFile.StartsWith(canonicalDir + Path.DirectorySeparatorChar, cmp))
+            {
+                error = $"Error: Skill file '{skillFile}' escapes skill directory.";
+                return false;
+            }
+
+            if (File.Exists(canonicalFile))
+            {
+                File.Delete(canonicalFile);
+            }
+            if (Directory.Exists(canonicalDir) && !Directory.EnumerateFileSystemEntries(canonicalDir).Any())
+            {
+                Directory.Delete(canonicalDir, recursive: false);
+            }
+
+            lock (_sync)
+            {
+                if (_disabledSkills.Remove(cleanName))
+                {
+                    SaveDisabledSkillsLocked();
+                }
+            }
+
+            Reload();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Failed deleting workspace skill '{cleanName}': {ex.Message}";
+            return false;
+        }
     }
 
     /// <summary>
@@ -516,6 +753,66 @@ public sealed partial class StudioSkillsService
     private string WorkspaceRoot
     {
         get { lock (_sync) return _workspaceRoot; }
+    }
+
+    private HashSet<string> LoadDisabledSkillsLocked()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!GlacierAgentEngine.TryResolveWorkspacePath(".glacier/studio/skills-state.json", _workspaceRoot, allowEmptyAsRoot: false, out string statePath, out _))
+                return result;
+
+            if (!File.Exists(statePath))
+                return result;
+
+            string json = File.ReadAllText(statePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(json))
+                return result;
+
+            var payload = JsonSerializer.Deserialize(json, StudioSkillsJsonContext.Default.WorkspaceSkillsStatePayload);
+            if (payload?.DisabledSkills != null)
+            {
+                foreach (string name in payload.DisabledSkills)
+                {
+                    if (!string.IsNullOrWhiteSpace(name) && IsValidSkillName(name))
+                    {
+                        result.Add(name.Trim().ToLowerInvariant());
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[StudioSkillsService] Failed loading skills-state.json: {ex.Message}");
+        }
+        return result;
+    }
+
+    private bool SaveDisabledSkillsLocked()
+    {
+        try
+        {
+            if (!GlacierAgentEngine.TryResolveWorkspacePath(".glacier/studio/skills-state.json", _workspaceRoot, allowEmptyAsRoot: false, out string statePath, out string err))
+            {
+                Trace.TraceWarning($"[StudioSkillsService] {err}");
+                return false;
+            }
+
+            var payload = new WorkspaceSkillsStatePayload
+            {
+                Version = 1,
+                DisabledSkills = _disabledSkills.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase).ToList()
+            };
+            string json = JsonSerializer.Serialize(payload, StudioSkillsJsonContext.Default.WorkspaceSkillsStatePayload);
+            StudioMemoryService.AtomicWriteAllText(statePath, json);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[StudioSkillsService] Failed saving skills-state.json: {ex.Message}");
+            return false;
+        }
     }
 
     private static void LoadSkillsFromRoot(

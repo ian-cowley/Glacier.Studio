@@ -1,0 +1,40 @@
+@namespace Glacier.Studio.Components.Shared
+
+<svg width="@ClampedSize"
+     height="@ClampedSize"
+     viewBox="0 0 64 64"
+     fill="none"
+     xmlns="http://www.w3.org/2000/svg"
+     class="@CombinedCssClass"
+     role="@(IsDecorative ? null : "img")"
+     aria-label="@(IsDecorative ? null : AriaLabel)"
+     aria-hidden="@(IsDecorative ? "true" : null)">
+    @if (Monochrome)
+    {
+        <path d="M32 6 L8 56 L22 56 L32 27 Z" fill="currentColor" fill-opacity="1" />
+        <path d="M32 6 L56 56 L42 56 L32 27 Z" fill="currentColor" fill-opacity="0.68" />
+        <path d="M32 35 L25 56 L39 56 Z" fill="currentColor" fill-opacity="0.38" />
+    }
+    else
+    {
+        <path d="M32 6 L8 56 L22 56 L32 27 Z" fill="var(--accent-text, #22d3ee)" />
+        <path d="M32 6 L56 56 L42 56 L32 27 Z" fill="var(--accent-primary, #06b6d4)" />
+        <path d="M32 35 L25 56 L39 56 Z" fill="var(--accent-hover, #0891b2)" />
+    }
+</svg>
+
+@code {
+    [Parameter] public int SizePx { get; set; } = 18;
+    [Parameter] public bool Monochrome { get; set; }
+    [Parameter] public string? CssClass { get; set; }
+    [Parameter] public string AriaLabel { get; set; } = "Glacier Software";
+    [Parameter] public bool Decorative { get; set; }
+
+    private int ClampedSize => Math.Clamp(SizePx, 12, 256);
+
+    private bool IsDecorative => Decorative || string.IsNullOrWhiteSpace(AriaLabel);
+
+    private string CombinedCssClass => string.IsNullOrWhiteSpace(CssClass)
+        ? "gs-crest"
+        : $"gs-crest {CssClass.Trim()}";
+}

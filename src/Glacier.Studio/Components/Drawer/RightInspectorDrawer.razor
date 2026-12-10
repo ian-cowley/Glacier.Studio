@@ -82,7 +82,11 @@
                     aria-label="Toggle advanced tabs (Graph and System)"
                     title="@(StudioState.ShowAdvancedDrawerTabs ? "Hide Graph & System tabs" : "More tabs: Graph & System")"
                     @onclick="ToggleAdvancedTabs">
-                ···
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <circle cx="3.5" cy="8" r="1.25" />
+                    <circle cx="8" cy="8" r="1.25" />
+                    <circle cx="12.5" cy="8" r="1.25" />
+                </svg>
             </button>
             <button type="button"
                     class="gs-drawer-icon-btn"
@@ -90,7 +94,9 @@
                     aria-label="Close Inspector Panel"
                     title="Close Inspector (Ctrl+B)"
                     @onclick="() => OnClose.InvokeAsync()">
-                ×
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                    <path d="M4 4l8 8M12 4l-8 8" />
+                </svg>
             </button>
         </div>
     </div>

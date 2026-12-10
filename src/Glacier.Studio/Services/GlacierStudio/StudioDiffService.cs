@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Glacier.Studio.Services;
 
@@ -22,6 +24,13 @@ public sealed record DiffLine(
     int? NewLineNumber,
     string Text);
 
+public enum DiffSource
+{
+    SessionBaseline = 0,
+    GitHeadFallback = 1,
+    UntrackedNew = 2
+}
+
 public sealed record UnifiedDiffResult(
     string Path,
     IReadOnlyList<DiffLine> Lines,
@@ -30,7 +39,22 @@ public sealed record UnifiedDiffResult(
     bool IsNewFile,
     bool IsTruncated,
     bool HasChanges,
-    string FormattedText);
+    string FormattedText,
+    DiffSource Source = DiffSource.SessionBaseline)
+{
+    public UnifiedDiffResult(
+        string path,
+        IReadOnlyList<DiffLine> lines,
+        int addedCount,
+        int removedCount,
+        bool isNewFile,
+        bool isTruncated,
+        bool hasChanges,
+        string formattedText)
+        : this(path, lines, addedCount, removedCount, isNewFile, isTruncated, hasChanges, formattedText, DiffSource.SessionBaseline)
+    {
+    }
+}
 
 public sealed class StudioDiffService
 {
@@ -49,6 +73,11 @@ public sealed class StudioDiffService
     };
 
     private sealed record BaselineEntry(string? Content, long Sequence);
+    private sealed record GitDiffCacheEntry(
+        DateTime CachedUtc,
+        DateTime LastWriteUtc,
+        long FileLength,
+        UnifiedDiffResult? Result);
     private sealed record WorkspaceIndexCacheEntry(
         string CanonicalRoot,
         int MaxFiles,
@@ -64,6 +93,11 @@ public sealed class StudioDiffService
     private readonly object _indexLock = new();
     private readonly Dictionary<string, WorkspaceIndexCacheEntry> _indexCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _indexCacheTtl;
+
+    private readonly object _gitDiffLock = new();
+    private readonly Dictionary<string, GitDiffCacheEntry> _gitDiffCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan GitDiffCacheTtl = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan GitCommandTimeout = TimeSpan.FromSeconds(2);
 
     public StudioDiffService(
         int maxTrackedBaselines = DefaultMaxTrackedBaselines,
@@ -173,7 +207,8 @@ public sealed class StudioDiffService
         string? beforeText,
         string afterText,
         int contextLines = 3,
-        int maxLines = 250)
+        int maxLines = 250,
+        DiffSource source = DiffSource.SessionBaseline)
     {
         string displayPath = string.IsNullOrWhiteSpace(path)
             ? "untitled"
@@ -195,7 +230,8 @@ public sealed class StudioDiffService
                 IsNewFile: false,
                 IsTruncated: false,
                 HasChanges: false,
-                FormattedText: "");
+                FormattedText: "",
+                Source: source);
         }
 
         string[] oldLines = isNewFile ? Array.Empty<string>() : SplitLines(normalizedBefore);
@@ -245,7 +281,217 @@ public sealed class StudioDiffService
             isNewFile,
             isTruncated,
             HasChanges: isNewFile || addedCount > 0 || removedCount > 0,
-            sb.ToString());
+            sb.ToString(),
+            Source: source);
+    }
+
+    public async Task<UnifiedDiffResult?> TryBuildGitHeadDiffAsync(
+        string workspaceRoot,
+        string path,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceRoot) || string.IsNullOrWhiteSpace(path) || !Directory.Exists(workspaceRoot))
+            return null;
+
+        if (!GlacierAgentEngine.TryResolveWorkspacePath(path, workspaceRoot, allowEmptyAsRoot: false, out string fullPath, out _))
+            return null;
+
+        string canonicalRoot;
+        try
+        {
+            canonicalRoot = Path.TrimEndingDirectorySeparator(GlacierAgentEngine.ResolveCanonicalPath(workspaceRoot));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return null;
+        }
+
+        string gitRelPath = Path.GetRelativePath(canonicalRoot, fullPath).Replace('\\', '/');
+        if (string.IsNullOrWhiteSpace(gitRelPath) || gitRelPath == "." || gitRelPath.StartsWith("../", StringComparison.Ordinal))
+            return null;
+
+        bool existsOnDisk = File.Exists(fullPath);
+        DateTime lastWriteUtc = DateTime.MinValue;
+        long fileLength = -1;
+        if (existsOnDisk)
+        {
+            try
+            {
+                var fi = new FileInfo(fullPath);
+                lastWriteUtc = fi.LastWriteTimeUtc;
+                fileLength = fi.Length;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
+        string cacheKey = $"{canonicalRoot}|{gitRelPath}";
+        DateTime nowUtc = DateTime.UtcNow;
+        lock (_gitDiffLock)
+        {
+            if (_gitDiffCache.TryGetValue(cacheKey, out var cached) &&
+                cached.LastWriteUtc == lastWriteUtc &&
+                cached.FileLength == fileLength &&
+                (nowUtc - cached.CachedUtc) <= GitDiffCacheTtl)
+            {
+                return cached.Result;
+            }
+        }
+
+        UnifiedDiffResult? computed = await ComputeGitHeadDiffCoreAsync(canonicalRoot, fullPath, gitRelPath, existsOnDisk, ct).ConfigureAwait(false);
+
+        lock (_gitDiffLock)
+        {
+            if (_gitDiffCache.Count >= 64)
+            {
+                _gitDiffCache.Clear();
+            }
+            _gitDiffCache[cacheKey] = new GitDiffCacheEntry(DateTime.UtcNow, lastWriteUtc, fileLength, computed);
+        }
+
+        return computed;
+    }
+
+    private async Task<UnifiedDiffResult?> ComputeGitHeadDiffCoreAsync(
+        string canonicalRoot,
+        string fullPath,
+        string gitRelPath,
+        bool existsOnDisk,
+        CancellationToken ct)
+    {
+        var insideRes = await RunGitBoundedAsync(canonicalRoot, ["rev-parse", "--is-inside-work-tree"], ct).ConfigureAwait(false);
+        if (insideRes.ExitCode != 0 || !string.Equals(insideRes.StdOut.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        string afterText = "";
+        if (existsOnDisk)
+        {
+            if (!TryReadBoundedDiffText(fullPath, _maxBaselineChars, out afterText))
+                return null;
+        }
+
+        var trackedRes = await RunGitBoundedAsync(canonicalRoot, ["ls-files", "--error-unmatch", "--", gitRelPath], ct).ConfigureAwait(false);
+        bool isTrackedInIndex = trackedRes.ExitCode == 0;
+
+        var headShowRes = await RunGitBoundedAsync(canonicalRoot, ["show", $"HEAD:{gitRelPath}"], ct).ConfigureAwait(false);
+        if (headShowRes.ExitCode == 0)
+        {
+            if (ContainsBinaryNullByte(headShowRes.StdOut))
+                return null;
+
+            string headText = headShowRes.StdOut.Length > _maxBaselineChars
+                ? headShowRes.StdOut[.._maxBaselineChars]
+                : headShowRes.StdOut;
+            return BuildUnifiedDiff(gitRelPath, headText, afterText, source: DiffSource.GitHeadFallback);
+        }
+
+        if (!existsOnDisk)
+            return null;
+
+        // Check whether file is newly staged or untracked (and not gitignored)
+        var statusRes = await RunGitBoundedAsync(canonicalRoot, ["status", "--porcelain", "--", gitRelPath], ct).ConfigureAwait(false);
+        if (statusRes.ExitCode != 0)
+            return null;
+
+        bool hasStatusEntry = !string.IsNullOrWhiteSpace(statusRes.StdOut);
+        if (!isTrackedInIndex && !hasStatusEntry)
+            return null;
+
+        return BuildUnifiedDiff(gitRelPath, beforeText: null, afterText, source: DiffSource.UntrackedNew);
+    }
+
+    private static bool TryReadBoundedDiffText(string fullPath, int maxChars, out string text)
+    {
+        text = "";
+        try
+        {
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            byte[] probe = new byte[(int)Math.Min(4096L, fs.Length)];
+            int probeRead = fs.Read(probe, 0, probe.Length);
+            if (Array.IndexOf(probe, (byte)0, 0, probeRead) >= 0)
+                return false;
+
+            fs.Position = 0;
+            using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            char[] buf = new char[maxChars];
+            int total = 0;
+            while (total < maxChars)
+            {
+                int n = reader.Read(buf, total, maxChars - total);
+                if (n == 0) break;
+                total += n;
+            }
+            text = new string(buf, 0, total);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool ContainsBinaryNullByte(string text)
+    {
+        int checkLen = Math.Min(text.Length, 4096);
+        return text.AsSpan(0, checkLen).IndexOf('\0') >= 0;
+    }
+
+    private static async Task<(int ExitCode, string StdOut)> RunGitBoundedAsync(
+        string workspaceRoot,
+        string[] args,
+        CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(GitCommandTimeout);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = workspaceRoot,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add("-C");
+        psi.ArgumentList.Add(workspaceRoot);
+        foreach (string a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        Process? proc = null;
+        try
+        {
+            proc = Process.Start(psi);
+            if (proc == null)
+                return (-1, "");
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            Task<string> errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            string stdout = await outTask.ConfigureAwait(false);
+            _ = await errTask.ConfigureAwait(false);
+            return (proc.ExitCode, stdout);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
+            return (-1, "");
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
     }
 
     public IReadOnlyList<string> IndexWorkspaceFiles(string workspaceRoot, int maxFiles = 2000)

@@ -108,6 +108,24 @@ public class GlacierStudioWebViewE2ETests
                 }
             }
 
+            const composerFooter = document.querySelector('.gs-composer-footer');
+            if (composerFooter) {
+                const fRect = composerFooter.getBoundingClientRect();
+                if (fRect.right > window.innerWidth + 1) {
+                    return `Composer footer overflows viewport at ${window.innerWidth}x${window.innerHeight}: right=${fRect.right} > innerWidth=${window.innerWidth}`;
+                }
+                const fControls = composerFooter.querySelectorAll('button');
+                for (const el of fControls) {
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 && r.height === 0) continue;
+                    if (r.right > fRect.right + 1 || r.left < fRect.left - 1) {
+                        return `Composer control clipped at ${window.innerWidth}x${window.innerHeight}: '${el.className || el.tagName}' rect=[${r.left.toFixed(1)}, ${r.right.toFixed(1)}] outside footer=[${fRect.left.toFixed(1)}, ${fRect.right.toFixed(1)}]`;
+                    }
+                }
+            }
+
             return null;
         }");
 

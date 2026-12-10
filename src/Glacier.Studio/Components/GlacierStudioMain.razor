@@ -72,6 +72,41 @@
                          OnToggleSidebar="() => _isSidebarCollapsed = !_isSidebarCollapsed"
                          OnToggleCompactHud="ToggleCompactHud"
                          OnNewThread="() => StudioState.CreateNewSession()" />
+
+    @if (StudioState.Notifications.Count > 0)
+    {
+        <div class="gs-toast-stack" aria-live="polite" aria-label="Notifications">
+            @foreach (var toast in StudioState.Notifications)
+            {
+                <div class="gs-toast-card @(toast.IsError ? "error" : "")"
+                     data-testid="routine-toast"
+                     data-toast-id="@toast.Id"
+                     role="status">
+                    <div class="gs-toast-header">
+                        <span>@toast.Title</span>
+                        <button type="button"
+                                class="gs-search-clear-btn"
+                                data-testid="routine-toast-dismiss"
+                                aria-label="Dismiss notification"
+                                @onclick="() => StudioState.DismissNotification(toast.Id)">
+                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                                <path d="M4 4l8 8M12 4l-8 8" />
+                            </svg>
+                        </button>
+                    </div>
+                    <div class="gs-toast-body">@toast.Message</div>
+                    <div class="gs-toast-actions">
+                        <button type="button"
+                                class="gs-btn-export"
+                                data-testid="routine-toast-open"
+                                @onclick="() => OpenToastTarget(toast)">
+                            Open
+                        </button>
+                    </div>
+                </div>
+            }
+        </div>
+    }
 </div>
 
 @code {
@@ -89,6 +124,7 @@
     private double _cachedTotalRamGb;
     private System.Timers.Timer? _liveTurnTimer;
     private DotNetObjectReference<GlacierStudioMain>? _dotNetRef;
+    private readonly CancellationTokenSource _disposeCts = new();
 
     private int _lastAppliedZoom = -1;
     private string _lastAppliedTheme = "";
@@ -134,15 +170,20 @@
 
         if (StudioState.StrixTeamEnabled)
         {
-            _ = RefreshStrixTeamBackgroundAsync();
+            _ = RefreshStrixTeamBackgroundAsync(_disposeCts.Token);
         }
     }
 
-    private async Task RefreshStrixTeamBackgroundAsync()
+    private async Task RefreshStrixTeamBackgroundAsync(CancellationToken ct)
     {
         try
         {
-            await StudioState.RefreshStrixTeamAsync(probe: false);
+            if (_disposed || ct.IsCancellationRequested) return;
+            await StudioState.RefreshStrixTeamAsync(probe: false, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Component disposed before background refresh finished
         }
         catch
         {
@@ -361,9 +402,27 @@
         AgentEngine.CancelCurrentExecution();
     }
 
+    private void OpenToastTarget(StudioToastNotification toast)
+    {
+        if (!string.IsNullOrWhiteSpace(toast.SessionId) &&
+            !string.Equals(StudioState.ActiveSession.Id, toast.SessionId, StringComparison.OrdinalIgnoreCase) &&
+            StudioState.Sessions.Any(s => string.Equals(s.Id, toast.SessionId, StringComparison.OrdinalIgnoreCase)))
+        {
+            StudioState.SwitchSession(toast.SessionId);
+            SyncWorkspaceServicesToActiveRoot();
+        }
+        else if (!string.IsNullOrWhiteSpace(toast.RoutineId))
+        {
+            StudioState.OpenRoutinesModal();
+        }
+        StudioState.DismissNotification(toast.Id);
+    }
+
     public void Dispose()
     {
         _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
+        _disposeCts.Dispose();
         if (_liveTurnTimer != null)
         {
             _liveTurnTimer.Stop();

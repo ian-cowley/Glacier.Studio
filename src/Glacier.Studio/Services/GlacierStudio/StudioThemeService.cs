@@ -40,7 +40,7 @@ public static class StudioThemeService
     [
         new AccentPreset(
             Id: "cyan",
-            DisplayName: "Cyan",
+            DisplayName: "Glacial Cyan",
             SwatchHex: "#06b6d4",
             DarkPrimaryHex: "#06b6d4",
             DarkHoverHex: "#0891b2",
@@ -103,6 +103,13 @@ public static class StudioThemeService
     private static readonly Dictionary<string, AccentPreset> PresetsById =
         Catalog.ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
 
+    private static readonly Dictionary<string, string> PresetAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["glacial"] = "cyan",
+        ["ice"] = "cyan",
+        ["glacial-cyan"] = "cyan"
+    };
+
     public static IReadOnlyList<AccentPreset> Presets => Catalog;
     public static IReadOnlyList<string> AllowedCssVariables => AllowedCssVariableNames;
 
@@ -112,16 +119,25 @@ public static class StudioThemeService
             return DefaultAccentPresetId;
 
         string trimmed = rawId.Trim().ToLowerInvariant();
+        if (PresetAliases.TryGetValue(trimmed, out string? aliasTarget))
+            return aliasTarget;
+
         return PresetsById.TryGetValue(trimmed, out var preset) ? preset.Id : DefaultAccentPresetId;
     }
 
     public static bool TryGetPreset(string? rawId, out AccentPreset preset)
     {
-        if (!string.IsNullOrWhiteSpace(rawId) &&
-            PresetsById.TryGetValue(rawId.Trim().ToLowerInvariant(), out var found))
+        if (!string.IsNullOrWhiteSpace(rawId))
         {
-            preset = found;
-            return true;
+            string key = rawId.Trim().ToLowerInvariant();
+            if (PresetAliases.TryGetValue(key, out string? aliasTarget))
+                key = aliasTarget;
+
+            if (PresetsById.TryGetValue(key, out var found))
+            {
+                preset = found;
+                return true;
+            }
         }
 
         preset = PresetsById[DefaultAccentPresetId];

@@ -16,6 +16,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Agent.Llm;
 using Glacier.Agent.Tools;
+using Glacier.Studio.Components.Shared;
 using Glacier.Studio.Serialization;
 
 namespace Glacier.Studio.Services;
@@ -142,9 +143,10 @@ public class GlacierAgentEngine : IDisposable
             });
             session.UpdatedAt = DateTime.Now;
 
-            if (session.Title == "New Conversation" || session.Title == "Initial Chat")
+            if (StudioUiHelpers.IsDefaultSessionTitle(session.Title) &&
+                StudioUiHelpers.TryGenerateSessionTitleFromPrompt(prompt, out string generatedTitle))
             {
-                session.Title = prompt.Length > 28 ? prompt[..25] + "..." : prompt;
+                session.Title = generatedTitle;
             }
 
             _state.NotifyStateChanged();
@@ -205,9 +207,19 @@ public class GlacierAgentEngine : IDisposable
             int idx = session.Messages.FindIndex(m => m.Id == messageId && m.Role == "user");
             if (idx < 0) return;
 
+            string previousContent = session.Messages[idx].Content;
+            bool isFirstUserMessage = session.Messages.FindIndex(m => m.Role == "user") == idx;
             string trimmed = newContent.Trim();
             session.Messages[idx].Content = trimmed;
             session.Messages[idx].Timestamp = DateTime.Now;
+            if (isFirstUserMessage &&
+                (StudioUiHelpers.IsDefaultSessionTitle(session.Title) ||
+                 (StudioUiHelpers.TryGenerateSessionTitleFromPrompt(previousContent, out string prevGenerated) &&
+                  string.Equals(session.Title, prevGenerated, StringComparison.Ordinal))) &&
+                StudioUiHelpers.TryGenerateSessionTitleFromPrompt(trimmed, out string updatedTitle))
+            {
+                session.Title = updatedTitle;
+            }
             if (idx + 1 < session.Messages.Count)
             {
                 session.Messages.RemoveRange(idx + 1, session.Messages.Count - (idx + 1));
@@ -248,7 +260,8 @@ public class GlacierAgentEngine : IDisposable
             return;
         }
 
-        if (_state.PreferTeamDispatchMode &&
+        if (!isScheduled &&
+            _state.PreferTeamDispatchMode &&
             _state.StrixTeamEnabled &&
             _state.OnlineTeamNodeCount > 0)
         {
@@ -280,17 +293,22 @@ public class GlacierAgentEngine : IDisposable
                 session.Messages.Add(new ChatMessage
                 {
                     Role = "assistant",
-                    Content = @"### ⚡ Glacier Super Agent Studio Slash Commands
+                    Content = @"### Glacier Studio Slash Commands
 - `/help`: Show available studio slash commands and usage guide.
 - `/team [prompt|status|probe|reload]`: Dispatch parallel subtasks across the 4-node Glacier.Strix Team (with Neuralese) or inspect/probe/reload cluster workers.
-- `/memory [curated|traces|sessions]`: Open the inspectable Memory & Knowledge modal (`USER.md`, `MEMORY.md`, `Glacier.MemEx`, past sessions).
+- `/memory [curated|traces|sessions|skills]`: Open the inspectable Memory & Knowledge modal (`USER.md`, `MEMORY.md`, `Glacier.MemEx`, past sessions, skills).
 - `/routines`: Open the persistent Routines & Schedules manager.
-- `/schedule <delay|every|daily|list|pause|resume|run|delete> ...`: Schedule one-shot or recurring routines.
+- `/schedule <delay|every|daily|weekdays|Mon,Wed,Fri|list|pause|resume|run|delete> ...`: Schedule one-shot or recurring routines.
 - `/skill:<name> [prompt]`: Invoke a discovered `SKILL.md` workflow explicitly.
 - `/learn [topic]`: Draft a reusable `SKILL.md` from this session for review and approval.
-- `/terminal <command>`: Directly run shell command in the interactive console.
-- `/inspect <filepath>`: Load and preview any workspace file in the Glacier.DocTree viewer.
+- `/terminal <command>`: Run a shell command directly in the **Output** tab.
+- `/inspect <filepath>`: Load and preview any workspace file in the **Files** (`Glacier.DocTree`) inspector.
 - `/graph [entity]`: Query the in-process `Glacier.Graph` Knowledge Graph ontology.
+- `/runtimes`: Open the **System** runtime cockpit (`glacier-ai`, `glacier-cluster`, NPU sidecar).
+- `/browser <query>`: Run a web research query via the SSRF-hardened web invoker.
+- `/btw <question>`: Ask a quick side question without altering the main plan.
+- `/compact`: Summarize older conversation turns to free context window budget.
+- `/grill-me`: Start an interactive design alignment interview.
 - `/mcp`: List all connected MCP servers and open MCP Settings.
 - `/settings`: Open Glacier Studio Settings.
 - `/clear`: Clear message history and working memory in the current session.
@@ -321,7 +339,7 @@ public class GlacierAgentEngine : IDisposable
 
             case "/status":
                 var activeModel = _state.SelectedModel ?? "Default";
-                var statusReport = $"### 📊 Glacier Studio Status\n" +
+                var statusReport = $"### Glacier Studio Status\n" +
                                    $"- **Session**: `{session.Title}` (ID: `{session.Id}`)\n" +
                                    $"- **Active Model**: `{activeModel}` (Provider: `{_state.Provider}`)\n" +
                                    $"- **Execution Status**: `{_state.ExecutionStatus}`\n" +
@@ -435,7 +453,7 @@ public class GlacierAgentEngine : IDisposable
 
             case "/memory":
                 string memTab = args.Trim().ToLowerInvariant();
-                if (memTab is not ("curated" or "traces" or "sessions")) memTab = "curated";
+                if (memTab is not ("curated" or "traces" or "sessions" or "skills")) memTab = "curated";
                 _state.OpenMemoryModal(memTab);
                 session.Messages.Add(new ChatMessage
                 {
@@ -773,6 +791,13 @@ public class GlacierAgentEngine : IDisposable
             {
                 await _state.SaveSessionToDiskAsync(targetSession, CancellationToken.None).ConfigureAwait(false);
             }
+            string toastTitle = success
+                ? $"Routine completed ({routine.ScheduleExpression})"
+                : $"Routine failed ({routine.ScheduleExpression})";
+            string toastMessage = success
+                ? routine.Instruction
+                : (!string.IsNullOrWhiteSpace(runError) ? $"{routine.Instruction} — {runError}" : routine.Instruction);
+            _state.PushNotification(toastTitle, toastMessage, isError: !success, routineId: routine.Id, sessionId: targetSession.Id);
             _state.NotifyStateChanged();
         }
 
@@ -790,7 +815,7 @@ public class GlacierAgentEngine : IDisposable
             session.Messages.Add(new ChatMessage
             {
                 Role = "assistant",
-                Content = "Usage: `/schedule <delay> <cmd>`, `/schedule every <interval> <cmd>`, `/schedule daily <HH:mm> <cmd>`, or `/schedule list|pause <id>|resume <id>|run <id>|delete <id>`." + listSummary,
+                Content = "Usage: `/schedule <delay> <cmd>`, `/schedule every <interval> <cmd>`, `/schedule daily <HH:mm> <cmd>`, `/schedule weekdays <HH:mm> <cmd>`, `/schedule Mon,Wed,Fri <HH:mm> <cmd>`, or `/schedule list|pause <id>|resume <id>|run <id>|delete <id>`." + listSummary,
                 Timestamp = DateTime.Now
             });
             return;
@@ -965,10 +990,8 @@ public class GlacierAgentEngine : IDisposable
             return;
         }
 
-        // Only emit parse error if user explicitly attempted every/daily syntax
-        if (trimmed.StartsWith("every ", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("daily ", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("daily@", StringComparison.OrdinalIgnoreCase))
+        // Emit parse error if user explicitly attempted every/daily/weekdays/day-list syntax
+        if (IsExplicitScheduleAttempt(trimmed))
         {
             session.Messages.Add(new ChatMessage
             {
@@ -984,9 +1007,26 @@ public class GlacierAgentEngine : IDisposable
         session.Messages.Add(new ChatMessage
         {
             Role = "assistant",
-            Content = $"⏱ **Reminder Recorded** in session working memory: *\"{trimmed}\"* (tip: prefix with a duration such as `30s`, `every 5m`, or `daily 09:30` to arm a persisted routine).",
+            Content = $"⏱ **Reminder Recorded** in session working memory: *\"{trimmed}\"* (tip: prefix with a duration such as `30s`, `every 5m`, `daily 09:30`, or `weekdays 09:00` to arm a persisted routine).",
             Timestamp = DateTime.Now
         });
+    }
+
+    private static bool IsExplicitScheduleAttempt(string trimmed)
+    {
+        if (trimmed.StartsWith("every ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("daily ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("daily@", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("weekdays ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("weekdays@", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        int sepIdx = trimmed.IndexOfAny([' ', '@']);
+        if (sepIdx <= 0) return false;
+        string head = trimmed[..sepIdx].Trim();
+        return StudioRoutinesService.TryParseDaysOfWeek(head, out _);
     }
 
     private static string CleanStreamControlTokens(string text)
@@ -1004,7 +1044,9 @@ public class GlacierAgentEngine : IDisposable
             or ModelServerProvider.LocalGlacierDistributed
             or ModelServerProvider.LocalNpuSidecar
             or ModelServerProvider.LocalOllama
-            or ModelServerProvider.LocalLMStudio;
+            or ModelServerProvider.LocalLMStudio
+            or ModelServerProvider.LocalCustom
+            or ModelServerProvider.ClusterBeastCoder;
 
     private async Task RunAgentLoopAsync(
         StudioSession session,
@@ -2036,7 +2078,12 @@ public class GlacierAgentEngine : IDisposable
             foreach (var f in files)
             {
                 scanned++;
-                relFiles.Add(Path.GetRelativePath(rootFull, f).Replace('\\', '/'));
+                string rel = Path.GetRelativePath(rootFull, f).Replace('\\', '/');
+                if (!ContainsSensitiveSecretTarget(rel, out _) &&
+                    !ContainsSensitiveSecretTarget(f, out _))
+                {
+                    relFiles.Add(rel);
+                }
                 if (relFiles.Count >= 200 || scanned >= 600) break;
             }
 
@@ -2084,6 +2131,11 @@ public class GlacierAgentEngine : IDisposable
             string norm = rel.Replace('\\', '/').TrimStart('/');
             if (chosen.Count >= 6 || !seen.Add(norm)) return;
             string full = Path.Combine(rootFull, norm.Replace('/', Path.DirectorySeparatorChar));
+            if (ContainsSensitiveSecretTarget(norm, out _) ||
+                ContainsSensitiveSecretTarget(full, out _))
+            {
+                return;
+            }
             if (File.Exists(full) && IsReadableTextFile(norm))
             {
                 chosen.Add((norm, maxChars));
@@ -3118,6 +3170,16 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         return (false, $"Error: File '{ePath}' does not exist. Use `write_file` to create a new file.");
                     }
 
+                    var editFileInfo = new FileInfo(fullEPath);
+                    if (editFileInfo.Length > 2 * 1024 * 1024)
+                    {
+                        return (false, $"Error: File '{ePath}' exceeds the 2 MB edit_file safety limit ({editFileInfo.Length / 1024.0:F1} KB).");
+                    }
+                    if (LooksLikeBinaryFile(fullEPath))
+                    {
+                        return (false, $"Error: '{ePath}' appears to be a binary file and cannot be edited with `edit_file`.");
+                    }
+
                     string oldText = root.TryGetProperty("old_text", out var otProp) ? otProp.GetString() ?? "" : "";
                     if (string.IsNullOrEmpty(oldText) && root.TryGetProperty("old_string", out var osProp))
                     {
@@ -3229,6 +3291,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     if (!TryResolveWorkspacePath(dPath, workspaceRoot, allowEmptyAsRoot: false, out string fullDPath, out string delErr))
                     {
                         return (false, delErr);
+                    }
+                    if (ContainsSensitiveSecretTarget(dPath, out string delSecretReason) ||
+                        ContainsSensitiveSecretTarget(fullDPath, out delSecretReason))
+                    {
+                        return (false, $"Error: {delSecretReason}");
                     }
                     if (!File.Exists(fullDPath))
                     {
@@ -3367,6 +3434,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     {
                         return (false, docErr);
                     }
+                    if (ContainsSensitiveSecretTarget(docFile, out string docSecretReason) ||
+                        ContainsSensitiveSecretTarget(fullDocPath, out docSecretReason))
+                    {
+                        return (false, $"Error: {docSecretReason}");
+                    }
                     if (!File.Exists(fullDocPath)) return (false, $"Error: File '{docFile}' does not exist.");
 
                     await _docPreviewService.LoadFileAsync(fullDocPath, ct).ConfigureAwait(false);
@@ -3454,6 +3526,86 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         maxResults: maxSessResults);
                     memory.AddTrace($"Searched past sessions for '{sessQuery}' ({sessSearchRes.Hits.Count} hit(s))");
                     return (true, sessSearchRes.FormattedReport);
+
+                case "write_memory":
+                {
+                    string memTarget = root.TryGetProperty("target", out var mtProp)
+                        ? (mtProp.GetString() ?? "workspace").Trim().ToLowerInvariant()
+                        : "workspace";
+                    if (string.IsNullOrEmpty(memTarget)) memTarget = "workspace";
+
+                    string memContent = root.TryGetProperty("content", out var mcProp)
+                        ? mcProp.GetString() ?? ""
+                        : "";
+                    if (string.IsNullOrWhiteSpace(memContent) && root.TryGetProperty("raw", out var mRawProp))
+                    {
+                        memContent = mRawProp.GetString() ?? "";
+                    }
+                    memContent = memContent.Trim();
+                    if (string.IsNullOrEmpty(memContent))
+                    {
+                        return (false, "Error: 'content' argument is required for write_memory.");
+                    }
+
+                    bool appendMode = !root.TryGetProperty("append", out var maProp) || maProp.ValueKind != JsonValueKind.False;
+                    if (memTarget is not ("workspace" or "user" or "trace"))
+                    {
+                        return (false, $"Error: Invalid write_memory target '{memTarget}'. Use 'workspace', 'user', or 'trace'.");
+                    }
+
+                    string? existingCurated = null;
+                    string? nextCurated = null;
+                    string previewText = memContent;
+                    if (memTarget == "workspace")
+                    {
+                        existingCurated = _state.MemoryService.TryReadWorkspaceMemory(out string wsCur, out _) ? wsCur : "";
+                        nextCurated = appendMode && !string.IsNullOrWhiteSpace(existingCurated)
+                            ? $"{existingCurated.TrimEnd()}\n{memContent}"
+                            : memContent;
+                        var memDiff = StudioDiffService.BuildUnifiedDiff(".glacier/studio/MEMORY.md", existingCurated, nextCurated);
+                        previewText = !string.IsNullOrWhiteSpace(memDiff.FormattedText) ? memDiff.FormattedText : "(No textual changes)";
+                    }
+                    else if (memTarget == "user")
+                    {
+                        existingCurated = _state.MemoryService.TryReadUserMemory(out string usrCur, out _) ? usrCur : "";
+                        nextCurated = appendMode && !string.IsNullOrWhiteSpace(existingCurated)
+                            ? $"{existingCurated.TrimEnd()}\n{memContent}"
+                            : memContent;
+                        var memDiff = StudioDiffService.BuildUnifiedDiff("~/.glacier/USER.md", existingCurated, nextCurated);
+                        previewText = !string.IsNullOrWhiteSpace(memDiff.FormattedText) ? memDiff.FormattedText : "(No textual changes)";
+                    }
+
+                    if (!await ConfirmDestructiveToolIfNeededAsync("write_memory", $"target={memTarget} ({memContent.Length} chars)", previewText, ct, isScheduled).ConfigureAwait(false))
+                    {
+                        return (false, isScheduled
+                            ? "Error: Writing memory is auto-denied during scheduled routine runs."
+                            : "Error: Writing memory was denied by user.");
+                    }
+
+                    if (memTarget == "trace")
+                    {
+                        var traceRec = await _state.MemoryService.RememberAsync(memContent, cancellationToken: ct).ConfigureAwait(false);
+                        memory.RecordFact($"Stored MemEx trace '{traceRec.Id}'");
+                        _consoleService.AddLog("AGENT", $"Stored curated MemEx trace '{traceRec.Id}'");
+                        return (true, $"Saved curated MemEx trace '{traceRec.Id}'.");
+                    }
+
+                    bool writeOk = memTarget == "user"
+                        ? _state.MemoryService.TryWriteUserMemory(nextCurated!, out bool redactedSecrets, out string memErr)
+                        : _state.MemoryService.TryWriteWorkspaceMemory(nextCurated!, out redactedSecrets, out memErr);
+
+                    if (!writeOk)
+                    {
+                        return (false, string.IsNullOrWhiteSpace(memErr) ? $"Error: Failed writing {memTarget} memory." : memErr);
+                    }
+
+                    string targetLabel = memTarget == "user" ? "~/.glacier/USER.md" : ".glacier/studio/MEMORY.md";
+                    memory.RecordFact($"Updated {targetLabel}");
+                    _consoleService.AddLog("AGENT", $"Updated {targetLabel} ({nextCurated!.Length} chars)");
+                    return (true, redactedSecrets
+                        ? $"Successfully updated {targetLabel} (potential secret patterns were redacted)."
+                        : $"Successfully updated {targetLabel}.");
+                }
 
                 case "load_skill":
                     string loadSkillName = root.TryGetProperty("name", out var skNameProp) ? skNameProp.GetString() ?? "" : "";
@@ -4617,6 +4769,12 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             if (resolvedSafePath == null)
                 continue;
 
+            if (ContainsSensitiveSecretTarget(rawPath, out _) ||
+                ContainsSensitiveSecretTarget(resolvedSafePath, out _))
+            {
+                continue;
+            }
+
             try
             {
                 var info = new FileInfo(resolvedSafePath);
@@ -4689,11 +4847,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
         bool isLocalModel = IsLocalModelProvider(_state.Provider);
 
-        // System prompt instructing the Stage 4 Super Agent.
+        // System prompt instructing the Glacier Studio Autonomous Agent.
         // Static guidance & tool schemas are placed FIRST so Strix VRAM / --cache-disk KV prefixes stay hot across turns;
         // dynamic per-turn state (Target Scope, WorkingMemory, MemEx recall, @files) is appended LAST.
         var sbSystem = new StringBuilder();
-        sbSystem.AppendLine("You are the Glacier Antigravity Super Agent, an autonomous AI assistant and pair programmer embedded in the Glacier .NET 10 Ecosystem.");
+        sbSystem.AppendLine("You are the Glacier Studio Autonomous Agent, an autonomous AI assistant and pair programmer embedded in the Glacier .NET 10 Ecosystem.");
         sbSystem.AppendLine($"Workspace Directory: {workspaceRoot}");
         sbSystem.AppendLine("Operating System: Windows (PowerShell)");
         sbSystem.AppendLine("Zero Secrets Policy: Strictly enforced. Never embed, read, echo, or emit credentials, API keys, or vault passphrases.");
@@ -4733,6 +4891,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         ["fetch_web_url"] = "- `fetch_web_url`: Fetch web URL/RSS markdown. Args: `{\"url\": \"...\"}`",
                         ["search_web"] = "- `search_web`: Search web/news. Args: `{\"query\": \"...\"}`",
                         ["search_past_sessions"] = "- `search_past_sessions`: Search prior sessions. Args: `{\"query\": \"...\"}`",
+                        ["write_memory"] = "- `write_memory`: Persist note to curated memory (`workspace`|`user`|`trace`, requires approval). Args: `{\"target\": \"workspace\", \"content\": \"...\", \"append\": true}`",
                         ["load_skill"] = "- `load_skill`: Load full SKILL.md. Args: `{\"name\": \"...\"}`",
                         ["read_skill_resource"] = "- `read_skill_resource`: Read skill resource. Args: `{\"skill\": \"...\", \"path\": \"...\"}`"
                     };
@@ -4782,6 +4941,7 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         ["fetch_web_url"] = "- `fetch_web_url`: Fetches web page or RSS feed content via HTTP, strips HTML, and returns readable markdown text. Args: `{\"url\": \"<http_url>\"}`.",
                         ["search_web"] = "- `search_web`: Searches live web, Google News, and online articles. Args: `{\"query\": \"<keywords_or_news_topic>\"}`.",
                         ["search_past_sessions"] = "- `search_past_sessions`: Searches past workspace sessions (titles, turns, facts, tool results). Args: `{\"query\": \"<keywords>\", \"max_results\": 5}`.",
+                        ["write_memory"] = "- `write_memory`: Persists a curated memory note to workspace `MEMORY.md`, global `USER.md`, or `Glacier.MemEx` traces (requires approval). Args: `{\"target\": \"workspace|user|trace\", \"content\": \"<markdown_or_fact>\", \"append\": true}`.",
                         ["load_skill"] = "- `load_skill`: Loads full Tier-2 instructions for a discovered `SKILL.md`. Args: `{\"name\": \"<skill_name>\"}`.",
                         ["read_skill_resource"] = "- `read_skill_resource`: Reads a confined supporting resource inside a skill folder. Args: `{\"skill\": \"<skill_name>\", \"path\": \"<rel_path>\"}`."
                     };
@@ -5567,9 +5727,9 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
     private static string BuildReadDedupKey(string sessionId, string fullPath)
         => $"{sessionId}|{Path.GetFullPath(fullPath)}";
 
-    private void InvalidateReadCacheForPath(string fullPath)
+    internal void InvalidateReadCacheForPath(string canonicalPath)
     {
-        string normalized = Path.GetFullPath(fullPath);
+        string normalized = Path.GetFullPath(canonicalPath);
         foreach (string key in _readFileDedupCache.Keys)
         {
             if (key.EndsWith("|" + normalized, StringComparison.OrdinalIgnoreCase))
@@ -5960,7 +6120,32 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             }
         }
 
-        // 13. team_dispatch (Glacier.Agent Strix Team parallel worker fan-out)
+        // 13. write_memory (approval-gated curated memory persistence)
+        if (IsAllowed("write_memory"))
+        {
+            tools.Add(new JsonObject
+            {
+                ["type"] = "function",
+                ["function"] = new JsonObject
+                {
+                    ["name"] = "write_memory",
+                    ["description"] = "Persists a curated note or preference to workspace MEMORY.md, global USER.md, or Glacier.MemEx traces (approval-gated).",
+                    ["parameters"] = new JsonObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = new JsonObject
+                        {
+                            ["target"] = new JsonObject { ["type"] = "string", ["description"] = "Memory target: 'workspace', 'user', or 'trace'." },
+                            ["content"] = new JsonObject { ["type"] = "string", ["description"] = "Concise markdown note or fact to persist." },
+                            ["append"] = new JsonObject { ["type"] = "boolean", ["description"] = "Append to existing file (default true for workspace/user)." }
+                        },
+                        ["required"] = new JsonArray { "target", "content" }
+                    }
+                }
+            });
+        }
+
+        // 14. team_dispatch (Glacier.Agent Strix Team parallel worker fan-out)
         if (_state.StrixTeamEnabled && _state.AllowAutonomousTeamDispatch)
         {
             var teamTool = CreateStrixTeamDispatchTool();

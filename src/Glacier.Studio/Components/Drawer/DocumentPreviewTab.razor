@@ -1,9 +1,13 @@
 @using System.IO
+@using System.Text
 @using System.Text.RegularExpressions
 @using Glacier.Studio.Services
 @inject GlacierStudioState StudioState
 @inject GlacierDocTreePreviewService DocPreviewService
+@inject GlacierAgentEngine AgentEngine
+@inject GlacierWorkspaceGraphService GraphService
 @inject IJSRuntime JS
+@implements IDisposable
 
 <div class="gs-doc-header">
     <div style="min-width: 0; flex: 1;">
@@ -104,7 +108,69 @@
         }
         else if (_viewMode == DocViewMode.Raw)
         {
-            <pre class="gs-doc-viewer raw"><code>@DocPreviewService.ActiveDocument.RawContent</code></pre>
+            <div class="gs-raw-edit-bar">
+                <span>
+                    @if (_isEditingRaw)
+                    {
+                        <span>Editing <code>@DocPreviewService.ActiveDocument.Title</code></span>
+                    }
+                    else if (!DocPreviewService.CanEditActiveDocument)
+                    {
+                        <span>Read-only preview</span>
+                    }
+                    else
+                    {
+                        <span>Raw source</span>
+                    }
+                </span>
+                <div class="d-flex align-items-center gap-1">
+                    @if (_isEditingRaw)
+                    {
+                        <button type="button"
+                                class="gs-btn-export"
+                                data-testid="doc-raw-cancel-btn"
+                                disabled="@_isSavingRaw"
+                                @onclick="CancelRawEdit">
+                            Cancel
+                        </button>
+                        <button type="button"
+                                class="gs-btn-send"
+                                data-testid="doc-raw-save-btn"
+                                style="height: 24px; padding: 2px 10px; font-size: 0.72rem;"
+                                disabled="@_isSavingRaw"
+                                @onclick="SaveRawEditAsync">
+                            @(_isSavingRaw ? "Saving…" : "Save")
+                        </button>
+                    }
+                    else if (DocPreviewService.CanEditActiveDocument)
+                    {
+                        <button type="button"
+                                class="gs-btn-export"
+                                data-testid="doc-raw-edit-btn"
+                                @onclick="BeginRawEdit">
+                            Edit
+                        </button>
+                    }
+                </div>
+            </div>
+            @if (!string.IsNullOrEmpty(_rawEditStatus))
+            {
+                <div class="gs-memory-status @(_rawEditStatusIsError ? "err" : "ok")" style="padding: 4px 12px;">@_rawEditStatus</div>
+            }
+            @if (_isEditingRaw)
+            {
+                <div style="padding: 8px 12px; height: calc(100% - 34px);">
+                    <textarea class="gs-raw-editor"
+                              data-testid="doc-raw-editor"
+                              aria-label="Edit raw workspace file"
+                              @bind="_rawEditDraft"
+                              @bind:event="oninput"></textarea>
+                </div>
+            }
+            else
+            {
+                <pre class="gs-doc-viewer raw"><code>@DocPreviewService.ActiveDocument.RawContent</code></pre>
+            }
         }
         else
         {
@@ -113,13 +179,21 @@
                 <div class="gs-doc-viewer diff" data-testid="doc-diff-viewer">
                     @if (!diff.HasChanges)
                     {
-                        <div class="gs-diff-empty">No changes compared to session baseline.</div>
+                        <div class="gs-diff-empty">No changes compared to @(diff.Source == DiffSource.GitHeadFallback ? "git HEAD" : "session baseline").</div>
                     }
                     else
                     {
                         <div class="gs-diff-stats">
                             <span class="gs-diff-stat-add">+@diff.AddedCount</span>
                             <span class="gs-diff-stat-del">-@diff.RemovedCount</span>
+                            <span class="gs-diff-source-tag" data-testid="doc-diff-source">
+                                @(diff.Source switch
+                                {
+                                    DiffSource.GitHeadFallback => "git HEAD",
+                                    DiffSource.UntrackedNew => "Untracked",
+                                    _ => "Session"
+                                })
+                            </span>
                             @if (diff.IsNewFile)
                             {
                                 <span class="gs-slash-category-tag">New File</span>
@@ -150,11 +224,17 @@
                     }
                 </div>
             }
+            else if (_isLoadingGitDiff)
+            {
+                <div class="gs-doc-viewer diff" data-testid="doc-diff-viewer">
+                    <div class="gs-diff-empty">Checking <code>git HEAD</code> diff…</div>
+                </div>
+            }
             else
             {
                 <div class="gs-doc-viewer diff" data-testid="doc-diff-viewer">
                     <div class="gs-diff-empty">
-                        No session edits recorded for this file yet. Changes made by <code>write_file</code> or <code>delete_file</code> appear here.
+                        No session edits recorded for this file yet. Changes made by <code>edit_file</code>, <code>write_file</code>, <code>delete_file</code>, or <code>git HEAD</code> appear here.
                     </div>
                 </div>
             }
@@ -196,17 +276,39 @@
     private string _lastDocumentPath = "";
     private readonly HashSet<string> _expandedFolders = new(StringComparer.OrdinalIgnoreCase);
 
+    private bool _isEditingRaw;
+    private bool _isSavingRaw;
+    private string _rawEditDraft = "";
+    private string _rawEditStatus = "";
+    private bool _rawEditStatusIsError;
+
+    private string _gitDiffKey = "";
+    private UnifiedDiffResult? _gitHeadDiff;
+    private bool _isLoadingGitDiff;
+    private CancellationTokenSource? _gitDiffCts;
+    private volatile bool _disposed;
+
     protected override void OnParametersSet()
     {
         string currentPath = DocPreviewService.ActiveDocument.FilePath ?? "";
         if (!string.Equals(_lastDocumentPath, currentPath, StringComparison.OrdinalIgnoreCase))
         {
             _lastDocumentPath = currentPath;
+            _isEditingRaw = false;
+            _rawEditStatus = "";
+            _rawEditStatusIsError = false;
+            _gitDiffKey = "";
+            _gitHeadDiff = null;
             string ext = Path.GetExtension(currentPath);
             bool isMarkdown = string.IsNullOrEmpty(ext) ||
                 ext.Equals(".md", StringComparison.OrdinalIgnoreCase) ||
                 ext.Equals(".markdown", StringComparison.OrdinalIgnoreCase);
             _viewMode = isMarkdown ? DocViewMode.Preview : DocViewMode.Raw;
+        }
+
+        if (_viewMode == DocViewMode.Diff)
+        {
+            EnsureGitDiffTriggeredIfNeeded();
         }
     }
 
@@ -214,6 +316,167 @@
     {
         _lastDocumentPath = DocPreviewService.ActiveDocument.FilePath ?? "";
         _viewMode = mode;
+        if (mode != DocViewMode.Raw)
+        {
+            _isEditingRaw = false;
+        }
+        if (mode == DocViewMode.Diff)
+        {
+            EnsureGitDiffTriggeredIfNeeded();
+        }
+    }
+
+    private void BeginRawEdit()
+    {
+        if (!DocPreviewService.CanEditActiveDocument) return;
+        _rawEditDraft = DocPreviewService.ActiveDocument.RawContent ?? "";
+        _rawEditStatus = "";
+        _rawEditStatusIsError = false;
+        _isEditingRaw = true;
+    }
+
+    private void CancelRawEdit()
+    {
+        _isEditingRaw = false;
+        _rawEditStatus = "";
+        _rawEditStatusIsError = false;
+    }
+
+    private async Task SaveRawEditAsync()
+    {
+        if (_isSavingRaw) return;
+        string activePath = DocPreviewService.ActiveDocument.FilePath ?? "";
+        string fullPath = "";
+        string resolveErr = "";
+        if (!DocPreviewService.CanEditActiveDocument ||
+            !GlacierAgentEngine.TryResolveWorkspacePath(activePath, StudioState.ActiveWorkspaceRoot, allowEmptyAsRoot: false, out fullPath, out resolveErr) ||
+            GlacierAgentEngine.ContainsSensitiveSecretTarget(fullPath, out resolveErr))
+        {
+            _rawEditStatusIsError = true;
+            _rawEditStatus = string.IsNullOrWhiteSpace(resolveErr) ? "File cannot be edited." : resolveErr;
+            return;
+        }
+
+        _isSavingRaw = true;
+        _rawEditStatus = "";
+        _rawEditStatusIsError = false;
+        StateHasChanged();
+
+        string? tempPath = null;
+        try
+        {
+            string beforeRaw = File.Exists(fullPath)
+                ? await File.ReadAllTextAsync(fullPath, Encoding.UTF8).ConfigureAwait(false)
+                : (DocPreviewService.ActiveDocument.RawContent ?? "");
+            StudioState.DiffService.RecordBaselineIfMissing(fullPath, beforeRaw);
+
+            string dir = Path.GetDirectoryName(fullPath)!;
+            tempPath = Path.Combine(dir, $".{Path.GetFileName(fullPath)}.tmp.{Guid.NewGuid():N}");
+            await File.WriteAllTextAsync(tempPath, _rawEditDraft, new UTF8Encoding(false)).ConfigureAwait(false);
+            File.Move(tempPath, fullPath, overwrite: true);
+            tempPath = null;
+
+            AgentEngine.InvalidateReadCacheForPath(fullPath);
+            StudioState.DiffService.InvalidateWorkspaceIndex(StudioState.ActiveWorkspaceRoot);
+            _gitDiffKey = "";
+            _gitHeadDiff = null;
+            StudioState.RecordTouchedFile(fullPath);
+            await DocPreviewService.LoadFileAsync(fullPath).ConfigureAwait(false);
+            await GraphService.IngestFileContentAsync(fullPath, _rawEditDraft).ConfigureAwait(false);
+
+            _isEditingRaw = false;
+            _rawEditStatusIsError = false;
+            _rawEditStatus = "Saved.";
+        }
+        catch (Exception ex)
+        {
+            _rawEditStatusIsError = true;
+            _rawEditStatus = $"Save failed: {ex.Message}";
+        }
+        finally
+        {
+            if (tempPath != null)
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+            _isSavingRaw = false;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private void EnsureGitDiffTriggeredIfNeeded()
+    {
+        string activePath = DocPreviewService.ActiveDocument.FilePath ?? "";
+        if (string.IsNullOrWhiteSpace(activePath) || string.IsNullOrWhiteSpace(StudioState.ActiveWorkspaceRoot))
+            return;
+
+        if (HasAnySessionBaseline(activePath))
+            return;
+
+        string key = $"{StudioState.ActiveWorkspaceRoot}|{activePath}|{DocPreviewService.ActiveDocument.LastModified.Ticks}";
+        if (string.Equals(_gitDiffKey, key, StringComparison.Ordinal))
+            return;
+
+        _gitDiffKey = key;
+        _gitHeadDiff = null;
+        _gitDiffCts?.Cancel();
+        _gitDiffCts?.Dispose();
+        _gitDiffCts = new CancellationTokenSource();
+        var ct = _gitDiffCts.Token;
+        _ = LoadGitHeadDiffAsync(StudioState.ActiveWorkspaceRoot, activePath, key, ct);
+    }
+
+    private async Task LoadGitHeadDiffAsync(string workspaceRoot, string activePath, string key, CancellationToken ct)
+    {
+        _isLoadingGitDiff = true;
+        try
+        {
+            var res = await StudioState.DiffService.TryBuildGitHeadDiffAsync(workspaceRoot, activePath, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !string.Equals(_gitDiffKey, key, StringComparison.Ordinal))
+                return;
+            _gitHeadDiff = res;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch
+        {
+            if (!string.Equals(_gitDiffKey, key, StringComparison.Ordinal))
+                return;
+            _gitHeadDiff = null;
+        }
+        finally
+        {
+            if (!_disposed && string.Equals(_gitDiffKey, key, StringComparison.Ordinal))
+            {
+                _isLoadingGitDiff = false;
+                try { await InvokeAsync(StateHasChanged); } catch { }
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _gitDiffCts?.Cancel(); } catch { }
+        _gitDiffCts?.Dispose();
+        _gitDiffCts = null;
+    }
+
+    private bool HasAnySessionBaseline(string activePath)
+    {
+        if (StudioState.DiffService.HasBaseline(activePath)) return true;
+        try
+        {
+            if (Path.IsPathFullyQualified(activePath) && !string.IsNullOrWhiteSpace(StudioState.ActiveWorkspaceRoot))
+            {
+                string rel = Path.GetRelativePath(Path.GetFullPath(StudioState.ActiveWorkspaceRoot), Path.GetFullPath(activePath)).Replace('\\', '/');
+                return StudioState.DiffService.HasBaseline(rel);
+            }
+        }
+        catch { }
+        return false;
     }
 
     private void ToggleTree()
@@ -373,7 +636,13 @@
         if (StudioState.DiffService.TryGetBaseline(activePath, out string? beforeText) ||
             StudioState.DiffService.TryGetBaseline(relPath, out beforeText))
         {
-            result = StudioDiffService.BuildUnifiedDiff(relPath, beforeText, DocPreviewService.ActiveDocument.RawContent);
+            result = StudioDiffService.BuildUnifiedDiff(relPath, beforeText, DocPreviewService.ActiveDocument.RawContent, source: DiffSource.SessionBaseline);
+            return true;
+        }
+
+        if (_gitHeadDiff != null && string.Equals(_gitDiffKey, $"{StudioState.ActiveWorkspaceRoot}|{activePath}|{DocPreviewService.ActiveDocument.LastModified.Ticks}", StringComparison.Ordinal))
+        {
+            result = _gitHeadDiff;
             return true;
         }
 

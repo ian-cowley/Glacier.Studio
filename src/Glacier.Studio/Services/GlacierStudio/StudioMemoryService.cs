@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -81,6 +83,11 @@ public sealed record PastSessionSearchResult(
     IReadOnlyList<PastSessionSearchHit> Hits,
     string FormattedReport);
 
+public sealed record MemoryConsolidationSuggestion(
+    int CandidateCount,
+    string MarkdownSnippet,
+    IReadOnlyList<string> SourceTraceIds);
+
 /// <summary>
 /// Cross-session persistent memory service for Glacier.Studio:
 /// - Wraps <see cref="MemExEngine"/> (ACT-R decay + FWHT/FP32 vector + HippoRAG CSR + MDL surprisal novelty)
@@ -130,12 +137,15 @@ public sealed partial class StudioMemoryService : IDisposable
         (new Regex(@"\bxox[baprs]-[A-Za-z0-9\-]{16,}\b", RegexOptions.Compiled), "[REDACTED_TOKEN]"),
         (new Regex(@"\bAKIA[0-9A-Z]{16}\b", RegexOptions.Compiled), "[REDACTED_AWS_KEY]"),
         (new Regex(@"(?i)\b(Bearer)\s+[A-Za-z0-9\-_\.=]{20,}", RegexOptions.Compiled), "$1 [REDACTED_TOKEN]"),
-        (new Regex(@"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token|private[_-]?key)\s*[:=]\s*[""']?([A-Za-z0-9\-_\.=+/]{12,})[""']?", RegexOptions.Compiled), "$1=[REDACTED_SECRET]")
+        (new Regex(@"(?i)(^|[^A-Za-z0-9])([A-Za-z0-9_]*?(?:api[_-]?key|secret|password|passwd|passphrase|access[_-]?token|auth[_-]?token|private[_-]?key))\s*[:=]\s*[""']?([A-Za-z0-9\-_\.=+/]{12,})[""']?", RegexOptions.Compiled), "$1$2=[REDACTED_SECRET]")
     ];
 
     private readonly object _sync = new();
     private readonly string _userHomeDir;
-    private readonly bool _enableNpuEmbeddings;
+    private bool _enableNpuEmbeddings;
+    private string? _npuEndpoint;
+    private string? _npuModelId;
+    private HttpClient? _npuHttpClient;
     private readonly List<StudioMemoryTraceRecord> _records = new();
     private readonly Dictionary<string, StudioMemoryTraceRecord> _recordById = new(StringComparer.Ordinal);
     private readonly HashSet<string> _recentTurnFingerprints = new(StringComparer.Ordinal);
@@ -193,6 +203,272 @@ public sealed partial class StudioMemoryService : IDisposable
         }
     }
 
+    public bool IsUsingNpuEmbeddings
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _engine.IsUsingNpuEmbeddings;
+            }
+        }
+    }
+
+    public string ActiveEmbeddingModelId
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _engine.ActiveEmbeddingModelId ?? "fast-hash";
+            }
+        }
+    }
+
+    public Task<bool> TryConfigureNpuEmbeddingsAsync(
+        string? npuEndpoint,
+        string? preferredModelId = null,
+        CancellationToken ct = default)
+        => TryConfigureNpuEmbeddingsAsync(npuEndpoint, preferredModelId, httpClient: null, ct);
+
+    internal async Task<bool> TryConfigureNpuEmbeddingsAsync(
+        string? npuEndpoint,
+        string? preferredModelId,
+        HttpClient? httpClient,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (string.IsNullOrWhiteSpace(npuEndpoint))
+        {
+            List<StudioMemoryTraceRecord> snapshotForHash;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _enableNpuEmbeddings = false;
+                _npuEndpoint = null;
+                _npuModelId = null;
+                _npuHttpClient = null;
+                if (!_engine.IsUsingNpuEmbeddings)
+                {
+                    return false;
+                }
+                snapshotForHash = _records.ToList();
+                var hashEngine = CreateEngine(enableNpuEmbeddings: false);
+                foreach (var rec in snapshotForHash)
+                {
+                    hashEngine.StoreTrace(ToEpisodicTrace(rec));
+                }
+                _engine.Dispose();
+                _engine = hashEngine;
+            }
+            return false;
+        }
+
+        string trimmedEndpoint = npuEndpoint.Trim();
+        // Only pin preferredModelId if it actually looks like an embedding model; otherwise let MemExEngine select
+        // an embedding-capable model from /v1/models and verify /v1/embeddings dimensions before swapping.
+        string? effectiveModelId = !string.IsNullOrWhiteSpace(preferredModelId) &&
+            preferredModelId.Contains("embed", StringComparison.OrdinalIgnoreCase)
+            ? preferredModelId.Trim()
+            : null;
+
+        string wsSnapshot;
+        List<StudioMemoryTraceRecord> recordsSnapshot;
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            wsSnapshot = _workspaceRoot;
+            recordsSnapshot = _records.ToList();
+        }
+
+        var candidateEngine = CreateEngine(
+            enableNpuEmbeddings: true,
+            embeddingEndpoint: trimmedEndpoint,
+            embeddingModelId: effectiveModelId,
+            httpClient: httpClient);
+
+        try
+        {
+            bool npuReady = await candidateEngine.InitializeEmbeddingsAsync(ct).ConfigureAwait(false);
+            if (!npuReady || !candidateEngine.IsUsingNpuEmbeddings)
+            {
+                candidateEngine.Dispose();
+                return false;
+            }
+
+            foreach (var rec in recordsSnapshot)
+            {
+                ct.ThrowIfCancellationRequested();
+                await candidateEngine.StoreTraceAsync(ToEpisodicTrace(rec), ct).ConfigureAwait(false);
+            }
+
+            if (!candidateEngine.IsUsingNpuEmbeddings)
+            {
+                candidateEngine.Dispose();
+                return false;
+            }
+
+            List<StudioMemoryTraceRecord> concurrentDelta;
+            lock (_sync)
+            {
+                if (_disposed || !string.Equals(_workspaceRoot, wsSnapshot, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidateEngine.Dispose();
+                    return false;
+                }
+
+                var seededIds = new HashSet<string>(recordsSnapshot.Select(r => r.Id), StringComparer.Ordinal);
+                concurrentDelta = _records.Where(r => !seededIds.Contains(r.Id)).ToList();
+            }
+
+            foreach (var extra in concurrentDelta)
+            {
+                ct.ThrowIfCancellationRequested();
+                await candidateEngine.StoreTraceAsync(ToEpisodicTrace(extra), ct).ConfigureAwait(false);
+            }
+
+            lock (_sync)
+            {
+                if (_disposed || !string.Equals(_workspaceRoot, wsSnapshot, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidateEngine.Dispose();
+                    return false;
+                }
+
+                _enableNpuEmbeddings = true;
+                _npuEndpoint = trimmedEndpoint;
+                _npuModelId = effectiveModelId;
+                _npuHttpClient = httpClient;
+                _engine.Dispose();
+                _engine = candidateEngine;
+                return true;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            candidateEngine.Dispose();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[StudioMemoryService] NPU embedding initialization failed, keeping FastHash fallback: {ex.Message}");
+            candidateEngine.Dispose();
+            return false;
+        }
+    }
+
+    public MemoryConsolidationSuggestion BuildConsolidationSuggestion(int maxCandidates = 12)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int bounded = Math.Clamp(maxCandidates, 1, 50);
+        MemExEngine engineSnapshot;
+        lock (_sync)
+        {
+            engineSnapshot = _engine;
+        }
+
+        if (engineSnapshot.Count == 0)
+        {
+            return new MemoryConsolidationSuggestion(0, string.Empty, Array.Empty<string>());
+        }
+
+        var ranked = engineSnapshot.RankConsolidationByInformationGain(maxCount: bounded);
+        if (ranked.Count == 0)
+        {
+            return new MemoryConsolidationSuggestion(0, string.Empty, Array.Empty<string>());
+        }
+
+        var existingLines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (TryReadWorkspaceMemory(out string existingMd, out _) && !string.IsNullOrWhiteSpace(existingMd))
+        {
+            foreach (string rawLine in existingMd.Split('\n'))
+            {
+                string norm = NormalizeConsolidationKey(rawLine);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    existingLines.Add(norm);
+                }
+            }
+        }
+
+        var bullets = new List<string>(ranked.Count);
+        var sourceIds = new List<string>(ranked.Count);
+        var seenBullets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in ranked)
+        {
+            string distilled = DistillTraceForMemory(item.Trace.Content);
+            string redacted = RedactSecrets(distilled, out _);
+            if (string.IsNullOrWhiteSpace(redacted))
+                continue;
+
+            string normKey = NormalizeConsolidationKey(redacted);
+            if (existingLines.Contains(normKey) || !seenBullets.Add(normKey))
+                continue;
+
+            string tag = item.Trace.Breadcrumbs.Count > 0
+                ? string.Join(" > ", item.Trace.Breadcrumbs.Take(3))
+                : "Trace";
+            bullets.Add($"- [{tag}] {redacted}");
+            sourceIds.Add(item.Trace.Id);
+        }
+
+        if (bullets.Count == 0)
+        {
+            return new MemoryConsolidationSuggestion(0, string.Empty, Array.Empty<string>());
+        }
+
+        string dateLabel = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var sb = new StringBuilder(bullets.Count * 128 + 64);
+        sb.AppendLine($"## Consolidated Insights ({dateLabel})");
+        foreach (string b in bullets)
+        {
+            sb.AppendLine(b);
+        }
+
+        string finalSnippet = RedactSecrets(sb.ToString().TrimEnd(), out _);
+        return new MemoryConsolidationSuggestion(bullets.Count, finalSnippet, sourceIds);
+    }
+
+    private static string DistillTraceForMemory(string rawContent)
+    {
+        string clean = NormalizeWhitespace(rawContent);
+        if (string.IsNullOrEmpty(clean)) return string.Empty;
+
+        // Strip raw turn wrapper noise if present so MEMORY.md stays crisp
+        if (clean.Contains(" | Assistant: ", StringComparison.Ordinal))
+        {
+            int idx = clean.IndexOf(" | Assistant: ", StringComparison.Ordinal);
+            string assistantPart = clean[(idx + " | Assistant: ".Length)..].Trim();
+            if (assistantPart.Length >= 24)
+            {
+                return Truncate(assistantPart, 240);
+            }
+        }
+
+        return Truncate(clean, 240);
+    }
+
+    private static string NormalizeConsolidationKey(string line)
+    {
+        string trimmed = line.Trim();
+        if (trimmed.StartsWith("- ", StringComparison.Ordinal))
+        {
+            trimmed = trimmed[2..].Trim();
+        }
+        if (trimmed.StartsWith('['))
+        {
+            int close = trimmed.IndexOf(']');
+            if (close > 0 && close + 1 < trimmed.Length)
+            {
+                trimmed = trimmed[(close + 1)..].Trim();
+            }
+        }
+        return NormalizeWhitespace(trimmed);
+    }
+
     public void SetWorkspaceRoot(string workspaceRoot)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot) || !Directory.Exists(workspaceRoot))
@@ -213,7 +489,7 @@ public sealed partial class StudioMemoryService : IDisposable
             _recordById.Clear();
             _recentTurnFingerprints.Clear();
             _engine.Dispose();
-            _engine = CreateEngine(_enableNpuEmbeddings);
+            _engine = CreateEngine(_enableNpuEmbeddings, _npuEndpoint, _npuModelId, _npuHttpClient);
 
             LoadFromDiskLocked();
         }
@@ -834,10 +1110,19 @@ public sealed partial class StudioMemoryService : IDisposable
         return Path.GetFullPath(raw);
     }
 
-    private static MemExEngine CreateEngine(bool enableNpuEmbeddings) =>
+    private static MemExEngine CreateEngine(
+        bool enableNpuEmbeddings,
+        string? embeddingEndpoint = null,
+        string? embeddingModelId = null,
+        HttpClient? httpClient = null) =>
         new(new MemExOptions
         {
             EnableNpuEmbeddings = enableNpuEmbeddings,
+            EmbeddingEndpoint = embeddingEndpoint,
+            EmbeddingModelId = embeddingModelId,
+            HttpClient = httpClient,
+            ProbeTimeout = enableNpuEmbeddings ? TimeSpan.FromMilliseconds(500) : null,
+            EmbeddingTimeout = enableNpuEmbeddings ? TimeSpan.FromSeconds(5) : null,
             AutoEmbedMissingVectors = true,
             FallbackHashDimensions = 384,
             MaxPromptTokens = RemoteMemExTokenBudget,

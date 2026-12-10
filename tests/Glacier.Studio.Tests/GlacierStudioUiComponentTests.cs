@@ -660,7 +660,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void GraphTab_SearchInput_And_AllQuickFilterChips_Work()
+    public async Task GraphTab_SearchInput_And_AllQuickFilterChips_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
@@ -669,7 +669,7 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         cut.Find("input[placeholder*='Filter project or symbol']").Input("Glacier.Tune");
 
-        cut.FindAll("span.gs-quick-cmd").First(s => s.TextContent.Trim() == "Workspace").Click();
+        await cut.InvokeAsync(() => cut.FindAll("span.gs-quick-cmd").First(s => s.TextContent.Trim() == "Workspace").Click());
         Assert.True(cut.FindAll("span.gs-quick-cmd").Count >= 1);
     }
 

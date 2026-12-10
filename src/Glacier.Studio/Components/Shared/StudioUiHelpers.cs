@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Glacier.Studio.Services;
@@ -15,9 +18,284 @@ public sealed record SlashOption(
 
 public sealed record DisplayTurn(string Role, List<ChatMessage> Messages);
 
+public sealed record SessionDayGroup(
+    string DayKey,
+    DateTime Date,
+    string Label,
+    IReadOnlyList<StudioSession> Sessions
+);
+
+public sealed record SessionProjectGroup(
+    string ProjectKey,
+    string FolderName,
+    string FullPath,
+    bool IsActiveProject,
+    int TotalCount,
+    IReadOnlyList<SessionDayGroup> Days
+);
+
 public static class StudioUiHelpers
 {
     private static readonly Regex SpecialTokenRegex = new(@"<｜[^>]+｜>", RegexOptions.Compiled);
+    private static readonly Regex MultiWhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
+    private static readonly Regex LeadingMarkdownRegex = new(@"^[#>*`\-\s]+", RegexOptions.Compiled);
+    private static readonly Regex AtFileMentionRegex = new(@"@(?:[A-Za-z0-9_.\-\\/:]+[/\\])?([A-Za-z0-9_.\-]+)", RegexOptions.Compiled);
+    private static readonly Regex TrailingPunctuationRegex = new(@"[\s\?\.\!:;,]+$", RegexOptions.Compiled);
+
+    private static readonly HashSet<string> UtilityOnlySlashCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "/help", "/status", "/clear", "/reset", "/settings", "/mcp", "/runtimes", "/telemetry", "/memory", "/routines", "/compact"
+    };
+
+    private static readonly HashSet<string> TaskPrefixSlashCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "/plan", "/goal", "/team", "/teamwork", "/cluster", "/btw", "/browser", "/grill-me", "/learn", "/inspect", "/graph", "/terminal", "/schedule"
+    };
+
+    private static readonly string[] FillerPrefixes =
+    {
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "hey glacier, ",
+        "hey glacier ",
+        "hi glacier, ",
+        "hi glacier ",
+        "help me to ",
+        "help me ",
+        "i want to ",
+        "i need to ",
+        "let's ",
+        "lets "
+    };
+
+    public static bool IsDefaultSessionTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return true;
+
+        string trimmed = title.Trim();
+        return string.Equals(trimmed, "Workspace Session", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "New Conversation", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "Initial Chat", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool TryGenerateSessionTitleFromPrompt(string? rawPrompt, out string title, int maxLength = 42)
+    {
+        title = "";
+        if (string.IsNullOrWhiteSpace(rawPrompt))
+            return false;
+
+        string working = MultiWhitespaceRegex.Replace(rawPrompt.Trim(), " ");
+
+        if (working.StartsWith("/", StringComparison.Ordinal))
+        {
+            int spaceIdx = working.IndexOf(' ');
+            string cmd = spaceIdx >= 0 ? working[..spaceIdx] : working;
+            string rest = spaceIdx >= 0 ? working[(spaceIdx + 1)..].Trim() : "";
+
+            if (UtilityOnlySlashCommands.Contains(cmd))
+                return false;
+
+            if (cmd.StartsWith("/skill:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(rest))
+                {
+                    string skillName = cmd["/skill:".Length..].Trim();
+                    if (string.IsNullOrEmpty(skillName))
+                        return false;
+                    working = $"Skill: {skillName}";
+                }
+                else
+                {
+                    working = rest;
+                }
+            }
+            else if (TaskPrefixSlashCommands.Contains(cmd))
+            {
+                if (string.IsNullOrWhiteSpace(rest))
+                    return false;
+                working = rest;
+            }
+        }
+
+        string cleaned = LeadingMarkdownRegex.Replace(working, "").Trim();
+        if (cleaned.Length >= 2 && cleaned.StartsWith('`') && cleaned.EndsWith('`'))
+        {
+            cleaned = cleaned[1..^1].Trim();
+        }
+
+        cleaned = AtFileMentionRegex.Replace(cleaned, "$1");
+
+        bool strippedFiller;
+        do
+        {
+            strippedFiller = false;
+            foreach (string prefix in FillerPrefixes)
+            {
+                if (cleaned.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    cleaned = cleaned[prefix.Length..].TrimStart();
+                    strippedFiller = true;
+                    break;
+                }
+            }
+        } while (strippedFiller && cleaned.Length > 0);
+
+        cleaned = MultiWhitespaceRegex.Replace(cleaned, " ").Trim();
+        cleaned = TrailingPunctuationRegex.Replace(cleaned, "").Trim();
+
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            cleaned = MultiWhitespaceRegex.Replace(working, " ").Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(cleaned))
+            return false;
+
+        if (char.IsLower(cleaned[0]))
+        {
+            cleaned = char.ToUpperInvariant(cleaned[0]) + cleaned[1..];
+        }
+
+        int effectiveMax = Math.Max(16, maxLength);
+        if (cleaned.Length > effectiveMax)
+        {
+            int sliceLen = effectiveMax - 1;
+            int lastSpace = cleaned.LastIndexOf(' ', sliceLen);
+            string truncated = lastSpace >= Math.Min(16, sliceLen / 2)
+                ? cleaned[..lastSpace]
+                : cleaned[..sliceLen];
+            truncated = TrailingPunctuationRegex.Replace(truncated, "").Trim();
+            if (string.IsNullOrEmpty(truncated))
+            {
+                truncated = cleaned[..sliceLen].Trim();
+            }
+            cleaned = truncated + "…";
+        }
+
+        title = cleaned;
+        return true;
+    }
+
+    public static string GetEffectiveSessionTitle(StudioSession? session)
+    {
+        if (session == null)
+            return "New Conversation";
+
+        if (!IsDefaultSessionTitle(session.Title))
+            return session.Title;
+
+        for (int i = 0; i < session.Messages.Count; i++)
+        {
+            var msg = session.Messages[i];
+            if (!string.Equals(msg.Role, "user", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (TryGenerateSessionTitleFromPrompt(msg.Content, out string generated))
+                return generated;
+        }
+
+        return string.IsNullOrWhiteSpace(session.Title) ? "New Conversation" : session.Title;
+    }
+
+    public static string NormalizeSessionProjectKey(string? workspaceRoot)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceRoot))
+            return "__unassigned__";
+
+        string trimmed = workspaceRoot.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return string.IsNullOrEmpty(trimmed) ? workspaceRoot.Trim() : trimmed;
+    }
+
+    public static string GetSessionProjectLabel(string? workspaceRoot)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceRoot))
+            return "Workspace";
+
+        string trimmed = workspaceRoot.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string name = Path.GetFileName(trimmed);
+        return string.IsNullOrEmpty(name) ? trimmed : name;
+    }
+
+    public static string FormatSessionDayLabel(DateTime date, DateTime? todayOverride = null)
+    {
+        DateTime day = date.Date;
+        DateTime today = (todayOverride ?? DateTime.Today).Date;
+        if (day == today) return "Today";
+        if (day == today.AddDays(-1)) return "Yesterday";
+        if (day.Year == today.Year) return day.ToString("ddd, dd MMM", CultureInfo.InvariantCulture);
+        return day.ToString("dd MMM yyyy", CultureInfo.InvariantCulture);
+    }
+
+    public static IReadOnlyList<SessionProjectGroup> GroupSessionsByProjectAndDay(
+        IEnumerable<StudioSession> sessions,
+        string? activeWorkspaceRoot,
+        DateTime? todayOverride = null)
+    {
+        string activeKey = NormalizeSessionProjectKey(activeWorkspaceRoot);
+        DateTime today = (todayOverride ?? DateTime.Today).Date;
+
+        var buckets = new Dictionary<string, (string FullPath, string FolderName, List<StudioSession> Items)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in sessions)
+        {
+            string key = NormalizeSessionProjectKey(s.WorkspaceRoot);
+            if (!buckets.TryGetValue(key, out var entry))
+            {
+                string fullPath = string.IsNullOrWhiteSpace(s.WorkspaceRoot) ? "" : key;
+                string folderName = GetSessionProjectLabel(s.WorkspaceRoot);
+                entry = (fullPath, folderName, new List<StudioSession>());
+                buckets[key] = entry;
+            }
+            entry.Items.Add(s);
+        }
+
+        var result = new List<SessionProjectGroup>(buckets.Count);
+        foreach (var kvp in buckets)
+        {
+            bool isActiveProject = !string.Equals(kvp.Key, "__unassigned__", StringComparison.OrdinalIgnoreCase) &&
+                                   string.Equals(kvp.Key, activeKey, StringComparison.OrdinalIgnoreCase);
+
+            var dayBuckets = new Dictionary<DateTime, List<StudioSession>>();
+            foreach (var s in kvp.Value.Items)
+            {
+                DateTime day = s.UpdatedAt.Date;
+                if (!dayBuckets.TryGetValue(day, out var list))
+                {
+                    list = new List<StudioSession>();
+                    dayBuckets[day] = list;
+                }
+                list.Add(s);
+            }
+
+            var days = dayBuckets
+                .OrderByDescending(d => d.Key)
+                .Select(d => new SessionDayGroup(
+                    DayKey: d.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    Date: d.Key,
+                    Label: FormatSessionDayLabel(d.Key, today),
+                    Sessions: d.Value))
+                .ToList();
+
+            result.Add(new SessionProjectGroup(
+                ProjectKey: kvp.Key,
+                FolderName: kvp.Value.FolderName,
+                FullPath: kvp.Value.FullPath,
+                IsActiveProject: isActiveProject,
+                TotalCount: kvp.Value.Items.Count,
+                Days: days));
+        }
+
+        return result
+            .OrderByDescending(g => g.IsActiveProject)
+            .ThenByDescending(g => g.Days.Count > 0 ? g.Days[0].Sessions.Max(s => s.UpdatedAt) : DateTime.MinValue)
+            .ThenBy(g => g.FolderName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
 
     public static (string CleanContent, string ThoughtContent) ExtractThinking(ChatMessage msg, AgentExecutionStatus status)
     {

@@ -17,10 +17,17 @@
              @onkeydown="HandleKeyDown">
             <div class="gs-modal-header">
                 <div class="d-flex align-items-center gap-2">
-                    <span aria-hidden="true">⏱</span>
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="8" cy="8.5" r="5.5" />
+                        <path d="M8 5.5v3l2 1.2M6 1.8h4" />
+                    </svg>
                     <span class="gs-modal-title">Routines &amp; Schedules</span>
                 </div>
-                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Routines Modal" title="Close (Esc)">✕</button>
+                <button type="button" class="gs-modal-close-btn" @onclick="Close" aria-label="Close Routines Modal" title="Close (Esc)">
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" />
+                    </svg>
+                </button>
             </div>
 
             <div class="gs-modal-body" style="flex-direction: column;">
@@ -36,9 +43,9 @@
                         <div class="gs-routine-form-row">
                             <input class="gs-input"
                                    data-testid="routine-schedule-input"
-                                   style="width: 170px; flex-shrink: 0;"
+                                   style="width: 210px; flex-shrink: 0;"
                                    aria-label="Routine schedule"
-                                   placeholder="every 5m, daily 09:00, 30s"
+                                   placeholder="every 15m, weekdays 09:00, Mon,Wed,Fri 09:00"
                                    @bind="_scheduleInput"
                                    @bind:event="oninput" />
                             <input class="gs-input"
@@ -54,6 +61,14 @@
                                     @onclick="AddRoutine">
                                 Add
                             </button>
+                        </div>
+
+                        <div class="gs-routine-presets" aria-label="Schedule presets">
+                            <span style="font-size: 0.69rem; color: var(--text-muted);">Presets:</span>
+                            <button type="button" class="gs-runtime-preset-chip" data-testid="routine-preset-weekdays" @onclick='() => _scheduleInput = "weekdays 09:00"'>weekdays 09:00</button>
+                            <button type="button" class="gs-runtime-preset-chip" data-testid="routine-preset-mwf" @onclick='() => _scheduleInput = "Mon,Wed,Fri 09:00"'>Mon,Wed,Fri 09:00</button>
+                            <button type="button" class="gs-runtime-preset-chip" data-testid="routine-preset-every30m" @onclick='() => _scheduleInput = "every 30m"'>every 30m</button>
+                            <button type="button" class="gs-runtime-preset-chip" data-testid="routine-preset-daily" @onclick='() => _scheduleInput = "daily 09:00"'>daily 09:00</button>
                         </div>
 
                         @if (!string.IsNullOrEmpty(_formError))
@@ -106,7 +121,7 @@
                                         </div>
                                     </div>
 
-                                    <div style="font-size: 0.79rem; color: var(--text-primary); font-family: 'JetBrains Mono', Consolas, monospace; word-break: break-word;">
+                                    <div style="font-size: 0.79rem; color: var(--text-primary); font-family: var(--font-mono); word-break: break-word;">
                                         @routine.Instruction
                                     </div>
 

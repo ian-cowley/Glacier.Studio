@@ -262,4 +262,72 @@ public sealed class StudioRoutinesAndThemesTests : IDisposable
         Assert.False(StudioThemeService.IsSafeHexColor("red"));
         Assert.False(StudioThemeService.IsAllowedCssVariableName("background-image"));
     }
+
+    [Fact]
+    public void TryParseScheduleAndInstruction_ParsesWeekdaysAndDayLists()
+    {
+        Assert.True(StudioRoutinesService.TryParseScheduleAndInstruction("weekdays 09:00 /status", out var wd, out string inst1, out string err1), err1);
+        Assert.Equal(RoutineScheduleKind.Weekly, wd.Kind);
+        Assert.Equal("weekdays 09:00", wd.Expression);
+        Assert.Equal(new TimeOnly(9, 0), wd.DailyTime);
+        Assert.Equal("/status", inst1);
+        Assert.Equal(5, wd.DaysOfWeek!.Count);
+
+        Assert.True(StudioRoutinesService.TryParseScheduleAndInstruction("Mon,Wed,Fri 09:30 Summarize PRs", out var mwf, out string inst2, out string err2), err2);
+        Assert.Equal(RoutineScheduleKind.Weekly, mwf.Kind);
+        Assert.Equal("Mon,Wed,Fri 09:30", mwf.Expression);
+        Assert.Equal([DayOfWeek.Monday, DayOfWeek.Wednesday, DayOfWeek.Friday], mwf.DaysOfWeek);
+        Assert.Equal("Summarize PRs", inst2);
+
+        Assert.True(StudioRoutinesService.TryParseScheduleAndInstruction("friday,monday@18:15 /graph", out var fmAt, out string inst3, out string err3), err3);
+        Assert.Equal(RoutineScheduleKind.Weekly, fmAt.Kind);
+        Assert.Equal("Mon,Fri 18:15", fmAt.Expression);
+        Assert.Equal(new TimeOnly(18, 15), fmAt.DailyTime);
+        Assert.Equal("/graph", inst3);
+
+        Assert.False(StudioRoutinesService.TryParseScheduleAndInstruction("weekdays 25:00 /status", out _, out _, out _));
+        Assert.False(StudioRoutinesService.TryParseScheduleAndInstruction("Mon,Funday 09:00 /status", out _, out _, out _));
+    }
+
+    [Fact]
+    public void WeeklySchedule_ComputesNextOccurrenceAndPersistsRoundTrip()
+    {
+        var utcZone = TimeZoneInfo.Utc;
+        // 2026-12-11 is a Friday
+        var friAfter9 = new DateTimeOffset(2026, 12, 11, 9, 15, 0, TimeSpan.Zero);
+        Assert.True(StudioRoutinesService.TryParseScheduleAndInstruction("weekdays 09:00 /status", out var wd, out string inst1, out _));
+        // Next weekday after Friday 09:15 must skip Sat 12 & Sun 13 and land on Monday Dec 14 09:00
+        Assert.Equal(
+            new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero),
+            StudioRoutinesService.ComputeNextRunUtc(wd, friAfter9, utcZone));
+
+        // 2026-12-10 is a Thursday; Mon,Wed,Fri 09:30 -> Friday Dec 11 09:30
+        var thuMorning = new DateTimeOffset(2026, 12, 10, 8, 0, 0, TimeSpan.Zero);
+        Assert.True(StudioRoutinesService.TryParseScheduleAndInstruction("Mon,Wed,Fri 09:30 /status", out var mwf, out string inst2, out _));
+        var svc1 = new StudioRoutinesService(_routinesPath, utcZone);
+        var added = svc1.Add(_tempDir, "s1", mwf, inst2, nowUtc: thuMorning);
+        Assert.Equal("Mon,Wed,Fri", added.DaysOfWeek);
+        Assert.Equal(new DateTimeOffset(2026, 12, 11, 9, 30, 0, TimeSpan.Zero), added.NextRunUtc);
+
+        var svc2 = new StudioRoutinesService(_routinesPath, utcZone);
+        var loaded = svc2.GetById(added.Id)!;
+        Assert.Equal(RoutineScheduleKind.Weekly, loaded.ScheduleKind);
+        Assert.Equal("Mon,Wed,Fri", loaded.DaysOfWeek);
+        Assert.True(svc2.MarkRunCompleted(loaded.Id, success: true, completedAtUtc: new DateTimeOffset(2026, 12, 11, 9, 31, 0, TimeSpan.Zero)));
+        // After Fri Dec 11 09:31 -> Mon Dec 14 09:30
+        Assert.Equal(new DateTimeOffset(2026, 12, 14, 9, 30, 0, TimeSpan.Zero), svc2.GetById(loaded.Id)!.NextRunUtc);
+    }
+
+    [Fact]
+    public void ThemeService_SupportsCorporateDisplayNameAndAliases()
+    {
+        Assert.True(StudioThemeService.TryGetPreset("cyan", out var cyan));
+        Assert.Equal("Glacial Cyan", cyan.DisplayName);
+
+        Assert.Equal("cyan", StudioThemeService.NormalizePresetId("glacial"));
+        Assert.Equal("cyan", StudioThemeService.NormalizePresetId("ICE"));
+        Assert.Equal("cyan", StudioThemeService.NormalizePresetId("glacial-cyan"));
+        Assert.True(StudioThemeService.TryGetPreset("glacial-cyan", out var aliasPreset));
+        Assert.Equal("cyan", aliasPreset.Id);
+    }
 }

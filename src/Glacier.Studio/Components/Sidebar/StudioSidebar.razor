@@ -1,16 +1,21 @@
 @using Glacier.Studio.Services
+@using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
 
 <aside class="gs-sidebar @(IsCollapsed ? "collapsed" : "")" aria-label="Conversation History">
     <div class="gs-brand">
-        <div class="gs-brand-mark" aria-hidden="true">G</div>
+        <div class="gs-brand-mark" aria-hidden="true">
+            <GlacierBrandMark SizePx="18" Decorative="true" />
+        </div>
         <span class="gs-brand-title text-truncate">Glacier Studio</span>
         <button type="button"
                 class="gs-sidebar-icon-btn"
                 @onclick="() => OnToggleCollapse.InvokeAsync()"
                 title="Collapse Sidebar"
                 aria-label="Collapse Sidebar">
-            ◂
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3.5L5.5 8L10 12.5" />
+            </svg>
         </button>
     </div>
 
@@ -31,64 +36,220 @@
                     class="gs-search-clear-btn"
                     @onclick='() => StudioState.SessionSearchQuery = ""'
                     aria-label="Clear search"
-                    title="Clear search">✕</button>
+                    title="Clear search">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                    <path d="M4 4l8 8M12 4l-8 8" />
+                </svg>
+            </button>
         }
     </div>
 
     <div class="gs-sessions-section">
+        @{
+            var filtered = StudioState.FilteredSessions.ToList();
+            string activeSessionId = StudioState.ActiveSession.Id;
+            bool isSearching = !string.IsNullOrWhiteSpace(StudioState.SessionSearchQuery);
+            var projectGroups = StudioUiHelpers.GroupSessionsByProjectAndDay(filtered, StudioState.ActiveWorkspaceRoot);
+            var filteredIds = filtered.Select(s => s.Id).ToList();
+            var selectedVisibleIds = filteredIds.Where(id => _selectedSessionIds.Contains(id)).ToList();
+            bool allVisibleSelected = filteredIds.Count > 0 && selectedVisibleIds.Count == filteredIds.Count;
+        }
+
         <div class="gs-section-label">
             <span>History</span>
             <span class="gs-session-count-badge">@StudioState.Sessions.Count</span>
+            @if (StudioState.Sessions.Count > 1 || _isSelectionMode)
+            {
+                <button type="button"
+                        class="gs-history-select-btn @(_isSelectionMode ? "active" : "")"
+                        data-testid="history-select-mode-btn"
+                        @onclick="ToggleSelectionMode"
+                        title="@(_isSelectionMode ? "Exit batch selection" : "Select multiple chats to clean up")">
+                    @(_isSelectionMode ? "Done" : "Select")
+                </button>
+            }
         </div>
 
-        @{
-            var filtered = StudioState.FilteredSessions.ToList();
+        @if (_isSelectionMode)
+        {
+            <div class="gs-history-batch-bar" data-testid="history-batch-bar">
+                <button type="button"
+                        class="gs-batch-btn"
+                        data-testid="history-select-all-btn"
+                        disabled="@(filteredIds.Count == 0)"
+                        @onclick="() => SetGroupSelected(filteredIds, !allVisibleSelected)">
+                    @(allVisibleSelected ? "Clear All" : (isSearching ? $"Select ({filteredIds.Count})" : "Select All"))
+                </button>
+
+                @if (_confirmingBatchDelete && selectedVisibleIds.Count > 0)
+                {
+                    <div class="gs-batch-confirm-group">
+                        <button type="button"
+                                class="gs-batch-btn danger"
+                                data-testid="history-batch-confirm-btn"
+                                @onclick="() => ConfirmBatchDelete(selectedVisibleIds)">
+                            Confirm (@selectedVisibleIds.Count)
+                        </button>
+                        <button type="button"
+                                class="gs-batch-btn"
+                                data-testid="history-batch-cancel-btn"
+                                @onclick="() => _confirmingBatchDelete = false">
+                            Cancel
+                        </button>
+                    </div>
+                }
+                else
+                {
+                    <button type="button"
+                            class="gs-batch-btn @(selectedVisibleIds.Count > 0 ? "danger" : "")"
+                            data-testid="history-batch-delete-btn"
+                            disabled="@(selectedVisibleIds.Count == 0)"
+                            @onclick="() => _confirmingBatchDelete = true">
+                        Delete (@selectedVisibleIds.Count)
+                    </button>
+                }
+            </div>
         }
 
         @if (filtered.Count == 0)
         {
             <div class="gs-no-sessions">No matching conversations</div>
         }
-
-        @foreach (var s in filtered)
+        else
         {
-            bool isActive = s.Id == StudioState.ActiveSession.Id;
-            <div class="gs-session-item @(isActive ? "active" : "")"
-                 role="button"
-                 tabindex="0"
-                 aria-current="@(isActive ? "true" : "false")"
-                 @onclick="() => SelectSession(s.Id)"
-                 @onkeydown="(e) => HandleSessionKeyDown(e, s.Id)">
-                <div style="overflow: hidden; flex: 1; min-width: 0;">
-                    @if (_renamingSessionId == s.Id)
+            @foreach (var proj in projectGroups)
+            {
+                bool projectContainsActive = proj.Days.Any(d => d.Sessions.Any(s => s.Id == activeSessionId));
+                bool isProjectExpanded = isSearching || IsProjectExpanded(proj.ProjectKey, proj.IsActiveProject || projectContainsActive);
+                var projectSessionIds = proj.Days.SelectMany(d => d.Sessions).Select(s => s.Id).ToList();
+                <div class="gs-history-project-group" data-testid="history-project-group" data-project-key="@proj.ProjectKey">
+                    <div class="gs-history-group-row">
+                        @if (_isSelectionMode)
+                        {
+                            <input type="checkbox"
+                                   class="gs-batch-checkbox"
+                                   data-testid="history-project-checkbox"
+                                   aria-label="Select all matching chats in @proj.FolderName"
+                                   checked="@AreAllSelected(projectSessionIds)"
+                                   @onchange="(e) => SetGroupSelected(projectSessionIds, e.Value is bool b && b)" />
+                        }
+                        <button type="button"
+                                class="gs-history-project-header @(proj.IsActiveProject ? "active-project" : "")"
+                                data-testid="history-project-toggle"
+                                aria-expanded="@isProjectExpanded.ToString().ToLowerInvariant()"
+                                title="@(string.IsNullOrEmpty(proj.FullPath) ? proj.FolderName : proj.FullPath)"
+                                @onclick="() => ToggleProject(proj.ProjectKey, isProjectExpanded)">
+                            <svg class="gs-history-chevron @(isProjectExpanded ? "expanded" : "")" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M6 3.5L10.5 8L6 12.5" />
+                            </svg>
+                            <svg class="gs-history-folder-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.4 1.5h5.1A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z" />
+                            </svg>
+                            <span class="gs-history-project-name text-truncate">@proj.FolderName</span>
+                            <span class="gs-history-group-count">@proj.TotalCount</span>
+                        </button>
+                    </div>
+
+                    @if (isProjectExpanded)
                     {
-                        <input class="gs-project-path-input"
-                               style="width: 100%; font-family: inherit;"
-                               @bind="_renameDraft"
-                               @bind:event="oninput"
-                               @onclick:stopPropagation="true"
-                               @onkeydown="(e) => HandleRenameKeyDown(e, s)"
-                               @onblur="() => CommitRename(s)" />
-                    }
-                    else
-                    {
-                        <div class="gs-session-title"
-                             title="@s.Title (double-click to rename)"
-                             @ondblclick:stopPropagation="true"
-                             @ondblclick="() => StartRename(s)">@s.Title</div>
-                        <div class="gs-session-time">@s.UpdatedAt.ToString("HH:mm")</div>
+                        <div class="gs-history-project-body">
+                            @foreach (var day in proj.Days)
+                            {
+                                string dayCompoundKey = $"{proj.ProjectKey}|{day.DayKey}";
+                                bool dayContainsActive = day.Sessions.Any(s => s.Id == activeSessionId);
+                                bool isDayExpanded = isSearching || IsDayExpanded(dayCompoundKey, day.Date == DateTime.Today || dayContainsActive);
+                                var daySessionIds = day.Sessions.Select(s => s.Id).ToList();
+                                <div class="gs-history-day-group" data-testid="history-day-group" data-day-key="@day.DayKey">
+                                    <div class="gs-history-group-row">
+                                        @if (_isSelectionMode)
+                                        {
+                                            <input type="checkbox"
+                                                   class="gs-batch-checkbox"
+                                                   data-testid="history-day-checkbox"
+                                                   aria-label="Select all matching chats in @day.Label"
+                                                   checked="@AreAllSelected(daySessionIds)"
+                                                   @onchange="(e) => SetGroupSelected(daySessionIds, e.Value is bool b && b)" />
+                                        }
+                                        <button type="button"
+                                                class="gs-history-day-header"
+                                                data-testid="history-day-toggle"
+                                                aria-expanded="@isDayExpanded.ToString().ToLowerInvariant()"
+                                                @onclick="() => ToggleDay(dayCompoundKey, isDayExpanded)">
+                                            <svg class="gs-history-chevron @(isDayExpanded ? "expanded" : "")" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                <path d="M6 3.5L10.5 8L6 12.5" />
+                                            </svg>
+                                            <span class="gs-history-day-label text-truncate">@day.Label</span>
+                                            <span class="gs-history-group-count">@day.Sessions.Count</span>
+                                        </button>
+                                    </div>
+
+                                    @if (isDayExpanded)
+                                    {
+                                        <div class="gs-history-day-items">
+                                            @foreach (var s in day.Sessions)
+                                            {
+                                                bool isActive = s.Id == activeSessionId;
+                                                bool isSelected = _isSelectionMode && _selectedSessionIds.Contains(s.Id);
+                                                string displayTitle = StudioUiHelpers.GetEffectiveSessionTitle(s);
+                                                <div class="gs-session-item @(isActive ? "active" : "") @(isSelected ? "selected" : "")"
+                                                     role="button"
+                                                     tabindex="0"
+                                                     aria-current="@(isActive ? "true" : "false")"
+                                                     @onclick="() => HandleSessionClick(s.Id)"
+                                                     @onkeydown="(e) => HandleSessionKeyDown(e, s.Id)">
+                                                    @if (_isSelectionMode)
+                                                    {
+                                                        <input type="checkbox"
+                                                               class="gs-batch-checkbox"
+                                                               data-testid="history-session-checkbox"
+                                                               aria-label="Select conversation @displayTitle"
+                                                               checked="@isSelected"
+                                                               @onclick:stopPropagation="true"
+                                                               @onchange="(e) => SetSessionSelected(s.Id, e.Value is bool b && b)" />
+                                                    }
+                                                    <div style="overflow: hidden; flex: 1; min-width: 0;">
+                                                        @if (_renamingSessionId == s.Id)
+                                                        {
+                                                            <input class="gs-project-path-input"
+                                                                   style="width: 100%; font-family: inherit;"
+                                                                   @bind="_renameDraft"
+                                                                   @bind:event="oninput"
+                                                                   @onclick:stopPropagation="true"
+                                                                   @onkeydown="(e) => HandleRenameKeyDown(e, s)"
+                                                                   @onblur="() => CommitRename(s)" />
+                                                        }
+                                                        else
+                                                        {
+                                                            <div class="gs-session-title"
+                                                                 title="@displayTitle (double-click to rename)"
+                                                                 @ondblclick:stopPropagation="true"
+                                                                 @ondblclick="() => StartRename(s)">@displayTitle</div>
+                                                            <div class="gs-session-time">@s.UpdatedAt.ToString("HH:mm")</div>
+                                                        }
+                                                    </div>
+                                                    @if (!_isSelectionMode && StudioState.Sessions.Count > 1)
+                                                    {
+                                                        <button type="button"
+                                                                class="gs-session-delete"
+                                                                @onclick:stopPropagation="true"
+                                                                @onclick="() => DeleteSession(s.Id)"
+                                                                aria-label="Delete conversation @displayTitle"
+                                                                title="Delete conversation">
+                                                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                                                                <path d="M4 4l8 8M12 4l-8 8" />
+                                                            </svg>
+                                                        </button>
+                                                    }
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+                            }
+                        </div>
                     }
                 </div>
-                @if (StudioState.Sessions.Count > 1)
-                {
-                    <button type="button"
-                            class="gs-session-delete"
-                            @onclick:stopPropagation="true"
-                            @onclick="() => DeleteSession(s.Id)"
-                            aria-label="Delete conversation @s.Title"
-                            title="Delete conversation">✕</button>
-                }
-            </div>
+            }
         }
     </div>
 
@@ -98,7 +259,12 @@
                 @onclick='() => OnOpenSettings.InvokeAsync("general")'
                 aria-label="Settings and Setup"
                 title="Setup &amp; Settings (Ctrl+,)">
-            <span class="gs-cog-icon" aria-hidden="true">⚙</span>
+            <span class="gs-cog-icon" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="8" cy="8" r="2.2" />
+                    <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+                </svg>
+            </span>
             <span class="gs-cog-label">Setup</span>
         </button>
     </div>
@@ -113,6 +279,88 @@
 
     private string? _renamingSessionId;
     private string _renameDraft = "";
+    private bool _isSelectionMode;
+    private bool _confirmingBatchDelete;
+    private readonly HashSet<string> _selectedSessionIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _expandedProjects = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _expandedDays = new(StringComparer.OrdinalIgnoreCase);
+
+    private void ToggleSelectionMode()
+    {
+        _isSelectionMode = !_isSelectionMode;
+        _confirmingBatchDelete = false;
+        if (!_isSelectionMode)
+        {
+            _selectedSessionIds.Clear();
+        }
+    }
+
+    private bool AreAllSelected(IReadOnlyList<string> ids) =>
+        ids.Count > 0 && ids.All(id => _selectedSessionIds.Contains(id));
+
+    private void SetSessionSelected(string id, bool selected)
+    {
+        _confirmingBatchDelete = false;
+        if (selected) _selectedSessionIds.Add(id);
+        else _selectedSessionIds.Remove(id);
+    }
+
+    private void SetGroupSelected(IReadOnlyList<string> ids, bool selected)
+    {
+        _confirmingBatchDelete = false;
+        foreach (string id in ids)
+        {
+            if (selected) _selectedSessionIds.Add(id);
+            else _selectedSessionIds.Remove(id);
+        }
+    }
+
+    private void HandleSessionClick(string id)
+    {
+        if (_isSelectionMode)
+        {
+            SetSessionSelected(id, !_selectedSessionIds.Contains(id));
+            return;
+        }
+        SelectSession(id);
+    }
+
+    private async Task ConfirmBatchDelete(IReadOnlyList<string> selectedVisibleIds)
+    {
+        if (selectedVisibleIds.Count == 0) return;
+        string prevActiveId = StudioState.ActiveSession.Id;
+        StudioState.DeleteSessions(selectedVisibleIds);
+        foreach (string id in selectedVisibleIds)
+        {
+            _selectedSessionIds.Remove(id);
+        }
+        _confirmingBatchDelete = false;
+        if (StudioState.Sessions.Count <= 1)
+        {
+            _isSelectionMode = false;
+            _selectedSessionIds.Clear();
+        }
+        if (!string.Equals(prevActiveId, StudioState.ActiveSession.Id, StringComparison.Ordinal))
+        {
+            await OnWorkspaceSwitched.InvokeAsync();
+        }
+    }
+
+    private bool IsProjectExpanded(string projectKey, bool defaultExpanded) =>
+        _expandedProjects.TryGetValue(projectKey, out bool expanded) ? expanded : defaultExpanded;
+
+    private void ToggleProject(string projectKey, bool currentExpanded)
+    {
+        _expandedProjects[projectKey] = !currentExpanded;
+    }
+
+    private bool IsDayExpanded(string dayCompoundKey, bool defaultExpanded) =>
+        _expandedDays.TryGetValue(dayCompoundKey, out bool expanded) ? expanded : defaultExpanded;
+
+    private void ToggleDay(string dayCompoundKey, bool currentExpanded)
+    {
+        _expandedDays[dayCompoundKey] = !currentExpanded;
+    }
 
     private void CreateNewChat()
     {
@@ -134,14 +382,14 @@
     {
         if (e.Key == "Enter" || e.Key == " ")
         {
-            SelectSession(id);
+            HandleSessionClick(id);
         }
     }
 
     private void StartRename(StudioSession session)
     {
         _renamingSessionId = session.Id;
-        _renameDraft = session.Title;
+        _renameDraft = StudioUiHelpers.GetEffectiveSessionTitle(session);
     }
 
     private void CommitRename(StudioSession session)

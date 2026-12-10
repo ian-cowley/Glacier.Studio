@@ -61,7 +61,38 @@ public class GlacierDocTreePreviewService
         }
         else
         {
-            SetDocument("Welcome to Glacier Agent Studio", "# ❄️ Glacier Agent Studio\n\nWelcome to your autonomous AI development cockpit.", "welcome.md");
+            SetDocument("Welcome to Glacier Studio", "# Glacier Studio\n\nWelcome to your autonomous AI engineering environment.", "welcome.md");
+        }
+    }
+
+    public bool CanEditActiveDocument
+    {
+        get
+        {
+            var doc = ActiveDocument;
+            if (doc == null || string.IsNullOrWhiteSpace(doc.FilePath) || doc.IsTruncated || doc.IsBinary)
+                return false;
+
+            if (GlacierAgentEngine.ContainsSensitiveSecretTarget(doc.FilePath, out _))
+                return false;
+
+            if (!GlacierAgentEngine.TryResolveWorkspacePath(doc.FilePath, WorkspaceRoot, allowEmptyAsRoot: false, out string resolvedPath, out _))
+                return false;
+
+            if (GlacierAgentEngine.ContainsSensitiveSecretTarget(resolvedPath, out _))
+                return false;
+
+            try
+            {
+                if (!File.Exists(resolvedPath))
+                    return false;
+                var info = new FileInfo(resolvedPath);
+                return info.Length <= MaxPreviewBytes;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
@@ -163,15 +194,15 @@ public class GlacierDocTreePreviewService
             if (!File.Exists(candidate))
                 return;
 
-            var (content, isBinary) = ReadBoundedTextFile(candidate);
+            var (content, isBinary, isTruncated) = ReadBoundedTextFile(candidate);
             string title = Path.GetFileName(candidate);
             if (isBinary)
             {
-                SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate);
+                SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate, isTruncated: false, isBinary: true);
                 return;
             }
 
-            SetDocument(title, content, candidate);
+            SetDocument(title, content, candidate, isTruncated, isBinary: false);
         }
         catch (Exception ex)
         {
@@ -197,17 +228,17 @@ public class GlacierDocTreePreviewService
             if (!File.Exists(candidate))
                 return;
 
-            var (content, isBinary) = await ReadBoundedTextFileAsync(candidate, ct).ConfigureAwait(false);
+            var (content, isBinary, isTruncated) = await ReadBoundedTextFileAsync(candidate, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
             string title = Path.GetFileName(candidate);
             if (isBinary)
             {
-                SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate);
+                SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate, isTruncated: false, isBinary: true);
                 return;
             }
 
-            var preview = await Task.Run(() => BuildPreviewModel(title, content, candidate), ct).ConfigureAwait(false);
+            var preview = await Task.Run(() => BuildPreviewModel(title, content, candidate, isTruncated, isBinary: false), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
             Volatile.Write(ref _activeDocument, preview);
@@ -235,7 +266,7 @@ public class GlacierDocTreePreviewService
         return TryResolveWorkspaceImageDataUriWithBase(path, docDir, out dataUri);
     }
 
-    private static (string Content, bool IsBinary) ReadBoundedTextFile(string path)
+    private static (string Content, bool IsBinary, bool IsTruncated) ReadBoundedTextFile(string path)
     {
         var info = new FileInfo(path);
         bool truncated = info.Length > MaxPreviewBytes;
@@ -254,17 +285,17 @@ public class GlacierDocTreePreviewService
         }
 
         if (ContainsBinaryNullByte(buffer.AsSpan(0, totalRead)))
-            return ("", true);
+            return ("", true, false);
 
         string text = Encoding.UTF8.GetString(buffer, 0, totalRead);
         if (truncated)
         {
             text += $"\n\n> *[Preview truncated at {MaxPreviewBytes / 1024} KB; total size: {info.Length / 1024.0:F1} KB]*";
         }
-        return (text, false);
+        return (text, false, truncated);
     }
 
-    private static async Task<(string Content, bool IsBinary)> ReadBoundedTextFileAsync(string path, CancellationToken ct)
+    private static async Task<(string Content, bool IsBinary, bool IsTruncated)> ReadBoundedTextFileAsync(string path, CancellationToken ct)
     {
         var info = new FileInfo(path);
         bool truncated = info.Length > MaxPreviewBytes;
@@ -283,14 +314,14 @@ public class GlacierDocTreePreviewService
         }
 
         if (ContainsBinaryNullByte(buffer.AsSpan(0, totalRead)))
-            return ("", true);
+            return ("", true, false);
 
         string text = Encoding.UTF8.GetString(buffer, 0, totalRead);
         if (truncated)
         {
             text += $"\n\n> *[Preview truncated at {MaxPreviewBytes / 1024} KB; total size: {info.Length / 1024.0:F1} KB]*";
         }
-        return (text, false);
+        return (text, false, truncated);
     }
 
     private static bool ContainsBinaryNullByte(ReadOnlySpan<byte> bytes)
@@ -299,14 +330,14 @@ public class GlacierDocTreePreviewService
         return bytes[..checkLen].IndexOf((byte)0) >= 0;
     }
 
-    public void SetDocument(string title, string content, string filePath = "")
+    public void SetDocument(string title, string content, string filePath = "", bool isTruncated = false, bool isBinary = false)
     {
-        var preview = BuildPreviewModel(title, content, filePath);
+        var preview = BuildPreviewModel(title, content, filePath, isTruncated, isBinary);
         Volatile.Write(ref _activeDocument, preview);
         OnDocumentChanged?.Invoke();
     }
 
-    private DocumentPreviewModel BuildPreviewModel(string title, string content, string filePath)
+    private DocumentPreviewModel BuildPreviewModel(string title, string content, string filePath, bool isTruncated = false, bool isBinary = false)
     {
         string safeContent = content ?? "";
         var preview = new DocumentPreviewModel
@@ -314,6 +345,8 @@ public class GlacierDocTreePreviewService
             Title = title,
             FilePath = filePath,
             RawContent = safeContent,
+            IsTruncated = isTruncated,
+            IsBinary = isBinary,
             LastModified = DateTime.Now
         };
 

@@ -1,6 +1,7 @@
 namespace Glacier.Studio.Tests;
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -10,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Bunit;
 using Glacier.Studio.Components;
+using Glacier.Studio.Components.Shared;
 using Glacier.Studio.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -299,5 +301,286 @@ public sealed class StudioUpgradesUiTests : IDisposable
         Assert.Contains("Routines & Schedules", paletteText);
         Assert.Contains("Toggle Compact HUD Mode", paletteText);
         Assert.Contains("Switch Model / Provider", paletteText);
+    }
+
+    [Fact]
+    public void GlacierBrandMark_RendersInSidebarAndSettingsAboutCard()
+    {
+        var (ctx, _, _, _) = CreateContext();
+        using var bunit = ctx;
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        Assert.NotNull(cut.Find(".gs-brand-mark svg.gs-crest"));
+        Assert.Equal("Glacier Studio", cut.Find(".gs-brand-title").TextContent.Trim());
+
+        cut.Find("button.gs-settings-trigger-btn").Click();
+        var aboutCard = cut.Find("[data-testid='about-glacier-card']");
+        Assert.Contains("Glacier Software", aboutCard.TextContent);
+        Assert.NotNull(aboutCard.QuerySelector("svg.gs-crest"));
+    }
+
+    [Fact]
+    public async Task RawInlineEditSave_And_GitHeadDiffFallback_WorkInFilesDrawer()
+    {
+        Directory.CreateDirectory(Path.Combine(_tempRoot, "src"));
+        string trackedPath = Path.Combine(_tempRoot, "src", "Tracked.cs");
+        File.WriteAllText(trackedPath, "class Tracked { int V => 1; }\n");
+
+        static void RunGit(string cwd, params string[] args)
+        {
+            var psi = new ProcessStartInfo("git") { WorkingDirectory = cwd, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            foreach (string a in args) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi)!;
+            p.WaitForExit(5000);
+        }
+
+        RunGit(_tempRoot, "init");
+        RunGit(_tempRoot, "config", "user.email", "test@glaciersoftware.dev");
+        RunGit(_tempRoot, "config", "user.name", "Glacier Test");
+        RunGit(_tempRoot, "add", ".");
+        RunGit(_tempRoot, "commit", "-m", "init");
+
+        // External edit without session baseline -> git HEAD fallback diff
+        File.WriteAllText(trackedPath, "class Tracked { int V => 2; }\n");
+
+        var (ctx, state, docPreview, _) = CreateContext();
+        using var bunit = ctx;
+        await docPreview.LoadFileAsync("src/Tracked.cs");
+        state.OpenRightPanel("doc");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        await cut.InvokeAsync(() => cut.Find("[data-testid='doc-diff-toggle']").Click());
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal("git HEAD", cut.Find("[data-testid='doc-diff-source']").TextContent.Trim());
+            Assert.Contains("+class Tracked { int V => 2; }", cut.Find("[data-testid='doc-diff-viewer']").TextContent);
+        });
+
+        // Switch to Raw -> Edit -> Save -> updates disk and records Session baseline
+        await cut.InvokeAsync(() => cut.FindAll("button.gs-toggle-btn").First(b => b.TextContent.Trim() == "Raw").Click());
+        cut.Find("[data-testid='doc-raw-edit-btn']").Click();
+        cut.Find("[data-testid='doc-raw-editor']").Input("class Tracked { int V => 3; }\n");
+        await cut.InvokeAsync(() => cut.Find("[data-testid='doc-raw-save-btn']").Click());
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Contains("int V => 3;", File.ReadAllText(trackedPath));
+            Assert.True(state.DiffService.HasBaseline(trackedPath));
+        });
+
+        await cut.InvokeAsync(() => cut.Find("[data-testid='doc-diff-toggle']").Click());
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal("Session", cut.Find("[data-testid='doc-diff-source']").TextContent.Trim());
+            Assert.Contains("+class Tracked { int V => 3; }", cut.Find("[data-testid='doc-diff-viewer']").TextContent);
+        });
+    }
+
+    [Fact]
+    public async Task MemoryModal_ConsolidateTraces_And_InteractiveSkillsTab_Work()
+    {
+        var (ctx, state, _, _) = CreateContext();
+        using var bunit = ctx;
+
+        await state.MemoryService.RememberAsync("Use StudioJsonContext for AOT serialization.", ["StudioJsonContext"], ["AOT"]);
+        state.OpenMemoryModal("traces");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        // Consolidate traces -> stages into MEMORY.md draft & switches to curated
+        cut.Find("[data-testid='consolidate-traces-btn']").Click();
+        Assert.Equal("curated", state.ActiveMemoryModalTab);
+        string stagedDraft = cut.Find("[data-testid='workspace-memory-textarea']").GetAttribute("value") ?? "";
+        Assert.Contains("StudioJsonContext", stagedDraft);
+
+        // Switch to Skills tab -> create, toggle disable/enable, delete
+        cut.Find("[data-testid='memory-tab-skills']").Click();
+        Assert.Equal("skills", state.ActiveMemoryModalTab);
+
+        cut.Find("[data-testid='new-skill-btn']").Click();
+        cut.Find("[data-testid='skill-editor-textarea']").Input("""
+            ---
+            name: build-audit
+            description: Verify Release build
+            triggers: [build]
+            read-only: true
+            ---
+            Run dotnet build -c Release.
+            """);
+        cut.Find("[data-testid='save-skill-btn']").Click();
+
+        Assert.Single(cut.FindAll("[data-testid='memory-skill-card']"));
+        Assert.True(state.SkillsService.IsSkillEnabled("build-audit"));
+
+        cut.Find("[data-testid='skill-toggle-btn']").Click();
+        Assert.False(state.SkillsService.IsSkillEnabled("build-audit"));
+        Assert.Equal("Enable", cut.Find("[data-testid='skill-toggle-btn']").TextContent.Trim());
+
+        cut.Find("[data-testid='skill-toggle-btn']").Click();
+        Assert.True(state.SkillsService.IsSkillEnabled("build-audit"));
+
+        cut.Find("[data-testid='skill-delete-btn']").Click();
+        Assert.Empty(cut.FindAll("[data-testid='memory-skill-card']"));
+    }
+
+    [Fact]
+    public async Task SettingsRuntimesNpuToggle_RoutinesWeekdayPresets_And_ToastNotifications_Work()
+    {
+        var (ctx, state, _, _) = CreateContext();
+        using var bunit = ctx;
+        state.OpenSettingsModal("runtimes");
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        await cut.InvokeAsync(() => cut.Find("[data-testid='npu-memory-embeddings-toggle']").Change(true));
+        Assert.True(state.EnableNpuMemoryEmbeddings);
+        Assert.Contains("Hash fallback", cut.Find("[data-testid='npu-memory-embeddings-status']").TextContent);
+
+        cut.Find("button.gs-modal-close-btn").Click();
+        state.OpenRoutinesModal();
+        cut.WaitForAssertion(() => Assert.NotEmpty(cut.FindAll("[data-testid='routines-modal']")));
+
+        cut.Find("[data-testid='routine-preset-weekdays']").Click();
+        cut.Find("[data-testid='routine-prompt-input']").Input("/status");
+        cut.Find("[data-testid='routine-add-btn']").Click();
+
+        var row = cut.Find("[data-testid='routine-row']");
+        Assert.Contains("weekdays 09:00", row.TextContent);
+        Assert.Contains("Weekly", row.TextContent);
+
+        // Routine completion/failure toast renders and dismisses cleanly
+        state.PushNotification("Routine Completed", "weekdays 09:00 -> /status", isError: false, routineId: "r1", sessionId: state.ActiveSession.Id);
+        cut.WaitForAssertion(() => Assert.Single(cut.FindAll("[data-testid='routine-toast']")));
+        cut.Find("[data-testid='routine-toast-dismiss']").Click();
+        Assert.Empty(cut.FindAll("[data-testid='routine-toast']"));
+    }
+
+    [Fact]
+    public void StudioUiHelpers_SmartTitleGeneration_And_EffectiveLegacyFallback_Work()
+    {
+        Assert.True(StudioUiHelpers.IsDefaultSessionTitle("Workspace Session"));
+        Assert.True(StudioUiHelpers.IsDefaultSessionTitle("New Conversation"));
+        Assert.True(StudioUiHelpers.IsDefaultSessionTitle("Initial Chat"));
+        Assert.False(StudioUiHelpers.IsDefaultSessionTitle("Custom Thread"));
+
+        Assert.False(StudioUiHelpers.TryGenerateSessionTitleFromPrompt("/status", out _));
+        Assert.False(StudioUiHelpers.TryGenerateSessionTitleFromPrompt("/help", out _));
+
+        Assert.True(StudioUiHelpers.TryGenerateSessionTitleFromPrompt(
+            "Please fix @Components/Sidebar/StudioSidebar.razor so project folders collapse smoothly across sessions?",
+            out string title));
+        Assert.StartsWith("Fix StudioSidebar.razor", title, StringComparison.Ordinal);
+        Assert.True(title.Length <= 42);
+        Assert.EndsWith("…", title, StringComparison.Ordinal);
+
+        // Legacy persisted "Workspace Session" with an existing user turn gets a readable effective title
+        var legacy = new StudioSession
+        {
+            Title = "Workspace Session",
+            Messages = new List<ChatMessage>
+            {
+                new() { Role = "assistant", Content = "Welcome" },
+                new() { Role = "user", Content = "/goal Build the release pipeline checks" }
+            }
+        };
+        Assert.Equal("Build the release pipeline checks", StudioUiHelpers.GetEffectiveSessionTitle(legacy));
+    }
+
+    [Fact]
+    public void StudioSidebar_GroupsByProjectAndDay_CollapsesOlderGroups_And_ExpandsOnToggleOrSearch()
+    {
+        var (ctx, state, _, _) = CreateContext();
+        using var bunit = ctx;
+        string workspace = _tempRoot;
+
+        string otherProject = Path.Combine(Path.GetDirectoryName(workspace) ?? workspace, "OtherRepo_" + Guid.NewGuid().ToString("N")[..6]);
+        Directory.CreateDirectory(otherProject);
+        try
+        {
+            var activeToday = state.ActiveSession;
+            activeToday.Title = "Active Today Thread";
+            activeToday.UpdatedAt = DateTime.Now;
+
+            var activeYesterday = state.CreateNewSession("Workspace Session");
+            activeYesterday.WorkspaceRoot = workspace;
+            activeYesterday.UpdatedAt = DateTime.Now.AddDays(-1);
+            activeYesterday.Messages.Add(new ChatMessage { Role = "user", Content = "Investigate GPU cache warmup latency" });
+
+            var otherOlder = state.CreateNewSession("Other Repo Audit");
+            otherOlder.WorkspaceRoot = otherProject;
+            otherOlder.UpdatedAt = DateTime.Now.AddDays(-3);
+
+            // Switch active back to Today session so Yesterday & OtherRepo start collapsed
+            state.SwitchSession(activeToday.Id);
+
+            var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+            var projectHeaders = cut.FindAll("[data-testid='history-project-toggle']");
+            Assert.Equal(2, projectHeaders.Count);
+            Assert.Equal("true", projectHeaders[0].GetAttribute("aria-expanded"));
+            Assert.Equal("false", projectHeaders[1].GetAttribute("aria-expanded"));
+
+            // Active Today is visible; Yesterday & OtherRepo are collapsed by default
+            Assert.Contains("Active Today Thread", cut.Markup);
+            Assert.DoesNotContain("Investigate GPU cache warmup latency", cut.Markup);
+            Assert.DoesNotContain("Other Repo Audit", cut.Markup);
+
+            // Expanding Yesterday reveals the smart fallback title for the legacy "Workspace Session"
+            var dayHeaders = cut.FindAll("[data-testid='history-day-toggle']");
+            Assert.Equal(2, dayHeaders.Count);
+            Assert.Equal("true", dayHeaders[0].GetAttribute("aria-expanded"));
+            Assert.Equal("false", dayHeaders[1].GetAttribute("aria-expanded"));
+            dayHeaders[1].Click();
+            Assert.Contains("Investigate GPU cache warmup latency", cut.Markup);
+
+            // Collapse Yesterday again, then verify searching auto-expands collapsed project + day
+            cut.FindAll("[data-testid='history-day-toggle']")[1].Click();
+            Assert.DoesNotContain("Investigate GPU cache warmup latency", cut.Markup);
+
+            cut.Find("input.gs-session-search-input").Input("Other Repo");
+            Assert.Contains("Other Repo Audit", cut.Markup);
+        }
+        finally
+        {
+            try { Directory.Delete(otherProject, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StudioSidebar_BatchCleanup_SearchSelectProjectDayAllAndConfirmDelete_Works()
+    {
+        var (ctx, state, _, _) = CreateContext();
+        using var bunit = ctx;
+
+        var keep = state.ActiveSession;
+        keep.Title = "Production Hotfix";
+
+        var old1 = state.CreateNewSession("Scratch Test One");
+        var old2 = state.CreateNewSession("Scratch Test Two");
+        var old3 = state.CreateNewSession("Scratch Yesterday");
+        old3.UpdatedAt = DateTime.Now.AddDays(-1);
+        state.SwitchSession(keep.Id);
+
+        var cut = bunit.RenderComponent<GlacierStudioMain>();
+
+        // Enter selection mode and filter by "Scratch"
+        cut.Find("[data-testid='history-select-mode-btn']").Click();
+        Assert.NotNull(cut.Find("[data-testid='history-batch-bar']"));
+        cut.Find("input.gs-session-search-input").Input("Scratch");
+
+        // Select Today's matching group via day checkbox (2 chats), then Select All matching (3 chats)
+        var dayCheckboxes = cut.FindAll("[data-testid='history-day-checkbox']");
+        Assert.Equal(2, dayCheckboxes.Count);
+        dayCheckboxes[0].Change(true);
+        Assert.Contains("Delete (2)", cut.Find("[data-testid='history-batch-delete-btn']").TextContent);
+
+        cut.Find("[data-testid='history-select-all-btn']").Click();
+        Assert.Contains("Delete (3)", cut.Find("[data-testid='history-batch-delete-btn']").TextContent);
+
+        // 2-step confirmation: arm -> Confirm deletes ONLY the 3 filtered/selected chats, keeping "Production Hotfix"
+        cut.Find("[data-testid='history-batch-delete-btn']").Click();
+        cut.Find("[data-testid='history-batch-confirm-btn']").Click();
+
+        Assert.Single(state.Sessions);
+        Assert.Equal(keep.Id, state.ActiveSession.Id);
+        Assert.DoesNotContain(state.Sessions, s => s.Id == old1.Id || s.Id == old2.Id || s.Id == old3.Id);
     }
 }

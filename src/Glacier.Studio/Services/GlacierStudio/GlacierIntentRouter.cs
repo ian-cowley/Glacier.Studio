@@ -81,7 +81,8 @@ public static class GlacierIntentRouter
         "call_mcp_tool",
         "fetch_web_url",
         "search_web",
-        "search_past_sessions"
+        "search_past_sessions",
+        "write_memory"
     ];
 
     private static readonly string[] s_readOnlyTools =
@@ -596,7 +597,7 @@ public static class GlacierIntentRouter
         return archetype switch
         {
             DeveloperIntentArchetype.CodeModification => (
-                $@"### 🛠️ Super Agent Strategic Mission Plan
+                $@"### 🛠️ Glacier Coding Agent Strategic Mission Plan
 {telemetryHeader}
 - **Execution Roadmap**:
   1. **Phase 1: Target Inspection**: Inspect `{target}` using `read_file` or `search_workspace`.
@@ -607,7 +608,7 @@ public static class GlacierIntentRouter
             ),
 
             DeveloperIntentArchetype.CodeSearch => (
-                $@"### 🔍 Super Agent Strategic Mission Plan
+                $@"### 🔍 Glacier Coding Agent Strategic Mission Plan
 {telemetryHeader}
 - **Execution Roadmap**:
   1. **Phase 1: Symbol & Workspace Search**: Use `search_workspace` or `query_knowledge_graph` for `{target}`.
@@ -617,7 +618,7 @@ public static class GlacierIntentRouter
             ),
 
             DeveloperIntentArchetype.ArchitectureReview => (
-                $@"### 📋 Super Agent Strategic Mission Plan
+                $@"### 📋 Glacier Coding Agent Strategic Mission Plan
 {telemetryHeader}
 - **Execution Roadmap**:
   1. **Phase 1: Structure Discovery**: Inspect `{target}` directory and documentation.
@@ -627,7 +628,7 @@ public static class GlacierIntentRouter
             ),
 
             DeveloperIntentArchetype.WebResearchAndNews => (
-                $@"### 🌐 Super Agent Web Research & News Plan
+                $@"### 🌐 Glacier Studio Web Research & News Plan
 {telemetryHeader}
 - **Execution Roadmap**:
   1. **Phase 1: Live Web & News Retrieval**: Query live web, Google News, or documentation using `search_web` or read target URL using `fetch_web_url`.
@@ -637,7 +638,7 @@ public static class GlacierIntentRouter
             ),
 
             _ => (
-                $@"### 💡 Super Agent Execution Plan
+                $@"### 💡 Glacier Studio Execution Plan
 {telemetryHeader}
 - **Execution Mode**: Autonomous Decision — respond directly if no tools are needed, invoke `run_command` / workspace tools if live system or file data is needed, or state clearly if a request cannot be fulfilled.",
                 "Respond directly or invoke a tool if live system/workspace data is needed.",

@@ -273,7 +273,20 @@ public class DocumentPreviewModel
     public List<DocOutlineItem> Outline { get; set; } = new();
     public int WordCount { get; set; }
     public int EstimatedTokens { get; set; }
+    public bool IsTruncated { get; set; }
+    public bool IsBinary { get; set; }
     public DateTime LastModified { get; set; } = DateTime.Now;
+}
+
+public sealed class StudioToastNotification
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..10];
+    public string Title { get; set; } = "";
+    public string Message { get; set; } = "";
+    public bool IsError { get; set; }
+    public string? RoutineId { get; set; }
+    public string? SessionId { get; set; }
+    public DateTimeOffset CreatedUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public class DocOutlineItem

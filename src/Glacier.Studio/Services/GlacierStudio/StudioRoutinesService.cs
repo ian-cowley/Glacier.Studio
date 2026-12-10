@@ -15,7 +15,8 @@ public enum RoutineScheduleKind
 {
     OneShot = 0,
     Interval = 1,
-    Daily = 2
+    Daily = 2,
+    Weekly = 3
 }
 
 public sealed class RoutineDefinition
@@ -28,6 +29,7 @@ public sealed class RoutineDefinition
     public string ScheduleExpression { get; set; } = "";
     public long IntervalMs { get; set; }
     public string? DailyTime { get; set; }
+    public string? DaysOfWeek { get; set; }
     public bool IsEnabled { get; set; } = true;
     public bool IsRunning { get; set; }
     public bool SkipIfRunning { get; set; } = true;
@@ -49,6 +51,7 @@ public sealed class RoutineDefinition
         ScheduleExpression = ScheduleExpression,
         IntervalMs = IntervalMs,
         DailyTime = DailyTime,
+        DaysOfWeek = DaysOfWeek,
         IsEnabled = IsEnabled,
         IsRunning = IsRunning,
         SkipIfRunning = SkipIfRunning,
@@ -72,7 +75,18 @@ public readonly record struct ParsedRoutineSchedule(
     RoutineScheduleKind Kind,
     string Expression,
     TimeSpan Interval,
-    TimeOnly? DailyTime);
+    TimeOnly? DailyTime,
+    IReadOnlyList<DayOfWeek>? DaysOfWeek = null)
+{
+    public ParsedRoutineSchedule(
+        RoutineScheduleKind kind,
+        string expression,
+        TimeSpan interval,
+        TimeOnly? dailyTime)
+        : this(kind, expression, interval, dailyTime, null)
+    {
+    }
+}
 
 [JsonSourceGenerationOptions(
     WriteIndented = true,
@@ -212,6 +226,100 @@ public sealed class StudioRoutinesService
             return true;
         }
 
+        // 2b. Weekday / weekly wall-clock schedule:
+        // "weekdays <HH:mm> <instruction>", "weekdays@<HH:mm> <instruction>",
+        // "Mon,Wed,Fri <HH:mm> <instruction>", "Mon,Wed,Fri@<HH:mm> <instruction>"
+        if (trimmed.StartsWith("weekdays ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("weekdays@", StringComparison.OrdinalIgnoreCase))
+        {
+            string rest = trimmed[9..].TrimStart();
+            var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2)
+            {
+                error = "Usage: `/schedule weekdays <HH:mm> <command-or-prompt>` (e.g. `/schedule weekdays 09:00 /status`).";
+                return false;
+            }
+
+            if (!TryParseDailyTime(parts[0], out TimeOnly weeklyTime, out string timeErr))
+            {
+                error = timeErr;
+                return false;
+            }
+
+            instruction = parts[1].Trim();
+            IReadOnlyList<DayOfWeek> weekdayList =
+            [
+                DayOfWeek.Monday,
+                DayOfWeek.Tuesday,
+                DayOfWeek.Wednesday,
+                DayOfWeek.Thursday,
+                DayOfWeek.Friday
+            ];
+            schedule = new ParsedRoutineSchedule(
+                RoutineScheduleKind.Weekly,
+                $"weekdays {weeklyTime:HH:mm}",
+                TimeSpan.Zero,
+                weeklyTime,
+                weekdayList);
+            return true;
+        }
+
+        var headParts = trimmed.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (headParts.Length == 2)
+        {
+            string firstToken = headParts[0];
+            string afterFirst = headParts[1].TrimStart();
+            int atIdx = firstToken.IndexOf('@');
+            if (atIdx > 0)
+            {
+                string dayPart = firstToken[..atIdx];
+                string timePart = firstToken[(atIdx + 1)..];
+                if (TryParseDaysOfWeek(dayPart, out var daysAt))
+                {
+                    if (!TryParseDailyTime(timePart, out TimeOnly weeklyAtTime, out string timeErr))
+                    {
+                        error = timeErr;
+                        return false;
+                    }
+
+                    instruction = afterFirst.Trim();
+                    string normDays = FormatDaysCsv(daysAt);
+                    schedule = new ParsedRoutineSchedule(
+                        RoutineScheduleKind.Weekly,
+                        $"{normDays} {weeklyAtTime:HH:mm}",
+                        TimeSpan.Zero,
+                        weeklyAtTime,
+                        daysAt);
+                    return true;
+                }
+            }
+            else if (TryParseDaysOfWeek(firstToken, out var daysSpace))
+            {
+                var timeAndInst = afterFirst.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+                if (timeAndInst.Length < 2)
+                {
+                    error = "Usage: `/schedule Mon,Wed,Fri <HH:mm> <command-or-prompt>` (e.g. `/schedule Mon,Wed,Fri 09:30 /status`).";
+                    return false;
+                }
+
+                if (!TryParseDailyTime(timeAndInst[0], out TimeOnly weeklySpaceTime, out string timeErr))
+                {
+                    error = timeErr;
+                    return false;
+                }
+
+                instruction = timeAndInst[1].Trim();
+                string normDays = FormatDaysCsv(daysSpace);
+                schedule = new ParsedRoutineSchedule(
+                    RoutineScheduleKind.Weekly,
+                    $"{normDays} {weeklySpaceTime:HH:mm}",
+                    TimeSpan.Zero,
+                    weeklySpaceTime,
+                    daysSpace);
+                return true;
+            }
+        }
+
         // 3. One-shot delay: "<delay> <instruction>"
         var delayParts = trimmed.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         if (delayParts.Length == 2 &&
@@ -232,7 +340,7 @@ public sealed class StudioRoutinesService
             return true;
         }
 
-        error = "Invalid schedule format. Use `<delay> <cmd>`, `every <interval> <cmd>`, or `daily <HH:mm> <cmd>`.";
+        error = "Invalid schedule format. Use `<delay> <cmd>`, `every <interval> <cmd>`, `daily <HH:mm> <cmd>`, `weekdays <HH:mm> <cmd>`, or `Mon,Wed,Fri <HH:mm> <cmd>`.";
         return false;
     }
 
@@ -418,6 +526,39 @@ public sealed class StudioRoutinesService
                 TimeSpan offset = tz.GetUtcOffset(candidateUnspecified);
                 return new DateTimeOffset(candidateUnspecified, offset).ToUniversalTime();
 
+            case RoutineScheduleKind.Weekly:
+            {
+                TimeZoneInfo wTz = timeZone ?? TimeZoneInfo.Local;
+                TimeOnly wTargetTime = schedule.DailyTime ?? new TimeOnly(9, 0);
+                var targetDays = new HashSet<DayOfWeek>(
+                    schedule.DaysOfWeek is { Count: > 0 }
+                        ? schedule.DaysOfWeek
+                        : [DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday]);
+
+                DateTimeOffset wLocalNow = TimeZoneInfo.ConvertTime(referenceUtc, wTz);
+                DateOnly baseDate = DateOnly.FromDateTime(wLocalNow.DateTime);
+                TimeOnly localTimeNow = TimeOnly.FromDateTime(wLocalNow.DateTime);
+
+                for (int offsetDays = 0; offsetDays <= 7; offsetDays++)
+                {
+                    DateOnly candDate = baseDate.AddDays(offsetDays);
+                    if (!targetDays.Contains(candDate.DayOfWeek))
+                        continue;
+                    if (offsetDays == 0 && localTimeNow >= wTargetTime)
+                        continue;
+
+                    DateTime candUnspec = candDate.ToDateTime(wTargetTime, DateTimeKind.Unspecified);
+                    if (wTz.IsInvalidTime(candUnspec))
+                    {
+                        candUnspec = candUnspec.AddHours(1);
+                    }
+                    TimeSpan wOffset = wTz.GetUtcOffset(candUnspec);
+                    return new DateTimeOffset(candUnspec, wOffset).ToUniversalTime();
+                }
+
+                return referenceUtc.AddDays(7);
+            }
+
             default:
                 return referenceUtc.AddMinutes(5);
         }
@@ -442,9 +583,121 @@ public sealed class StudioRoutinesService
                 var spec = new ParsedRoutineSchedule(RoutineScheduleKind.Daily, $"daily {dailyTime:HH:mm}", TimeSpan.Zero, dailyTime);
                 return ComputeNextRunUtc(spec, referenceUtc, _timeZone);
 
+            case RoutineScheduleKind.Weekly:
+                if (!TryParseDailyTime(routine.DailyTime ?? "", out TimeOnly weeklyTime, out _) ||
+                    !TryParseDaysOfWeek(routine.DaysOfWeek ?? "", out var days))
+                {
+                    return referenceUtc.AddDays(1);
+                }
+                var weeklySpec = new ParsedRoutineSchedule(
+                    RoutineScheduleKind.Weekly,
+                    routine.ScheduleExpression,
+                    TimeSpan.Zero,
+                    weeklyTime,
+                    days);
+                return ComputeNextRunUtc(weeklySpec, referenceUtc, _timeZone);
+
             default:
                 return null;
         }
+    }
+
+    public static bool TryParseDaysOfWeek(string raw, out IReadOnlyList<DayOfWeek> days)
+    {
+        days = Array.Empty<DayOfWeek>();
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string trimmed = raw.Trim();
+        if (trimmed.Equals("weekdays", StringComparison.OrdinalIgnoreCase))
+        {
+            days = [DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday];
+            return true;
+        }
+        if (trimmed.Equals("weekends", StringComparison.OrdinalIgnoreCase))
+        {
+            days = [DayOfWeek.Saturday, DayOfWeek.Sunday];
+            return true;
+        }
+
+        string[] tokens = trimmed.Split(',', StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0)
+            return false;
+
+        var set = new HashSet<DayOfWeek>();
+        foreach (string token in tokens)
+        {
+            if (string.IsNullOrEmpty(token))
+                return false;
+
+            DayOfWeek? parsed = token.ToLowerInvariant() switch
+            {
+                "mon" or "monday" => DayOfWeek.Monday,
+                "tue" or "tues" or "tuesday" => DayOfWeek.Tuesday,
+                "wed" or "weds" or "wednesday" => DayOfWeek.Wednesday,
+                "thu" or "thur" or "thurs" or "thursday" => DayOfWeek.Thursday,
+                "fri" or "friday" => DayOfWeek.Friday,
+                "sat" or "saturday" => DayOfWeek.Saturday,
+                "sun" or "sunday" => DayOfWeek.Sunday,
+                _ => null
+            };
+
+            if (!parsed.HasValue)
+                return false;
+
+            set.Add(parsed.Value);
+        }
+
+        if (set.Count == 0)
+            return false;
+
+        DayOfWeek[] canonicalOrder =
+        [
+            DayOfWeek.Monday,
+            DayOfWeek.Tuesday,
+            DayOfWeek.Wednesday,
+            DayOfWeek.Thursday,
+            DayOfWeek.Friday,
+            DayOfWeek.Saturday,
+            DayOfWeek.Sunday
+        ];
+        days = canonicalOrder.Where(set.Contains).ToArray();
+        return true;
+    }
+
+    public static string FormatDaysCsv(IReadOnlyList<DayOfWeek> days)
+    {
+        if (days == null || days.Count == 0)
+            return "";
+
+        var ordered = new List<string>(days.Count);
+        DayOfWeek[] canonicalOrder =
+        [
+            DayOfWeek.Monday,
+            DayOfWeek.Tuesday,
+            DayOfWeek.Wednesday,
+            DayOfWeek.Thursday,
+            DayOfWeek.Friday,
+            DayOfWeek.Saturday,
+            DayOfWeek.Sunday
+        ];
+        var set = new HashSet<DayOfWeek>(days);
+        foreach (var d in canonicalOrder)
+        {
+            if (!set.Contains(d)) continue;
+            ordered.Add(d switch
+            {
+                DayOfWeek.Monday => "Mon",
+                DayOfWeek.Tuesday => "Tue",
+                DayOfWeek.Wednesday => "Wed",
+                DayOfWeek.Thursday => "Thu",
+                DayOfWeek.Friday => "Fri",
+                DayOfWeek.Saturday => "Sat",
+                DayOfWeek.Sunday => "Sun",
+                _ => d.ToString()[..3]
+            });
+        }
+        return string.Join(",", ordered);
     }
 
     public RoutineDefinition Add(
@@ -474,6 +727,7 @@ public sealed class StudioRoutinesService
                 ? Math.Max(1L, (long)Math.Round(schedule.Interval.TotalMilliseconds))
                 : 0L,
             DailyTime = schedule.DailyTime?.ToString("HH:mm", CultureInfo.InvariantCulture),
+            DaysOfWeek = schedule.DaysOfWeek is { Count: > 0 } ? FormatDaysCsv(schedule.DaysOfWeek) : null,
             IsEnabled = true,
             IsRunning = false,
             SkipIfRunning = skipIfRunning,
@@ -708,6 +962,19 @@ public sealed class StudioRoutinesService
                         r.NextRunUtc = null;
                         r.LastStatus = "Rejected";
                         r.LastError = rejectReason;
+                        repaired = true;
+                    }
+
+                    // Validate persisted weekly schedule metadata cleanly on load
+                    if (r.ScheduleKind == RoutineScheduleKind.Weekly &&
+                        (!TryParseDailyTime(r.DailyTime ?? "", out _, out _) ||
+                         !TryParseDaysOfWeek(r.DaysOfWeek ?? "", out _)))
+                    {
+                        r.IsEnabled = false;
+                        r.IsRunning = false;
+                        r.NextRunUtc = null;
+                        r.LastStatus = "Rejected";
+                        r.LastError = "Invalid weekly schedule metadata.";
                         repaired = true;
                     }
 

@@ -21,6 +21,7 @@ public sealed class StudioPreferencesPayload
     public bool RequireDestructiveApproval { get; set; } = true;
     public bool? EnableThinkingMode { get; set; }
     public bool? PreferTeamDispatchMode { get; set; }
+    public bool EnableNpuMemoryEmbeddings { get; set; } = false;
     public List<RemoteNodeProfile> RemoteNodes { get; set; } = new();
     public string? ActiveRemoteNodeId { get; set; }
     public StrixTeamConfig? StrixTeam { get; set; }
@@ -91,7 +92,7 @@ public sealed class McpClientInfo
     public string Name { get; set; } = "Glacier.Studio";
 
     [JsonPropertyName("version")]
-    public string Version { get; set; } = "1.2.1";
+    public string Version { get; set; } = "1.5.0";
 }
 
 public sealed class McpEmptyParams

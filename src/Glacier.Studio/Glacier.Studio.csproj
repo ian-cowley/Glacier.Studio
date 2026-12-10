@@ -9,10 +9,11 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Version>1.5.0</Version>
     <PackageReleaseNotes>v1.5.0: Added surgical edit_file tool, prefix-cache-stable static-first prompt ordering, 32K/24-msg local history compaction, read_file dedup/binary/PDF guards, SafeAgents secret boundary (.env/vaults), explicit Fast/Think enable_thinking toggle with unmatched &lt;/think&gt; fallback, same-turn duplicate tool call guard, Direct/Team streaming SSE dispatch with dynamic diverse-model PreferMember routing, and Glacier.Agent 1.9.0 / Glacier.Serve 1.9.9 alignment.</PackageReleaseNotes>
-    <ApplicationTitle>Glacier Agent Studio (Antigravity 2)</ApplicationTitle>
+    <ApplicationTitle>Glacier Studio</ApplicationTitle>
+    <ApplicationIcon>wwwroot\app.ico</ApplicationIcon>
     <Authors>Ian Cowley</Authors>
-    <Company>Glacier High-Performance Ecosystem</Company>
-    <Description>Pure C# .NET 10 autonomous desktop AI agent IDE and runtime cockpit built on Photino WebView, Glacier.Clavier System-1 routing, Glacier.Graph AST indexing, Glacier.DocTree zero-copy markdown, and Glacier.Inference / Glacier.Cluster / Glacier.Serve GPU cluster orchestration.</Description>
+    <Company>Glacier Software</Company>
+    <Description>Pure C# .NET 10 desktop AI engineering environment and runtime cockpit built on Photino WebView2, Glacier.Clavier System-1 routing, Glacier.Graph AST indexing, Glacier.DocTree zero-copy markdown, Glacier.MemEx episodic memory, and Glacier.Inference / Glacier.Cluster / Glacier.Serve GPU cluster orchestration.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Studio</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ian-cowley/Glacier.Studio.git</RepositoryUrl>

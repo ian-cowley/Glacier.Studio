@@ -163,9 +163,13 @@
                                 {
                                     string ep = configuredNodes[nIdx];
                                     <span class="gs-runtime-node-pill">
-                                        <span style="color:#60a5fa; font-weight:600;">S@(nIdx + 1)</span>
+                                        <span style="color: var(--accent-text); font-weight: 600;">S@(nIdx + 1)</span>
                                         <span>@ep</span>
-                                        <button type="button" class="gs-runtime-node-remove" @onclick="() => RuntimeLauncher.RemoveDistributedNode(ep)" title="Remove node">✕</button>
+                                        <button type="button" class="gs-runtime-node-remove" @onclick="() => RuntimeLauncher.RemoveDistributedNode(ep)" title="Remove node" aria-label="Remove node">
+                                            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                                                <path d="M4 4l8 8M12 4l-8 8" />
+                                            </svg>
+                                        </button>
                                     </span>
                                 }
                             </div>

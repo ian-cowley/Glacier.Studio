@@ -19,6 +19,7 @@ using Xunit;
 
 namespace Glacier.Studio.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class NpuRuntimeAndRagTests
 {
     private sealed class StubHttpMessageHandler : HttpMessageHandler

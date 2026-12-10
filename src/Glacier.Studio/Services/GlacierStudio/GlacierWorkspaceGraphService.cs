@@ -52,7 +52,7 @@ public sealed record SemanticWorkspaceHit(
     string Preview);
 
 /// <summary>
-/// Stage 4 Super Agent Central Knowledge Graph &amp; Semantic Workspace RAG Service.
+/// Glacier Studio Central Knowledge Graph &amp; Semantic Workspace RAG Service.
 /// Maintains an in-process zero-allocation Glacier.Graph.Storage.GraphStore of workspace projects,
 /// dependency topology, files, C# AST types, interfaces, and methods, paired with isolated
 /// NPU-backed OpenAiEmbeddingModel and FastHashEmbeddingModel vector indices.

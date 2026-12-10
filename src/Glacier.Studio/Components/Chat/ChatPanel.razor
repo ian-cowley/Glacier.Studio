@@ -16,7 +16,9 @@
                         @onclick="OnToggleSidebar"
                         title="Show Sidebar"
                         aria-label="Show Sidebar">
-                    ▸
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M6 3.5L10.5 8L6 12.5" />
+                    </svg>
                 </button>
             }
 
@@ -26,7 +28,11 @@
                         data-testid="workspace-folder-btn"
                         @onclick="ToggleOrPickWorkspaceAsync"
                         title="@ConsoleService.CurrentWorkingDirectory (click to switch project folder)">
-                    <span class="gs-workspace-folder-icon" aria-hidden="true">⌂</span>
+                    <span class="gs-workspace-folder-icon" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.4 1.5h5.1A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z" />
+                        </svg>
+                    </span>
                     <span class="text-truncate">@GetFolderLabel(StudioState.ActiveWorkspaceRoot)</span>
                     <span class="gs-workspace-caret" aria-hidden="true">▾</span>
                 </button>
@@ -38,7 +44,10 @@
             </div>
 
             <span class="gs-header-sep" aria-hidden="true">/</span>
-            <span class="gs-chat-header-title" title="@StudioState.ActiveSession.Title">@StudioState.ActiveSession.Title</span>
+            @{
+                string activeHeaderTitle = StudioUiHelpers.GetEffectiveSessionTitle(StudioState.ActiveSession);
+            }
+            <span class="gs-chat-header-title" title="@activeHeaderTitle">@activeHeaderTitle</span>
 
             @if (StudioState.IsExecutingTurn || StudioState.ExecutionStatus == AgentExecutionStatus.Error)
             {
@@ -69,7 +78,12 @@
                     aria-label="@(IsRightPanelVisible ? "Hide Inspector Panel" : "Show Inspector Panel")"
                     title="@(IsRightPanelVisible ? "Hide Inspector (Ctrl+B)" : "Open Inspector: Agents, Files, Output (Ctrl+B)")"
                     @onclick="OnToggleRightPanel">
-                <span class="gs-inspector-icon" aria-hidden="true">◫</span>
+                <span class="gs-inspector-icon" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+                        <path d="M10 2.5v11" />
+                    </svg>
+                </span>
                 <span class="gs-inspector-label">Inspector</span>
                 @if (!IsRightPanelVisible && HasInspectorActivity())
                 {
@@ -87,7 +101,11 @@
                             class="gs-search-clear-btn"
                             @onclick="CloseWorkspaceSwitcher"
                             aria-label="Close workspace switcher"
-                            title="Close">✕</button>
+                            title="Close">
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                            <path d="M4 4l8 8M12 4l-8 8" />
+                        </svg>
+                    </button>
                 </div>
 
                 @if (StudioState.Projects.Count > 1)
@@ -112,7 +130,11 @@
                                             @onclick:stopPropagation="true"
                                             @onclick="() => RemoveWorkspaceProject(proj)"
                                             aria-label="Remove workspace @projName"
-                                            title="Remove workspace">✕</button>
+                                            title="Remove workspace">
+                                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                                            <path d="M4 4l8 8M12 4l-8 8" />
+                                        </svg>
+                                    </button>
                                 }
                             </div>
                         }
