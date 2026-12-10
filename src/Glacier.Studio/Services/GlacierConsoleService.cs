@@ -14,6 +14,7 @@ public class GlacierConsoleService : IDisposable
 {
     public const int MaxCommandOutputChars = 512 * 1024;
     public const int MaxLogMessageChars = 16 * 1024;
+    public static readonly TimeSpan DefaultAgentCommandTimeout = TimeSpan.FromSeconds(120);
     private static readonly string[] DisallowedAgentShellConstructs =
     [
         "$(", "`", "Invoke-Expression", "Invoke-Command", "Start-Process", "&", "||", ";", "|", ">", "<", "\r", "\n", "\0"
@@ -268,7 +269,8 @@ public class GlacierConsoleService : IDisposable
     public async Task<(int ExitCode, string Output)> ExecuteCommandAsync(
         string command, 
         string source = "USER", 
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -361,6 +363,12 @@ public class GlacierConsoleService : IDisposable
             }
         }
 
+        TimeSpan? effectiveTimeout = timeout ?? (isAgentSource ? DefaultAgentCommandTimeout : null);
+        using var timeoutCts = effectiveTimeout.HasValue ? new CancellationTokenSource(effectiveTimeout.Value) : null;
+        using var linkedCts = timeoutCts != null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
         try
         {
             string currentCwd = CurrentWorkingDirectory;
@@ -419,14 +427,17 @@ public class GlacierConsoleService : IDisposable
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
-            using var registration = cancellationToken.Register(() =>
+            using var registration = linkedCts.Token.Register(() =>
             {
                 try
                 {
                     if (!process.HasExited)
                     {
                         process.Kill(entireProcessTree: true);
-                        AddLog("SYSTEM", $"Command cancelled by user: {command}", isError: true);
+                        bool isTimedOut = timeoutCts is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested;
+                        AddLog("SYSTEM", isTimedOut
+                            ? $"Command timed out after {(int)Math.Ceiling(effectiveTimeout!.Value.TotalSeconds)}s: {command}"
+                            : $"Command cancelled by user: {command}", isError: true);
                     }
                 }
                 catch (Exception ex)
@@ -435,11 +446,11 @@ public class GlacierConsoleService : IDisposable
                 }
             });
 
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
             try
             {
                 await Task.WhenAll(stdoutDone.Task, stderrDone.Task)
-                    .WaitAsync(TimeSpan.FromSeconds(2), cancellationToken)
+                    .WaitAsync(TimeSpan.FromSeconds(2), linkedCts.Token)
                     .ConfigureAwait(false);
             }
             catch (TimeoutException)
@@ -452,6 +463,21 @@ public class GlacierConsoleService : IDisposable
         }
         catch (OperationCanceledException)
         {
+            bool isTimedOut = timeoutCts is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested;
+            if (isTimedOut)
+            {
+                int timeoutSec = (int)Math.Ceiling(effectiveTimeout!.Value.TotalSeconds);
+                string timeoutNote = $"[Command timed out after {timeoutSec}s and its process tree was terminated. Check for deadlocks, hung tests, or interactive prompts; for dotnet test, use --blame-hang-timeout 15s.]";
+                AddLog("SYSTEM", timeoutNote, isError: true);
+                string partial;
+                lock (outputLock)
+                {
+                    partial = outputBuilder.ToString().TrimEnd();
+                }
+                string timedOutOutput = string.IsNullOrEmpty(partial) ? timeoutNote : $"{partial}\n{timeoutNote}";
+                return (-1, timedOutOutput);
+            }
+
             AddLog("SYSTEM", $"Command '{command}' execution aborted.", isError: true);
             return (-1, "Operation cancelled by user.");
         }

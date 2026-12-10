@@ -443,4 +443,20 @@ public class StudioHarnessHardeningTests : IDisposable
         Assert.Contains("team_dispatch", sys);
         Assert.Contains("upfront", sys);
     }
+
+    [Fact]
+    public async Task ConsoleService_AgentCommand_TimesOutAndKillsProcessTree()
+    {
+        using var console = new GlacierConsoleService(_tempDir);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var (exitCode, output) = await console.ExecuteCommandAsync(
+            "Start-Sleep -Seconds 15",
+            source: "AGENT",
+            timeout: TimeSpan.FromMilliseconds(500));
+        sw.Stop();
+
+        Assert.Equal(-1, exitCode);
+        Assert.Contains("timed out", output, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"Expected timeout cleanup under 8s, got {sw.Elapsed}");
+    }
 }
