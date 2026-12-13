@@ -88,7 +88,7 @@
                 <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Expand Reasoning (&lt;think&gt;) by Default</div>
                 <div style="font-size: 0.74rem; color: var(--text-muted);">Automatically show model thought blocks on completed turns.</div>
             </div>
-            <input type="checkbox" @bind="StudioState.ShowThinkingByDefault" style="width: 16px; height: 16px; cursor: pointer;" />
+            <input type="checkbox" aria-label="Expand Reasoning by Default" @bind="StudioState.ShowThinkingByDefault" style="width: 16px; height: 16px; cursor: pointer;" />
         </div>
     </div>
 
@@ -98,7 +98,7 @@
                 <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Auto-Expand Tool Call Cards</div>
                 <div style="font-size: 0.74rem; color: var(--text-muted);">Show arguments and tool outputs expanded inline without clicking.</div>
             </div>
-            <input type="checkbox" @bind="StudioState.AutoExpandToolCards" style="width: 16px; height: 16px; cursor: pointer;" />
+            <input type="checkbox" aria-label="Auto-Expand Tool Call Cards" @bind="StudioState.AutoExpandToolCards" style="width: 16px; height: 16px; cursor: pointer;" />
         </div>
     </div>
 

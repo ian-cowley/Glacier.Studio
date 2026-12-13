@@ -543,14 +543,14 @@ public class GlacierStudioUiComponentTests : IDisposable
     [InlineData(ModelServerProvider.RemoteGemini)]
     [InlineData(ModelServerProvider.RemoteOpenAI)]
     [InlineData(ModelServerProvider.LocalCustom)]
-    public void Settings_ProviderSelect_SupportsAllProviders(ModelServerProvider provider)
+    public async Task Settings_ProviderSelect_SupportsAllProviders(ModelServerProvider provider)
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenSettingsModal("models");
         var cut = bunit.RenderComponent<GlacierStudioMain>();
 
-        cut.Find("#gsProviderSelect").Change(provider.ToString());
+        await cut.InvokeAsync(() => cut.Find("#gsProviderSelect").Change(provider.ToString()));
         Assert.Equal(provider, state.Provider);
     }
 

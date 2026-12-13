@@ -14,7 +14,7 @@
 
     <div class="gs-runtime-model-bar" style="margin-bottom: 0;">
         <span class="gs-runtime-model-label">GGUF Weight</span>
-        <select class="gs-select" style="flex: 1; font-size: 0.74rem;" @bind="RuntimeLauncher.SelectedGgufPath">
+        <select class="gs-select" aria-label="GGUF Weight" style="flex: 1; font-size: 0.74rem;" @bind="RuntimeLauncher.SelectedGgufPath">
             @if (RuntimeLauncher.AvailableModels.Count == 0)
             {
                 <option value="">No .gguf models found in configured model directories</option>
@@ -35,8 +35,8 @@
 
         <div class="gs-runtime-param-grid">
             <div class="gs-runtime-param-field">
-                <label class="gs-runtime-param-label">Device (--device)</label>
-                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceDevice">
+                <label class="gs-runtime-param-label" for="gsInferDevice">Device (--device)</label>
+                <select id="gsInferDevice" class="gs-select" aria-label="Inference Device" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceDevice">
                     <option value="auto">auto (Fastest GPU)</option>
                     @foreach (var d in Devices.Where(d => !d.IsNpu))
                     {
@@ -46,8 +46,8 @@
                 </select>
             </div>
             <div class="gs-runtime-param-field">
-                <label class="gs-runtime-param-label">Engine (--engine)</label>
-                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceEngine">
+                <label class="gs-runtime-param-label" for="gsInferEngine">Engine (--engine)</label>
+                <select id="gsInferEngine" class="gs-select" aria-label="Inference Engine" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceEngine">
                     <option value="baremetal">baremetal (CUDA SASS)</option>
                     <option value="cuda">cuda (Driver PTX)</option>
                     <option value="vulkan">vulkan (SPIR-V)</option>
@@ -56,12 +56,12 @@
                 </select>
             </div>
             <div class="gs-runtime-param-field">
-                <label class="gs-runtime-param-label">HTTP Port (--port)</label>
-                <input type="number" class="gs-input" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferencePort" />
+                <label class="gs-runtime-param-label" for="gsInferPort">HTTP Port (--port)</label>
+                <input id="gsInferPort" type="number" class="gs-input" aria-label="Inference HTTP Port" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferencePort" />
             </div>
             <div class="gs-runtime-param-field">
-                <label class="gs-runtime-param-label">Context (--ctx)</label>
-                <select class="gs-select" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceContextSize">
+                <label class="gs-runtime-param-label" for="gsInferCtx">Context (--ctx)</label>
+                <select id="gsInferCtx" class="gs-select" aria-label="Inference Context Size" style="font-size: 0.72rem; padding: 4px 6px;" @bind="RuntimeLauncher.InferenceContextSize">
                     <option value="2048">2048 tokens</option>
                     <option value="4096">4096 tokens</option>
                     <option value="8192">8192 tokens</option>
@@ -80,6 +80,7 @@
             {
                 <input type="text"
                        class="gs-input"
+                       aria-label="Sleep checkpoint path"
                        style="flex: 1; min-width: 180px; font-size: 0.72rem; padding: 4px 6px;"
                        @bind="RuntimeLauncher.InferenceSleepCheckpointPath"
                        placeholder="Optional --sleep-checkpoint (.gmoe)" />
@@ -122,9 +123,11 @@
         </div>
 
         <div class="gs-form-group">
-            <label class="gs-form-label">CUSTOM NPU SIDECAR URL OVERRIDE</label>
-            <input type="text"
+            <label class="gs-form-label" for="gsCustomNpuUrl">CUSTOM NPU SIDECAR URL OVERRIDE</label>
+            <input id="gsCustomNpuUrl"
+                   type="text"
                    class="gs-input"
+                   aria-label="Custom NPU Sidecar URL Override"
                    @bind="RuntimeLauncher.NpuSidecarCustomEndpointUrl"
                    placeholder="Optional NPU URL (e.g. http://127.0.0.1:52625)" />
         </div>

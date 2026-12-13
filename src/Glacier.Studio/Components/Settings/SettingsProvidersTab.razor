@@ -69,20 +69,20 @@
 
     <div class="gs-modal-form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr; margin-bottom: 0;">
         <div class="gs-form-group">
-            <label class="gs-form-label">TEMPERATURE</label>
-            <input type="number" step="0.05" min="0" max="2" class="gs-input" @bind="StudioState.Temperature" />
+            <label class="gs-form-label" for="gsTemperatureInput">TEMPERATURE</label>
+            <input id="gsTemperatureInput" type="number" step="0.05" min="0" max="2" class="gs-input" aria-label="Temperature" @bind="StudioState.Temperature" />
         </div>
         <div class="gs-form-group">
-            <label class="gs-form-label">REPEAT PENALTY</label>
-            <input type="number" step="0.05" min="1" max="2" class="gs-input" @bind="StudioState.RepetitionPenalty" />
+            <label class="gs-form-label" for="gsRepetitionPenaltyInput">REPEAT PENALTY</label>
+            <input id="gsRepetitionPenaltyInput" type="number" step="0.05" min="1" max="2" class="gs-input" aria-label="Repeat Penalty" @bind="StudioState.RepetitionPenalty" />
         </div>
         <div class="gs-form-group">
-            <label class="gs-form-label">MAX TOKENS</label>
-            <input type="number" step="256" min="256" max="65536" class="gs-input" @bind="StudioState.MaxTokens" />
+            <label class="gs-form-label" for="gsMaxTokensInput">MAX TOKENS</label>
+            <input id="gsMaxTokensInput" type="number" step="256" min="256" max="65536" class="gs-input" aria-label="Max Tokens" @bind="StudioState.MaxTokens" />
         </div>
         <div class="gs-form-group">
-            <label class="gs-form-label">MAX AGENT STEPS</label>
-            <input type="number" min="1" max="100" class="gs-input" @bind="StudioState.MaxAgentTurns" />
+            <label class="gs-form-label" for="gsMaxAgentTurnsInput">MAX AGENT STEPS</label>
+            <input id="gsMaxAgentTurnsInput" type="number" min="1" max="100" class="gs-input" aria-label="Max Agent Steps" @bind="StudioState.MaxAgentTurns" />
         </div>
     </div>
 
@@ -92,7 +92,7 @@
                 <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Autonomous Tool Execution</div>
                 <div style="font-size: 0.74rem; color: var(--text-muted);">Automatically invoke workspace, graph, and terminal tools during multi-step tasks.</div>
             </div>
-            <input type="checkbox" @bind="StudioState.IsAgentMode" style="width: 16px; height: 16px; cursor: pointer;" />
+            <input type="checkbox" aria-label="Autonomous Tool Execution" @bind="StudioState.IsAgentMode" style="width: 16px; height: 16px; cursor: pointer;" />
         </div>
     </div>
 
@@ -102,7 +102,7 @@
                 <div style="font-weight: 600; font-size: 0.82rem; color: var(--text-primary);">Require Approval for Mutating Tools</div>
                 <div style="font-size: 0.74rem; color: var(--text-muted);">Prompt inline before executing write_file, delete_file, or run_command.</div>
             </div>
-            <input type="checkbox" @bind="StudioState.RequireDestructiveApproval" style="width: 16px; height: 16px; cursor: pointer;" />
+            <input type="checkbox" aria-label="Require Approval for Mutating Tools" @bind="StudioState.RequireDestructiveApproval" style="width: 16px; height: 16px; cursor: pointer;" />
         </div>
     </div>
 </div>
