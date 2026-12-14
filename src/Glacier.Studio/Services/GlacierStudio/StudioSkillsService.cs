@@ -75,8 +75,12 @@ public sealed partial class StudioSkillsService
         "write_file",
         "edit_file",
         "delete_file",
-        "run_command"
+        "run_command",
+        "write_memory"
     };
+
+    internal static bool IsMutatingTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && MutatingTools.Contains(toolName.Trim());
 
     private static readonly Regex SkillNameRegex = ValidSkillNameRegex();
 
@@ -86,7 +90,7 @@ public sealed partial class StudioSkillsService
     private List<StudioSkillDescriptor> _skills = new();
     private HashSet<string> _disabledSkills = new(StringComparer.OrdinalIgnoreCase);
 
-    public StudioSkillsService(string? workspaceRoot = null, string? userHomeDirectory = null)
+    public StudioSkillsService(string? workspaceRoot = null, string? userHomeDirectory = null, bool autoLoad = true)
     {
         _userHomeDir = !string.IsNullOrWhiteSpace(userHomeDirectory)
             ? Path.GetFullPath(userHomeDirectory)
@@ -96,7 +100,10 @@ public sealed partial class StudioSkillsService
             ? Path.GetFullPath(workspaceRoot)
             : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
 
-        Reload(_workspaceRoot);
+        if (autoLoad)
+        {
+            Reload(_workspaceRoot);
+        }
     }
 
     public string GlobalSkillsRoot => Path.Combine(_userHomeDir, ".glacier", "skills");
@@ -549,14 +556,24 @@ public sealed partial class StudioSkillsService
         StudioSkillDescriptor? activeSkill,
         bool promptExplicitlyRequestsMutation)
     {
-        if (activeSkill == null)
-            return routerAllowedTools;
+        IEnumerable<string> seq = routerAllowedTools
+            .Where(static t => !string.IsNullOrWhiteSpace(t))
+            .Select(static t => t.Trim());
 
-        IEnumerable<string> seq = routerAllowedTools;
+        if (activeSkill == null)
+            return seq.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
         if (activeSkill.AllowedTools.Count > 0)
         {
-            var skillSet = new HashSet<string>(activeSkill.AllowedTools, StringComparer.OrdinalIgnoreCase);
-            seq = seq.Where(t => skillSet.Contains(t) || string.Equals(t, "load_skill", StringComparison.OrdinalIgnoreCase) || string.Equals(t, "read_skill_resource", StringComparison.OrdinalIgnoreCase));
+            var skillSet = new HashSet<string>(
+                activeSkill.AllowedTools
+                    .Where(static t => !string.IsNullOrWhiteSpace(t))
+                    .Select(static t => t.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+            seq = seq.Where(t =>
+                skillSet.Contains(t) ||
+                string.Equals(t, "load_skill", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t, "read_skill_resource", StringComparison.OrdinalIgnoreCase));
         }
 
         if (activeSkill.ReadOnly && !promptExplicitlyRequestsMutation)

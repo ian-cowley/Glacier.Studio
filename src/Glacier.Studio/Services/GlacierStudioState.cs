@@ -289,7 +289,7 @@ public class GlacierStudioState : IDisposable
         get => _maxAgentTurns;
         set
         {
-            int clamped = Math.Clamp(value, 1, 100);
+            int clamped = Math.Clamp(value, 1, 250);
             if (_maxAgentTurns == clamped) return;
             _maxAgentTurns = clamped;
             SavePreferencesToDisk();
@@ -310,6 +310,8 @@ public class GlacierStudioState : IDisposable
     }
 
     public string SessionSearchQuery { get; set; } = "";
+    public bool HeadlessNonInteractive { get; set; }
+    public bool EnforceReadOnlyMode { get; set; }
 
     public IEnumerable<StudioSession> FilteredSessions
     {
@@ -376,13 +378,13 @@ public class GlacierStudioState : IDisposable
     }
 
     public float Temperature { get; set; } = 0.2f;
-    public float RepetitionPenalty { get; set; } = 1.15f;
+    public float RepetitionPenalty { get; set; } = 1.0f;
     public int MaxTokens
     {
         get => _maxTokens;
         set
         {
-            int clamped = Math.Clamp(value, 256, 65536);
+            int clamped = Math.Clamp(value, 1, 131072);
             if (_maxTokens == clamped) return;
             _maxTokens = clamped;
             SavePreferencesToDisk();
@@ -390,6 +392,19 @@ public class GlacierStudioState : IDisposable
         }
     }
     public bool IsAgentMode { get; set; } = true;
+    public string? CustomSystemPrompt { get; set; }
+    public bool SuppressDefaultSystemPrompt { get; set; }
+    public string? ReasoningEffort { get; set; }
+    public bool? EnableThinkingOverride { get; set; }
+    public bool BypassIntentRouter { get; set; }
+    public bool PersistSessions { get; set; } = true;
+    public bool StreamResponses { get; set; } = true;
+    public bool DisableLocalFallback { get; set; }
+    public bool UseExplicitEndpointOnly { get; set; }
+    public bool EnableMemory { get; set; } = true;
+    public bool EnableSkills { get; set; } = true;
+    public bool EnableRoutines { get; set; } = true;
+    public bool EnableDocPreview { get; set; } = true;
 
     // Agent status & cancellation / streaming health
     public AgentExecutionStatus ExecutionStatus { get; set; } = AgentExecutionStatus.Idle;
@@ -635,7 +650,12 @@ public class GlacierStudioState : IDisposable
 
     // Live Strix Team State
     private readonly List<LiveTeamTaskStatus> _liveDispatchTasks = new();
-    public StrixTeamStatus? TeamStatus { get; private set; }
+    public StrixTeamStatus? TeamStatus { get; internal set; }
+    public StrixTeamStatus? StrixTeamStatus
+    {
+        get => TeamStatus;
+        internal set => TeamStatus = value;
+    }
     public bool IsProbingTeam { get; private set; }
     public bool IsTeamDispatchActive { get; private set; }
     public bool IsSynthesisRunning { get; private set; }
@@ -759,8 +779,15 @@ public class GlacierStudioState : IDisposable
         StudioMemoryService? memoryService = null,
         StudioSkillsService? skillsService = null,
         StudioRoutinesService? routinesService = null,
-        StudioDiffService? diffService = null)
+        StudioDiffService? diffService = null,
+        StudioStateOptions? options = null)
     {
+        StudioStateOptions opts = options ?? new StudioStateOptions();
+        EnableMemory = opts.EnableMemory;
+        EnableSkills = opts.EnableSkills;
+        EnableRoutines = opts.EnableRoutines;
+        EnableDocPreview = opts.EnableDocPreview;
+
         _strixHttpClient = strixHttpClient;
         _workspaceRoot = workspaceRoot ?? GlacierWorkspaceResolver.ResolveWorkspaceRoot();
         ActiveWorkspaceRoot = _workspaceRoot;
@@ -782,27 +809,70 @@ public class GlacierStudioState : IDisposable
             _sessionApiKeys[ModelServerProvider.RemoteOpenAI] = openAiEnv;
         }
 
-        // Initialize with default session
-        var defaultSession = new StudioSession
+        if (!string.IsNullOrWhiteSpace(opts.LoadSingleSessionId))
         {
-            Title = "Workspace Session",
-            ModelSnapshot = GetModelDisplayName(),
-            WorkspaceRoot = ActiveWorkspaceRoot
-        };
+            string requestedId = opts.LoadSingleSessionId.Trim();
+            if (!IsValidSessionId(requestedId))
+            {
+                throw new ArgumentException($"Invalid session id '{opts.LoadSingleSessionId}'. Allowed: 1-64 chars [a-zA-Z0-9_-].", nameof(options));
+            }
 
-        defaultSession.Messages.Add(new ChatMessage
+            StudioSession? loadedSession = TryLoadSingleSessionFromDisk(requestedId);
+            if (loadedSession == null)
+            {
+                loadedSession = new StudioSession
+                {
+                    Id = requestedId,
+                    Title = "Workspace Session",
+                    ModelSnapshot = GetModelDisplayName(),
+                    WorkspaceRoot = ActiveWorkspaceRoot
+                };
+                if (opts.IncludeWelcomeMessage)
+                {
+                    loadedSession.Messages.Add(CreateWelcomeMessage());
+                }
+            }
+            else
+            {
+                loadedSession.Id = requestedId;
+                if (string.IsNullOrWhiteSpace(loadedSession.WorkspaceRoot))
+                {
+                    loadedSession.WorkspaceRoot = ActiveWorkspaceRoot;
+                }
+            }
+
+            _sessions.Add(loadedSession);
+            _activeSessionId = loadedSession.Id;
+        }
+        else
         {
-            Role = "assistant",
-            Content = "### Glacier Studio\n\nPure C# .NET 10 autonomous engineering IDE powered by **Glacier Software**.\n\n- **Decision Engine (`Glacier.Clavier`)**: Sub-millisecond intent routing, `SKILL.md` gating (`/learn`), and `Think`/`Fast` turn supervision.\n- **Files & Diffs (`Glacier.DocTree`)**: Filterable workspace tree, inline **Raw** editing, and unified diffs (session baselines + `git diff HEAD`).\n- **Memory & Routines (`Glacier.MemEx`)**: Cross-session trace recall, curated `MEMORY.md` / `USER.md` (`/memory`), and persistent schedules (`/routines`).\n- **Graph, Output & Strix Team**: Live C# AST (`Glacier.Graph`), PowerShell **Output** console, and multi-node GPU/NPU orchestration (`Agents` / `Ctrl+B`, `Ctrl+K` palette, `Ctrl+Shift+H` Compact HUD)."
-        });
+            // Initialize with default session
+            var defaultSession = new StudioSession
+            {
+                Title = "Workspace Session",
+                ModelSnapshot = GetModelDisplayName(),
+                WorkspaceRoot = ActiveWorkspaceRoot
+            };
 
-        _sessions.Add(defaultSession);
-        _activeSessionId = defaultSession.Id;
+            if (opts.IncludeWelcomeMessage)
+            {
+                defaultSession.Messages.Add(CreateWelcomeMessage());
+            }
 
-        // Load existing persisted sessions & studio preferences from disk
-        LoadSessionsFromDisk();
-        LoadPreferencesFromDisk();
-        defaultSession.WorkspaceRoot = ActiveWorkspaceRoot;
+            _sessions.Add(defaultSession);
+            _activeSessionId = defaultSession.Id;
+
+            if (opts.LoadPersistedSessions)
+            {
+                LoadSessionsFromDisk();
+            }
+        }
+
+        if (opts.LoadPreferences)
+        {
+            LoadPreferencesFromDisk();
+        }
+        ActiveSession.WorkspaceRoot = ActiveWorkspaceRoot;
 
         if (memoryService != null)
         {
@@ -812,22 +882,49 @@ public class GlacierStudioState : IDisposable
         }
         else
         {
-            _memoryService = new StudioMemoryService(ActiveWorkspaceRoot);
+            _memoryService = new StudioMemoryService(ActiveWorkspaceRoot, loadFromDisk: opts.EnableMemory);
             _ownsMemoryService = true;
         }
 
         if (skillsService != null)
         {
             _skillsService = skillsService;
-            _skillsService.Reload(ActiveWorkspaceRoot);
+            if (opts.EnableSkills)
+            {
+                _skillsService.Reload(ActiveWorkspaceRoot);
+            }
         }
         else
         {
-            _skillsService = new StudioSkillsService(ActiveWorkspaceRoot);
+            _skillsService = new StudioSkillsService(ActiveWorkspaceRoot, autoLoad: opts.EnableSkills);
         }
 
-        _routinesService = routinesService ?? new StudioRoutinesService();
+        _routinesService = routinesService ?? new StudioRoutinesService(loadFromDisk: opts.EnableRoutines);
         _diffService = diffService ?? new StudioDiffService();
+    }
+
+    private static ChatMessage CreateWelcomeMessage() => new()
+    {
+        Role = "assistant",
+        Content = "### Glacier Studio\n\nPure C# .NET 10 autonomous engineering IDE powered by **Glacier Software**.\n\n- **Decision Engine (`Glacier.Clavier`)**: Sub-millisecond intent routing, `SKILL.md` gating (`/learn`), and `Think`/`Fast` turn supervision.\n- **Files & Diffs (`Glacier.DocTree`)**: Filterable workspace tree, inline **Raw** editing, and unified diffs (session baselines + `git diff HEAD`).\n- **Memory & Routines (`Glacier.MemEx`)**: Cross-session trace recall, curated `MEMORY.md` / `USER.md` (`/memory`), and persistent schedules (`/routines`).\n- **Graph, Output & Strix Team**: Live C# AST (`Glacier.Graph`), PowerShell **Output** console, and multi-node GPU/NPU orchestration (`Agents` / `Ctrl+B`, `Ctrl+K` palette, `Ctrl+Shift+H` Compact HUD)."
+    };
+
+    private StudioSession? TryLoadSingleSessionFromDisk(string sessionId)
+    {
+        try
+        {
+            string filePath = Path.Combine(_sessionsDir, $"{sessionId}.json");
+            if (!File.Exists(filePath))
+                return null;
+
+            string json = File.ReadAllText(filePath, Encoding.UTF8);
+            return JsonSerializer.Deserialize(json, StudioJsonContext.Default.StudioSession);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[GlacierStudioState] Failed to load session '{sessionId}': {ex.Message}");
+            return null;
+        }
     }
 
     public void ConfigureStrixHttpClient(HttpClient httpClient)
@@ -1329,6 +1426,7 @@ public class GlacierStudioState : IDisposable
                 IsDestructive = toolName.Equals("delete_file", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("run_command", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("write_file", StringComparison.OrdinalIgnoreCase)
+                    || toolName.Equals("edit_file", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("save_skill", StringComparison.OrdinalIgnoreCase)
                     || toolName.Equals("write_memory", StringComparison.OrdinalIgnoreCase)
             };
@@ -1395,8 +1493,8 @@ public class GlacierStudioState : IDisposable
             _fontSizePx = payload.FontSizePx == 0 ? 14 : Math.Clamp(payload.FontSizePx, 11, 22);
             _showThinkingByDefault = payload.ShowThinkingByDefault;
             _autoExpandToolCards = payload.AutoExpandToolCards;
-            _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 50 : Math.Clamp(payload.MaxAgentTurns, 1, 100);
-            _maxTokens = payload.MaxTokens <= 0 ? 16384 : Math.Clamp(payload.MaxTokens, 256, 65536);
+            _maxAgentTurns = payload.MaxAgentTurns <= 0 ? 50 : Math.Clamp(payload.MaxAgentTurns, 1, 250);
+            _maxTokens = payload.MaxTokens <= 0 ? 16384 : Math.Clamp(payload.MaxTokens, 1, 131072);
             _requireDestructiveApproval = payload.RequireDestructiveApproval;
             _enableThinkingMode = payload.EnableThinkingMode ?? true;
             _preferTeamDispatchMode = payload.PreferTeamDispatchMode ?? false;
@@ -1453,6 +1551,7 @@ public class GlacierStudioState : IDisposable
 
     private void SavePreferencesToDisk()
     {
+        if (HeadlessNonInteractive) return;
         try
         {
             StudioPreferencesPayload payload;
@@ -1549,6 +1648,7 @@ public class GlacierStudioState : IDisposable
 
     public void SaveSessionToDisk(StudioSession session)
     {
+        if (!PersistSessions) return;
         try
         {
             if (!IsValidSessionId(session.Id)) return;
@@ -1564,6 +1664,7 @@ public class GlacierStudioState : IDisposable
 
     public async Task SaveSessionToDiskAsync(StudioSession session, CancellationToken ct = default)
     {
+        if (!PersistSessions) return;
         try
         {
             if (!IsValidSessionId(session.Id)) return;
@@ -1766,6 +1867,112 @@ public class GlacierStudioState : IDisposable
         var session = ActiveSession;
         session.UpdatedAt = DateTime.Now;
         await SaveSessionToDiskAsync(session, ct).ConfigureAwait(false);
+    }
+
+    public StudioSession ForkSessionAtMessage(string sourceSessionId, string messageId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceSessionId))
+            throw new ArgumentException("Source session ID cannot be null or whitespace.", nameof(sourceSessionId));
+        if (string.IsNullOrWhiteSpace(messageId))
+            throw new ArgumentException("Message ID cannot be null or whitespace.", nameof(messageId));
+
+        StudioSession forked;
+        lock (_stateLock)
+        {
+            var source = _sessions.FirstOrDefault(s => string.Equals(s.Id, sourceSessionId, StringComparison.Ordinal));
+            if (source == null)
+                throw new ArgumentException($"Session '{sourceSessionId}' was not found.", nameof(sourceSessionId));
+
+            int matchIndex = source.Messages.FindIndex(m => string.Equals(m.Id, messageId, StringComparison.Ordinal));
+            if (matchIndex < 0)
+                throw new ArgumentException($"Message '{messageId}' was not found in session '{sourceSessionId}'.", nameof(messageId));
+
+            string sourceTitle = string.IsNullOrWhiteSpace(source.Title) ? "New Conversation" : source.Title;
+            string forkTitle = sourceTitle.EndsWith(" (Fork)", StringComparison.OrdinalIgnoreCase)
+                ? sourceTitle
+                : $"{sourceTitle} (Fork)";
+
+            var clonedMessages = new List<ChatMessage>(matchIndex + 1);
+            int clonedTokens = 0;
+            for (int i = 0; i <= matchIndex; i++)
+            {
+                var srcMsg = source.Messages[i];
+                var clonedToolCalls = new List<AgentToolCallRecord>(srcMsg.ToolCalls?.Count ?? 0);
+                if (srcMsg.ToolCalls != null)
+                {
+                    foreach (var tc in srcMsg.ToolCalls)
+                    {
+                        clonedToolCalls.Add(new AgentToolCallRecord
+                        {
+                            Id = tc.Id,
+                            ToolName = tc.ToolName,
+                            ArgumentsJson = tc.ArgumentsJson,
+                            ResultOutput = tc.ResultOutput,
+                            IsSuccess = tc.IsSuccess,
+                            IsPending = tc.IsPending,
+                            Duration = tc.Duration,
+                            IsExpanded = tc.IsExpanded
+                        });
+                    }
+                }
+
+                clonedMessages.Add(new ChatMessage
+                {
+                    Id = srcMsg.Id,
+                    Role = srcMsg.Role,
+                    Content = srcMsg.Content,
+                    ThinkingContent = srcMsg.ThinkingContent,
+                    Timestamp = srcMsg.Timestamp,
+                    ToolCalls = clonedToolCalls,
+                    ToolCallId = srcMsg.ToolCallId,
+                    ToolName = srcMsg.ToolName,
+                    IsError = srcMsg.IsError,
+                    IsCancelled = srcMsg.IsCancelled,
+                    ModelUsed = srcMsg.ModelUsed,
+                    PromptTokens = srcMsg.PromptTokens,
+                    CompletionTokens = srcMsg.CompletionTokens,
+                    CachedTokens = srcMsg.CachedTokens,
+                    FinishReason = srcMsg.FinishReason,
+                    StrixMember = srcMsg.StrixMember,
+                    PromptMs = srcMsg.PromptMs,
+                    DecodeMs = srcMsg.DecodeMs,
+                    ApiTokensPerSecond = srcMsg.ApiTokensPerSecond,
+                    ExecutionPlan = srcMsg.ExecutionPlan,
+                    IsPlanExpanded = srcMsg.IsPlanExpanded,
+                    DurationSeconds = srcMsg.DurationSeconds,
+                    TokensPerSecond = srcMsg.TokensPerSecond
+                });
+                clonedTokens += srcMsg.PromptTokens + srcMsg.CompletionTokens;
+            }
+
+            var now = DateTime.Now;
+            forked = new StudioSession
+            {
+                Title = forkTitle,
+                CreatedAt = now,
+                UpdatedAt = now,
+                ParentSessionId = source.Id,
+                ForkedFromMessageId = messageId,
+                WorkspaceRoot = source.WorkspaceRoot,
+                ModelSnapshot = source.ModelSnapshot,
+                Messages = clonedMessages,
+                TotalTokensUsed = clonedTokens
+            };
+
+            while (_sessions.Any(s => string.Equals(s.Id, forked.Id, StringComparison.Ordinal)))
+            {
+                forked.Id = Guid.NewGuid().ToString("N")[..8];
+            }
+
+            _sessions.Insert(0, forked);
+            _activeSessionId = forked.Id;
+        }
+
+        ActiveContextTokens = 0;
+        _diffService.ClearSessionBaselines();
+        SaveSessionToDisk(forked);
+        NotifyStateChanged();
+        return forked;
     }
 
     public StudioSession CreateNewSession(string title = "New Conversation")

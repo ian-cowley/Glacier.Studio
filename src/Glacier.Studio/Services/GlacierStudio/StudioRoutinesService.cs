@@ -122,13 +122,16 @@ public sealed class StudioRoutinesService
 
     public string StoragePath => _storagePath;
 
-    public StudioRoutinesService(string? storageFilePath = null, TimeZoneInfo? timeZone = null)
+    public StudioRoutinesService(string? storageFilePath = null, TimeZoneInfo? timeZone = null, bool loadFromDisk = true)
     {
         _storagePath = string.IsNullOrWhiteSpace(storageFilePath)
             ? ResolveDefaultRoutinesPath()
             : Path.GetFullPath(storageFilePath);
         _timeZone = timeZone ?? TimeZoneInfo.Local;
-        LoadFromDisk();
+        if (loadFromDisk)
+        {
+            LoadFromDisk();
+        }
     }
 
     public static string ResolveDefaultRoutinesPath()

@@ -159,7 +159,8 @@ public sealed partial class StudioMemoryService : IDisposable
     public StudioMemoryService(
         string? workspaceRoot = null,
         string? userHomeDirectory = null,
-        bool enableNpuEmbeddings = false)
+        bool enableNpuEmbeddings = false,
+        bool loadFromDisk = true)
     {
         _userHomeDir = !string.IsNullOrWhiteSpace(userHomeDirectory)
             ? Path.GetFullPath(userHomeDirectory)
@@ -171,7 +172,10 @@ public sealed partial class StudioMemoryService : IDisposable
         _workspaceMemoryPath = Path.Combine(_workspaceRoot, ".glacier", "studio", "MEMORY.md");
         _engine = CreateEngine(_enableNpuEmbeddings);
 
-        LoadFromDiskLocked();
+        if (loadFromDisk)
+        {
+            LoadFromDiskLocked();
+        }
     }
 
     public string WorkspaceRoot

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,8 +16,21 @@ public class Program
     private static int _servicesDisposed;
 
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+        if (StudioHeadlessRunner.IsHeadlessInvocation(args))
+        {
+            try
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+            }
+            catch
+            {
+                // Ignore if stdout cannot change encoding
+            }
+            return StudioHeadlessRunner.RunAsync(args).GetAwaiter().GetResult();
+        }
+
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         IServiceProvider? rootServices = null;
 
@@ -71,15 +85,15 @@ public class Program
             // 2. Build Photino Blazor Native Desktop App
             var appBuilder = PhotinoBlazorAppBuilder.CreateDefault(args);
 
-            // Core HTTP Services (configured for long-running SSE streams)
+            // Core HTTP Services (configured for long-running SSE streams & LAN proxy bypass)
             appBuilder.Services.AddHttpClient("GlacierAgent", client =>
             {
                 client.Timeout = TimeSpan.FromMinutes(10);
-            });
+            }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
             appBuilder.Services.AddHttpClient("StrixTeam", client =>
             {
                 client.Timeout = TimeSpan.FromMinutes(5);
-            });
+            }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
 
             // Glacier Studio Production Services
             appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
@@ -101,6 +115,7 @@ public class Program
             appBuilder.Services.AddSingleton<GlacierDocTreePreviewService>();
             appBuilder.Services.AddSingleton<GlacierWorkspaceGraphService>();
             appBuilder.Services.AddSingleton<GlacierRuntimeLauncherService>();
+            appBuilder.Services.AddSingleton<StudioFileToolExecutor>();
             appBuilder.Services.AddSingleton<GlacierAgentEngine>(sp =>
                 new GlacierAgentEngine(
                     sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierAgent"),
@@ -109,7 +124,8 @@ public class Program
                     sp.GetRequiredService<GlacierDocTreePreviewService>(),
                     sp.GetRequiredService<GlacierMcpManager>(),
                     sp.GetRequiredService<GlacierWorkspaceGraphService>(),
-                    sp.GetRequiredService<GlacierRuntimeLauncherService>()));
+                    sp.GetRequiredService<GlacierRuntimeLauncherService>(),
+                    sp.GetRequiredService<StudioFileToolExecutor>()));
 
             // Root Component
             appBuilder.RootComponents.Add<App>("#app");
@@ -146,6 +162,7 @@ public class Program
             }
 
             app.Run();
+            return 0;
         }
         catch (Exception ex)
         {

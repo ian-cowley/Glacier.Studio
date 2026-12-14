@@ -53,6 +53,17 @@ public enum AgentExecutionStatus
     Cancelled
 }
 
+public sealed record StudioStateOptions(
+    bool LoadPersistedSessions = true,
+    string? LoadSingleSessionId = null,
+    bool LoadPreferences = true,
+    bool IncludeWelcomeMessage = true,
+    bool EnableRoutines = true,
+    bool EnableMemory = true,
+    bool EnableSkills = true,
+    bool EnableDocPreview = true,
+    bool EnableGraphBootstrap = true);
+
 public sealed class RemoteNodeProfile
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
@@ -114,6 +125,8 @@ public class StudioSession
     public DateTime UpdatedAt { get; set; } = DateTime.Now;
     public string ModelSnapshot { get; set; } = "Glacier: Grandmaster-14B";
     public string WorkspaceRoot { get; set; } = "";
+    public string? ParentSessionId { get; set; }
+    public string? ForkedFromMessageId { get; set; }
     public List<ChatMessage> Messages { get; set; } = new();
     public int TotalTokensUsed { get; set; }
     public StudioWorkingMemory WorkingMemory { get; set; } = new();
@@ -233,6 +246,12 @@ public class ChatMessage
     public string? ModelUsed { get; set; }
     public int PromptTokens { get; set; }
     public int CompletionTokens { get; set; }
+    public int CachedTokens { get; set; }
+    public string? FinishReason { get; set; }
+    public string? StrixMember { get; set; }
+    public double? PromptMs { get; set; }
+    public double? DecodeMs { get; set; }
+    public double? ApiTokensPerSecond { get; set; }
     public string? ExecutionPlan { get; set; }
     public bool IsPlanExpanded { get; set; } = false;
     public double? DurationSeconds { get; set; }
@@ -414,6 +433,12 @@ public class LlmStreamResult
     public int TotalTokens { get; set; }
     public int CompletionTokens { get; set; }
     public int PromptTokens { get; set; }
+    public int CachedTokens { get; set; }
+    public string? FinishReason { get; set; }
+    public string? StrixMember { get; set; }
+    public double? PromptMs { get; set; }
+    public double? DecodeMs { get; set; }
+    public double? ApiTokensPerSecond { get; set; }
 }
 
 public static class ToolArgumentSanitizer

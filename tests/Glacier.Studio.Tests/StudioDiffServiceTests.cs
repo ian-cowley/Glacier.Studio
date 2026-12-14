@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using Glacier.Studio.Services;
 using Xunit;
@@ -41,6 +42,47 @@ public sealed class StudioDiffServiceTests : IDisposable
         Assert.Equal(0, diff.RemovedCount);
         Assert.Empty(diff.Lines);
         Assert.Equal("", diff.FormattedText);
+    }
+
+    [Theory]
+    [InlineData("\uFEFFline1\r\nline2\r\n", "line1\nline2\n")]
+    [InlineData("\uFEFFline1\r\nline2\r\n", "line1\r\nline2\r\n")]
+    [InlineData("line1\r\nline2\r\n", "\uFEFFline1\nline2\n")]
+    [InlineData("\uFEFF", "")]
+    public void BuildUnifiedDiff_IdenticalContentDifferingOnlyByBomAndLineEndings_ReturnsNoChanges(
+        string beforeText,
+        string afterText)
+    {
+        var diff = StudioDiffService.BuildUnifiedDiff("src/App.cs", beforeText, afterText);
+
+        Assert.False(diff.HasChanges);
+        Assert.False(diff.IsNewFile);
+        Assert.False(diff.IsTruncated);
+        Assert.Equal(0, diff.AddedCount);
+        Assert.Equal(0, diff.RemovedCount);
+        Assert.Empty(diff.Lines);
+        Assert.Equal("", diff.FormattedText);
+    }
+
+    [Theory]
+    [InlineData("\uFEFFusing System;\r\nnamespace Demo;\r\nclass App {}\r\n", "using System.IO;\nnamespace Demo;\nclass App {}\n")]
+    [InlineData("\uFEFFusing System;\r\nnamespace Demo;\r\nclass App {}\r\n", "\uFEFFusing System.IO;\r\nnamespace Demo;\r\nclass App {}\r\n")]
+    public void BuildUnifiedDiff_LineOneEditOnBomPrefixedFile_ProducesCleanLineOneHunkWithoutBom(
+        string beforeText,
+        string afterText)
+    {
+        var diff = StudioDiffService.BuildUnifiedDiff("src/App.cs", beforeText, afterText, contextLines: 2);
+
+        Assert.True(diff.HasChanges);
+        Assert.False(diff.IsNewFile);
+        Assert.Equal(1, diff.AddedCount);
+        Assert.Equal(1, diff.RemovedCount);
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Hunk && l.Text == "@@ -1,3 +1,3 @@");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Removed && l.OldLineNumber == 1 && l.Text == "-using System;");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Added && l.NewLineNumber == 1 && l.Text == "+using System.IO;");
+        Assert.Contains(diff.Lines, l => l.Kind == DiffLineKind.Context && l.OldLineNumber == 2 && l.NewLineNumber == 2 && l.Text == " namespace Demo;");
+        Assert.DoesNotContain('\uFEFF', diff.FormattedText);
+        Assert.All(diff.Lines, line => Assert.DoesNotContain('\uFEFF', line.Text));
     }
 
     [Fact]
@@ -261,6 +303,41 @@ public sealed class StudioDiffServiceTests : IDisposable
 
         // Traversal outside workspace returns null
         Assert.Null(await svc.TryBuildGitHeadDiffAsync(repoRoot, "../plain.txt"));
+    }
+
+    [Fact]
+    public async Task TryBuildGitHeadDiffAsync_BomAndCrLfTrackedFile_CleanHasNoChangesAndLineOneEditHasNoBomLeak()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "repo_bom");
+        Directory.CreateDirectory(repoRoot);
+        if (!TryRunGit(repoRoot, "init") ||
+            !TryRunGit(repoRoot, "config user.email test@glacier.local") ||
+            !TryRunGit(repoRoot, "config user.name GlacierTest"))
+        {
+            return; // git unavailable in environment
+        }
+
+        string bomFile = Path.Combine(repoRoot, "BomFile.cs");
+        var utf8WithBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+        File.WriteAllText(bomFile, "using System;\r\nclass BomFile {}\r\n", utf8WithBom);
+        Assert.True(TryRunGit(repoRoot, "add BomFile.cs"));
+        Assert.True(TryRunGit(repoRoot, "commit -m init-bom"));
+
+        var svc = new StudioDiffService();
+        var cleanDiff = await svc.TryBuildGitHeadDiffAsync(repoRoot, "BomFile.cs");
+        Assert.NotNull(cleanDiff);
+        Assert.False(cleanDiff!.HasChanges);
+        Assert.Equal(DiffSource.GitHeadFallback, cleanDiff.Source);
+
+        File.WriteAllText(bomFile, "using System.Text;\r\nclass BomFile {}\r\n", utf8WithBom);
+        var editedDiff = await svc.TryBuildGitHeadDiffAsync(repoRoot, "BomFile.cs");
+        Assert.NotNull(editedDiff);
+        Assert.True(editedDiff!.HasChanges);
+        Assert.Equal(1, editedDiff.AddedCount);
+        Assert.Equal(1, editedDiff.RemovedCount);
+        Assert.Contains(editedDiff.Lines, l => l.Kind == DiffLineKind.Removed && l.OldLineNumber == 1 && l.Text == "-using System;");
+        Assert.Contains(editedDiff.Lines, l => l.Kind == DiffLineKind.Added && l.NewLineNumber == 1 && l.Text == "+using System.Text;");
+        Assert.DoesNotContain('\uFEFF', editedDiff.FormattedText);
     }
 
     private static bool TryRunGit(string workingDir, string args)

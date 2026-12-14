@@ -655,7 +655,8 @@ input, textarea, select, button {
     margin-top: 2px;
 }
 
-.gs-msg-footer-copy-btn {
+.gs-msg-footer-copy-btn,
+.gs-msg-footer-fork-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -671,7 +672,8 @@ input, textarea, select, button {
     user-select: none;
 }
 
-.gs-msg-footer-copy-btn:hover {
+.gs-msg-footer-copy-btn:hover,
+.gs-msg-footer-fork-btn:hover {
     background-color: var(--bg-elevated);
     border-color: var(--border-default);
     color: var(--text-primary);

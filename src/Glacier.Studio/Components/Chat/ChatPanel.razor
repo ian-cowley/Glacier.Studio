@@ -185,7 +185,8 @@
                                  OnReusePrompt="HandleReusePrompt"
                                  OnCopyText="HandleCopyAsync"
                                  OnRegenerateTurn="OnRegenerateTurn"
-                                 OnEditAndReplay="OnEditAndReplay" />
+                                 OnEditAndReplay="OnEditAndReplay"
+                                 OnForkTurn="HandleForkTurnAsync" />
             }
         </div>
     </div>
@@ -217,6 +218,7 @@
     [Parameter] public EventCallback OnCancelExecution { get; set; }
     [Parameter] public EventCallback OnRegenerateTurn { get; set; }
     [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
+    [Parameter] public EventCallback<string> OnForkTurn { get; set; }
 
     private ChatComposer? _composer;
     private string? _copiedMessageId;
@@ -350,6 +352,21 @@
     private void HandleReusePrompt(string content)
     {
         _composer?.SetInput(content);
+    }
+
+    private Task HandleForkTurnAsync(string messageId)
+    {
+        if (OnForkTurn.HasDelegate)
+        {
+            return OnForkTurn.InvokeAsync(messageId);
+        }
+
+        if (!StudioState.IsExecutingTurn && !string.IsNullOrWhiteSpace(messageId))
+        {
+            StudioState.ForkSessionAtMessage(StudioState.ActiveSession.Id, messageId);
+        }
+
+        return Task.CompletedTask;
     }
 
     private bool HasInspectorActivity() =>

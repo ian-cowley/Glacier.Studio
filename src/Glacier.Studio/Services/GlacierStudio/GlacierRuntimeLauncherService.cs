@@ -421,10 +421,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         }
         else
         {
-            _probeClient = new HttpClient
-            {
-                Timeout = TimeSpan.FromMilliseconds(1500)
-            };
+            _probeClient = GlacierStudioHttpClientFactory.CreateClient(TimeSpan.FromMilliseconds(1500));
             _ownsProbeClient = true;
         }
 
@@ -1123,7 +1120,7 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         string endpointLabel = GetBeastAuthorityLabel();
         try
         {
-            string probeUrl = BeastEndpointUrl.TrimEnd('/') + "/models";
+            string probeUrl = NormalizeOpenAiV1Endpoint(BeastEndpointUrl).TrimEnd('/') + "/models";
             using var resp = await _probeClient.GetAsync(probeUrl, ct).ConfigureAwait(false);
             sw.Stop();
             if (resp.IsSuccessStatusCode)
@@ -1415,6 +1412,13 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
         if (string.IsNullOrWhiteSpace(pathPart))
             return "";
+
+        if (pathPart.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            pathPart = pathPart[..^"/chat/completions".Length].TrimEnd('/');
+            if (string.IsNullOrWhiteSpace(pathPart))
+                return "";
+        }
 
         if (pathPart.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
             return pathPart + suffix;

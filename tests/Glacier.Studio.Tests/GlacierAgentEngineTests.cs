@@ -313,7 +313,7 @@ public class GlacierAgentEngineTests
     /// </summary>
     private sealed class CapturingMockHttpMessageHandler : HttpMessageHandler
     {
-        private readonly Queue<string> _responseQueue = new();
+        private readonly Queue<(string Content, int PromptTokens)> _responseQueue = new();
         private string? _defaultResponse;
 
         public List<(string Url, string Content)> CapturedRequests { get; } = new();
@@ -324,9 +324,9 @@ public class GlacierAgentEngineTests
             _defaultResponse = content;
         }
 
-        public void QueueResponse(string content)
+        public void QueueResponse(string content, int promptTokens = 0)
         {
-            _responseQueue.Enqueue(content);
+            _responseQueue.Enqueue((content, promptTokens));
         }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -343,22 +343,23 @@ public class GlacierAgentEngineTests
             }
             CapturedHeaders.Add(hdrs);
 
-            string textToEmit = _responseQueue.Count > 0
+            (string textToEmit, int promptTokens) = _responseQueue.Count > 0
                 ? _responseQueue.Dequeue()
-                : (_defaultResponse ?? "OK");
+                : (_defaultResponse ?? "OK", 0);
 
             // Format as OpenAI-compatible Server-Sent Events stream
             var sseSb = new StringBuilder();
-            var chunkJson = JsonSerializer.Serialize(new
-            {
-                choices = new[]
+            object payloadObj = promptTokens > 0
+                ? new
                 {
-                    new
-                    {
-                        delta = new { content = textToEmit }
-                    }
+                    choices = new[] { new { delta = new { content = textToEmit } } },
+                    usage = new { prompt_tokens = promptTokens, completion_tokens = 20, total_tokens = promptTokens + 20 }
                 }
-            });
+                : new
+                {
+                    choices = new[] { new { delta = new { content = textToEmit } } }
+                };
+            var chunkJson = JsonSerializer.Serialize(payloadObj);
             sseSb.AppendLine($"data: {chunkJson}");
             sseSb.AppendLine();
             sseSb.AppendLine("data: [DONE]");
@@ -385,6 +386,11 @@ public class GlacierAgentEngineTests
         var (exitCode, output) = await console.ExecuteCommandAsync(dangerousCmd, source: "AGENT");
         Assert.NotEqual(0, exitCode);
         Assert.Contains("rejected", output, StringComparison.OrdinalIgnoreCase);
+        if (dangerousCmd.Contains("&&", StringComparison.Ordinal) || dangerousCmd.Contains(";", StringComparison.Ordinal))
+        {
+            Assert.Contains("search_workspace", output, StringComparison.Ordinal);
+            Assert.Contains("read_file", output, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
@@ -813,19 +819,23 @@ public class GlacierAgentEngineTests
                 "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>\n" +
                 "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.txt\"}}</tool_call>";
 
-            // Cycle 1: new 2-file read batch; Cycles 2 & 3: model loops repeating the exact same 2-file batch
+            // Cycle 1: new 2-file read batch; Cycles 2 & 3 & 4: model loops repeating the exact same 2-file batch
+            // Cycle 3 (consecutiveDuplicateToolCycles == 2) keeps tools enabled with recovery temperature >= 0.6 on Turn 4;
+            // Cycle 4 (consecutiveDuplicateToolCycles == 3) forces synthesis on Turn 5 (tools disabled).
             mockLlm.QueueResponse(batchXml);
             mockLlm.QueueResponse(batchXml);
             mockLlm.QueueResponse(batchXml);
-            // Cycle 4: forced synthesis turn (tools disabled)
+            mockLlm.QueueResponse(batchXml);
+            // Cycle 5: forced synthesis turn (tools disabled)
             mockLlm.QueueResponse("Synthesized review from cached reads.");
 
             using var state = new GlacierStudioState(tempWs)
             {
                 Provider = ModelServerProvider.LocalCustom,
                 EndpointUrl = "http://127.0.0.1:9999/v1",
+                Temperature = 0.2f,
                 IsAgentMode = true,
-                MaxAgentTurns = 8
+                MaxAgentTurns = 10
             };
             using var graph = new GlacierWorkspaceGraphService(tempWs, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
             using var engine = new GlacierAgentEngine(
@@ -839,16 +849,22 @@ public class GlacierAgentEngineTests
             await engine.ProcessUserMessageAsync("Inspect a.txt and b.txt");
 
             Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
-            Assert.Equal(4, mockLlm.CapturedRequests.Count);
+            Assert.Equal(5, mockLlm.CapturedRequests.Count);
             Assert.Contains("Synthesized review from cached reads.", state.ActiveSession.Messages.Last().Content);
 
             var skippedTools = state.ActiveSession.Messages
                 .Where(m => m.Role == "tool" && m.Content.Contains("Duplicate call skipped", StringComparison.Ordinal))
                 .ToList();
-            Assert.Equal(4, skippedTools.Count);
+            Assert.Equal(6, skippedTools.Count);
 
-            // Cycle 4 synthesis request must disable tools
-            using var synthReq = JsonDocument.Parse(mockLlm.CapturedRequests[3].Content);
+            // Turn 4 (consecutiveDuplicateToolCycles == 2) must keep tools enabled and bump recovery temperature >= 0.6
+            using var recoveryReq = JsonDocument.Parse(mockLlm.CapturedRequests[3].Content);
+            Assert.True(recoveryReq.RootElement.TryGetProperty("tools", out _));
+            double recoveryTemp = recoveryReq.RootElement.GetProperty("temperature").GetDouble();
+            Assert.True(recoveryTemp >= 0.6, $"Expected recovery temperature >= 0.6 on duplicate cycle 2, got {recoveryTemp}");
+
+            // Turn 5 (consecutiveDuplicateToolCycles >= 3) forced synthesis request must disable tools
+            using var synthReq = JsonDocument.Parse(mockLlm.CapturedRequests[4].Content);
             Assert.False(synthReq.RootElement.TryGetProperty("tools", out _));
         }
         finally
@@ -1221,6 +1237,34 @@ public class GlacierAgentEngineTests
         var (okMiss, _, _, errMiss) = GlacierAgentEngine.ApplySurgicalTextEdit(crlfSource, "int beta = 999;", "int beta = 0;");
         Assert.False(okMiss);
         Assert.Contains("L2:", errMiss);
+    }
+
+    [Fact]
+    public void ApplySurgicalTextEdit_ReplaceAll_PreservesCrLfAndLfLineEndings()
+    {
+        string crlfSource = "return 0;\r\nfoo();\r\nreturn 0;\r\n";
+        var (okCrLf, updatedCrLf, countCrLf, errCrLf) = GlacierAgentEngine.ApplySurgicalTextEdit(
+            crlfSource,
+            "return 0;",
+            "return 1;",
+            replaceAll: true);
+
+        Assert.True(okCrLf, errCrLf);
+        Assert.Equal(2, countCrLf);
+        Assert.Equal("return 1;\r\nfoo();\r\nreturn 1;\r\n", updatedCrLf);
+        Assert.DoesNotContain("\n", updatedCrLf.Replace("\r\n", "", StringComparison.Ordinal));
+
+        string lfSource = "return 0;\nfoo();\nreturn 0;\n";
+        var (okLf, updatedLf, countLf, errLf) = GlacierAgentEngine.ApplySurgicalTextEdit(
+            lfSource,
+            "return 0;",
+            "return 1;",
+            replaceAll: true);
+
+        Assert.True(okLf, errLf);
+        Assert.Equal(2, countLf);
+        Assert.Equal("return 1;\nfoo();\nreturn 1;\n", updatedLf);
+        Assert.DoesNotContain("\r\n", updatedLf);
     }
 
     [Fact]
@@ -1629,5 +1673,1600 @@ public class GlacierAgentEngineTests
         Assert.DoesNotContain("Can you please", state.ActiveSession.Title, StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith("Refactor GlacierStudioState.cs", state.ActiveSession.Title, StringComparison.Ordinal);
         Assert.True(state.ActiveSession.Title.Length <= 42);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void BuildMessagesPayload_PinnedSystemPrompt_PreventsMidTurnCacheBusting_And_ResetsOnSynthesis()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_kv_pin_unit_").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(ws, "AlphaProj"));
+            string initialCs = Path.Combine(ws, "AlphaProj", "Core.cs");
+            File.WriteAllText(initialCs, "namespace AlphaProj; public class AlphaService { }");
+
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            graph.IngestFileContent(initialCs, File.ReadAllText(initialCs));
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                IsAgentMode = true
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(new CapturingMockHttpMessageHandler()),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Review AlphaProj architecture" });
+            session.WorkingMemory.RecordFact("Verified KV cache invariant");
+
+            var intent = new AnalyzedDeveloperIntent
+            {
+                Archetype = DeveloperIntentArchetype.ArchitectureReview,
+                Target = "AlphaProj",
+                Confidence = 0.95f,
+                LatencyMs = 1.0,
+                NeedsToolExecution = true,
+                NeedsWorkspaceMutation = false,
+                ComplexityScore = 0.5f,
+                AllowedTools = ["read_file", "write_file", "edit_file", "list_directory"],
+                StrategicPlan = "Review AlphaProj",
+                NudgeDirective = "",
+                SystemInstructionHint = ""
+            };
+
+            var turn1Payload = engine.BuildMessagesPayload(session, ws, intent: intent, isSynthesisTurn: false);
+            string pinnedSystemPrompt = turn1Payload[0]["content"]?.GetValue<string>() ?? "";
+            Assert.Contains("AlphaProj", pinnedSystemPrompt);
+            Assert.DoesNotContain("BetaMutatedProj", pinnedSystemPrompt);
+            Assert.DoesNotContain("PHASE 4: EXECUTIVE SYNTHESIS", pinnedSystemPrompt);
+
+            // Simulate a mid-turn write_file/edit_file creating a new project subdirectory and updating graph state
+            Directory.CreateDirectory(Path.Combine(ws, "BetaMutatedProj"));
+            string mutatedCs = Path.Combine(ws, "BetaMutatedProj", "Bridge.cs");
+            string mutatedSource = "namespace BetaMutatedProj; public class AlphaServiceBridge { }";
+            File.WriteAllText(mutatedCs, mutatedSource);
+            graph.IngestFileContent(mutatedCs, mutatedSource);
+
+            // Control check: without pinnedSystemPrompt, the workspace/KG mutation changes messages[0]
+            var unpinnedPayload = engine.BuildMessagesPayload(session, ws, intent: intent, isSynthesisTurn: false);
+            string unpinnedSystem = unpinnedPayload[0]["content"]?.GetValue<string>() ?? "";
+            Assert.NotEqual(pinnedSystemPrompt, unpinnedSystem);
+            Assert.Contains("BetaMutatedProj", unpinnedSystem);
+
+            // (a) With pinnedSystemPrompt, messages[0] stays 100% byte-identical across tool turns
+            var pinnedPayload = engine.BuildMessagesPayload(
+                session,
+                ws,
+                intent: intent,
+                isSynthesisTurn: false,
+                pinnedSystemPrompt: pinnedSystemPrompt);
+            string pinnedResult = pinnedPayload[0]["content"]?.GetValue<string>() ?? "";
+            Assert.Equal("system", pinnedPayload[0]["role"]?.GetValue<string>());
+            Assert.Equal(pinnedSystemPrompt, pinnedResult);
+            Assert.DoesNotContain("BetaMutatedProj", pinnedResult);
+
+            // (b) Synthesis turn ignores pinnedSystemPrompt and emits fresh WorkingMemory + Phase 4 instructions
+            var synthesisPayload = engine.BuildMessagesPayload(
+                session,
+                ws,
+                intent: intent,
+                isSynthesisTurn: true,
+                pinnedSystemPrompt: pinnedSystemPrompt);
+            string synthesisSystem = synthesisPayload[0]["content"]?.GetValue<string>() ?? "";
+            Assert.NotEqual(pinnedSystemPrompt, synthesisSystem);
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", synthesisSystem);
+            Assert.Contains("HONESTY INVARIANT", synthesisSystem);
+            Assert.Contains("Verified KV cache invariant", synthesisSystem);
+            Assert.Contains("BetaMutatedProj", synthesisSystem);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ExecutePrompt_WriteFileCreatesDirectory_PinsSystemPromptAcrossToolTurns_And_RefreshesOnSynthesis()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_kv_pin_e2e_").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(ws, "ExistingModule"));
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            // Turn 1: write_file creates a brand-new top-level directory and ingests into graph
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"CreatedByTool/NewFeature.cs\",\"content\":\"namespace CreatedByTool; public class NewFeature { }\"}}</tool_call>");
+            // Turn 2: list_directory (still non-synthesis tool turn -> must keep Turn 1 messages[0] byte-identical)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"list_directory\",\"arguments\":{\"path\":\"\"}}</tool_call>");
+            // Turn 3 (MaxAgentTurns=3 -> isSynthesisTurn=true -> must rebuild with Phase 4 synthesis)
+            mockHttp.QueueResponse("Created NewFeature.cs and verified workspace.");
+
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:5055/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = false,
+                EnableMemory = false,
+                EnableSkills = false,
+                MaxAgentTurns = 3
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            await engine.ProcessUserMessageAsync("Inspect codebase architecture and add CreatedByTool/NewFeature.cs");
+
+            Assert.Equal(3, mockHttp.CapturedRequests.Count);
+            using var req1Doc = JsonDocument.Parse(mockHttp.CapturedRequests[0].Content);
+            using var req2Doc = JsonDocument.Parse(mockHttp.CapturedRequests[1].Content);
+            using var req3Doc = JsonDocument.Parse(mockHttp.CapturedRequests[2].Content);
+
+            string sys1 = req1Doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            string sys2 = req2Doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            string sys3 = req3Doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+
+            Assert.Equal(sys1, sys2);
+            string sys1ProjectsLine = sys1.Split('\n').First(l => l.StartsWith("Available Projects in Workspace:", StringComparison.Ordinal));
+            string sys3ProjectsLine = sys3.Split('\n').First(l => l.StartsWith("Available Projects in Workspace:", StringComparison.Ordinal));
+            Assert.DoesNotContain("CreatedByTool", sys1ProjectsLine);
+            Assert.Contains("CreatedByTool", sys3ProjectsLine);
+            Assert.NotEqual(sys1, sys3);
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", sys3);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReadFile_WithStartAndEndLine_ReturnsOneBasedNumberedLines_AndBypassesDedupCache()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_read_range_unit_").FullName;
+        try
+        {
+            string filePath = Path.Combine(ws, "Sample.cs");
+            File.WriteAllText(filePath, "line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6");
+
+            var state = new GlacierStudioState(ws);
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            var executor = new StudioFileToolExecutor(state, console, new GlacierDocTreePreviewService(ws), graph);
+            var session = state.ActiveSession;
+
+            var (fullOk1, fullOut1) = await executor.ExecuteAsync(session, ws, "read_file", "{\"path\":\"Sample.cs\"}", CancellationToken.None);
+            Assert.True(fullOk1);
+            Assert.Contains("line1", fullOut1);
+
+            var (fullOk2, fullOut2) = await executor.ExecuteAsync(session, ws, "read_file", "{\"path\":\"Sample.cs\"}", CancellationToken.None);
+            Assert.True(fullOk2);
+            Assert.StartsWith("[Already in context]", fullOut2, StringComparison.Ordinal);
+
+            var (rangeOk, rangeOut) = await executor.ExecuteAsync(
+                session,
+                ws,
+                "read_file",
+                "{\"path\":\"Sample.cs\",\"start_line\":2,\"end_line\":4}",
+                CancellationToken.None);
+            Assert.True(rangeOk);
+            Assert.DoesNotContain("[Already in context]", rangeOut, StringComparison.Ordinal);
+            Assert.StartsWith("Lines 2-4 of 6:", rangeOut, StringComparison.Ordinal);
+            Assert.Contains("2: line2", rangeOut);
+            Assert.Contains("3: line3", rangeOut);
+            Assert.Contains("4: line4", rangeOut);
+            Assert.DoesNotContain("1: line1", rangeOut);
+            Assert.DoesNotContain("5: line5", rangeOut);
+
+            var (badStartOk, badStartOut) = await executor.ExecuteAsync(
+                session,
+                ws,
+                "read_file",
+                "{\"path\":\"Sample.cs\",\"start_line\":0}",
+                CancellationToken.None);
+            Assert.False(badStartOk);
+            Assert.Contains("start_line", badStartOut, StringComparison.OrdinalIgnoreCase);
+
+            var (badRangeOk, badRangeOut) = await executor.ExecuteAsync(
+                session,
+                ws,
+                "read_file",
+                "{\"path\":\"Sample.cs\",\"start_line\":5,\"end_line\":2}",
+                CancellationToken.None);
+            Assert.False(badRangeOk);
+            Assert.Contains("start_line", badRangeOut, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void HasRepeatingToolCycle_DetectsPeriod4Cycle()
+    {
+        Assert.True(GlacierAgentEngine.HasRepeatingToolCycle(["a", "b", "c", "b", "a", "b", "c", "b"]));
+        Assert.False(GlacierAgentEngine.HasRepeatingToolCycle(["a", "b", "c", "b", "a", "b", "c", "d"]));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ExecutePrompt_ZeroEditFailingRunCommandStallDetector_WarnsResetsAndBreaksToSynthesis()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_stall_detector_unit_").FullName;
+        try
+        {
+            string codeFile = Path.Combine(ws, "Program.cs");
+            File.WriteAllText(codeFile, "line1\nline2\nline3\nline4\nline5\n");
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            string failCmd = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"cmd /c exit 1\"}}</tool_call>";
+
+            // 1. Fail #1 -> read_file -> Fail #2 (expects [Stall detected])
+            mockHttp.QueueResponse(failCmd);
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Program.cs\",\"start_line\":1,\"end_line\":2}}</tool_call>");
+            mockHttp.QueueResponse(failCmd);
+            // 2. Successful edit_file resets counter -> Fail #1 after edit must NOT trigger [Stall detected]
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"Program.cs\",\"old_text\":\"line2\",\"new_text\":\"line2_fixed\"}}</tool_call>");
+            mockHttp.QueueResponse(failCmd);
+            // 3. Intervening read_file + Fail #2 (warns), read_file + Fail #3 (warns), read_file + Fail #4 (breaks to synthesis)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Program.cs\",\"start_line\":2,\"end_line\":3}}</tool_call>");
+            mockHttp.QueueResponse(failCmd);
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Program.cs\",\"start_line\":3,\"end_line\":4}}</tool_call>");
+            mockHttp.QueueResponse(failCmd);
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Program.cs\",\"start_line\":4,\"end_line\":5}}</tool_call>");
+            mockHttp.QueueResponse(failCmd);
+            // 4. Synthesis turn response
+            mockHttp.QueueResponse("Final synthesis after zero-edit stall break.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:5055/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                MaxAgentTurns = 20
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            await engine.ProcessUserMessageAsync("Fix Program.cs build error");
+
+            var runCmdMessages = state.ActiveSession.Messages
+                .Where(m => m.Role == "tool" && string.Equals(m.ToolName, "run_command", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            Assert.Equal(6, runCmdMessages.Count);
+            Assert.DoesNotContain("[Stall detected]", runCmdMessages[0].Content, StringComparison.Ordinal);
+            Assert.Contains("[Stall detected]", runCmdMessages[1].Content, StringComparison.Ordinal);
+            Assert.DoesNotContain("[Stall detected]", runCmdMessages[2].Content, StringComparison.Ordinal);
+            Assert.Contains("[Stall detected]", runCmdMessages[3].Content, StringComparison.Ordinal);
+            Assert.Contains("[Stall detected]", runCmdMessages[4].Content, StringComparison.Ordinal);
+
+            // Synthesis turn triggered after repeat #4 without hitting MaxAgentTurns (12 requests total, not 20)
+            Assert.Equal(12, mockHttp.CapturedRequests.Count);
+            using var synthReqDoc = JsonDocument.Parse(mockHttp.CapturedRequests[^1].Content);
+            Assert.False(synthReqDoc.RootElement.TryGetProperty("tools", out _));
+            string synthSys = synthReqDoc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", synthSys, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DefaultRepetitionPenalty_IsOnePointZero_AndOmitsRepetitionPenaltyFromPayload()
+    {
+        var state = new GlacierStudioState();
+        Assert.Equal(1.0f, state.RepetitionPenalty);
+
+        var mockHttp = new CapturingMockHttpMessageHandler();
+        mockHttp.SetResponse("Ready.");
+        using var console = new GlacierConsoleService();
+        using var engine = new GlacierAgentEngine(
+            new HttpClient(mockHttp),
+            state,
+            console,
+            new GlacierDocTreePreviewService(),
+            new GlacierMcpManager());
+
+        state.Provider = ModelServerProvider.RemoteCustom;
+        state.SelectedModel = "qwen-test";
+        state.EndpointUrl = "http://127.0.0.1:8080/v1";
+        state.IsAgentMode = true;
+
+        await engine.ProcessUserMessageAsync("Hello");
+
+        Assert.Single(mockHttp.CapturedRequests);
+        using var reqDoc = JsonDocument.Parse(mockHttp.CapturedRequests[0].Content);
+        Assert.False(reqDoc.RootElement.TryGetProperty("repetition_penalty", out _));
+
+        // Also confirm read_file schema advertises optional start_line and end_line
+        var tools = reqDoc.RootElement.GetProperty("tools");
+        var readFileTool = tools.EnumerateArray()
+            .First(t => t.GetProperty("function").GetProperty("name").GetString() == "read_file");
+        var readProps = readFileTool.GetProperty("function").GetProperty("parameters").GetProperty("properties");
+        Assert.True(readProps.TryGetProperty("start_line", out _));
+        Assert.True(readProps.TryGetProperty("end_line", out _));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ExecutePrompt_DuplicateRunCommandLoopNudge_AllowsRecoveryOnTurn4AndSynthesizesOn4thDuplicate()
+    {
+        static async Task<(CapturingMockHttpMessageHandler MockHttp, GlacierStudioState State, string Workspace)> RunSequenceAsync(string[] responses)
+        {
+            string ws = Directory.CreateTempSubdirectory("glacier_loop_nudge_unit_").FullName;
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            foreach (string response in responses)
+            {
+                mockHttp.QueueResponse(response);
+            }
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:5055/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                MaxAgentTurns = 10
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            await engine.ProcessUserMessageAsync("Run probe and write result");
+            return (mockHttp, state, ws);
+        }
+
+        const string repeatedRunCmd = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo loop_probe\"}}</tool_call>";
+
+        // Scenario A: 3 identical run_command calls -> Turn 4 keeps tools enabled and delivers [Loop detected], allowing write_file recovery.
+        string? wsA = null;
+        try
+        {
+            var (mockHttpA, stateA, createdWsA) = await RunSequenceAsync(
+            [
+                repeatedRunCmd,
+                repeatedRunCmd,
+                repeatedRunCmd,
+                "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"recovered.txt\",\"content\":\"recovered cleanly\"}}</tool_call>",
+                "Recovered cleanly using write_file."
+            ]);
+            wsA = createdWsA;
+            var requestsA = mockHttpA.CapturedRequests;
+
+            Assert.Equal(AgentExecutionStatus.Completed, stateA.ExecutionStatus);
+            Assert.Equal(5, requestsA.Count);
+
+            var toolMessagesA = stateA.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Equal(4, toolMessagesA.Count);
+            Assert.DoesNotContain("[Loop detected]", toolMessagesA[0].Content, StringComparison.Ordinal);
+            Assert.DoesNotContain("[Loop detected]", toolMessagesA[1].Content, StringComparison.Ordinal);
+            Assert.Contains("[Loop detected]", toolMessagesA[2].Content, StringComparison.Ordinal);
+
+            using var turn4DocA = JsonDocument.Parse(requestsA[3].Content);
+            Assert.True(turn4DocA.RootElement.TryGetProperty("tools", out var turn4ToolsA) && turn4ToolsA.GetArrayLength() > 0);
+            Assert.True(turn4DocA.RootElement.GetProperty("temperature").GetDouble() >= 0.6);
+            var turn4MessagesA = turn4DocA.RootElement.GetProperty("messages");
+            string turn4SysA = turn4MessagesA[0].GetProperty("content").GetString() ?? "";
+            Assert.DoesNotContain("PHASE 4: EXECUTIVE SYNTHESIS", turn4SysA, StringComparison.Ordinal);
+            bool payloadHasLoopDetected = turn4MessagesA.EnumerateArray().Any(m =>
+                m.GetProperty("role").GetString() == "tool" &&
+                (m.GetProperty("content").GetString() ?? "").Contains("[Loop detected]", StringComparison.Ordinal));
+            Assert.True(payloadHasLoopDetected);
+
+            Assert.True(File.Exists(Path.Combine(wsA, "recovered.txt")));
+            Assert.Equal("recovered cleanly", File.ReadAllText(Path.Combine(wsA, "recovered.txt")));
+            Assert.Contains("Recovered cleanly using write_file.", stateA.ActiveSession.Messages.Last().Content);
+        }
+        finally
+        {
+            if (wsA != null) { try { Directory.Delete(wsA, recursive: true); } catch { } }
+        }
+
+        // Scenario B: 4th identical run_command call (consecutiveDuplicateToolCalls >= 3) forces synthesis on Turn 5.
+        string? wsB = null;
+        try
+        {
+            var (mockHttpB, stateB, createdWsB) = await RunSequenceAsync(
+            [
+                repeatedRunCmd,
+                repeatedRunCmd,
+                repeatedRunCmd,
+                repeatedRunCmd,
+                "Synthesized blocker summary after 4th identical call."
+            ]);
+            wsB = createdWsB;
+            var requestsB = mockHttpB.CapturedRequests;
+
+            Assert.Equal(AgentExecutionStatus.Completed, stateB.ExecutionStatus);
+            Assert.Equal(5, requestsB.Count);
+
+            using var turn4DocB = JsonDocument.Parse(requestsB[3].Content);
+            Assert.True(turn4DocB.RootElement.TryGetProperty("tools", out var turn4ToolsB) && turn4ToolsB.GetArrayLength() > 0);
+
+            using var turn5DocB = JsonDocument.Parse(requestsB[4].Content);
+            Assert.False(turn5DocB.RootElement.TryGetProperty("tools", out _));
+            string turn5SysB = turn5DocB.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", turn5SysB, StringComparison.Ordinal);
+            Assert.Contains("Synthesized blocker summary after 4th identical call.", stateB.ActiveSession.Messages.Last().Content);
+        }
+        finally
+        {
+            if (wsB != null) { try { Directory.Delete(wsB, recursive: true); } catch { } }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ExecutePrompt_MultiStepToolCycle_AllowsTwoRecoveryNudgesBeforeForcingSynthesis()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_multistep_cycle_unit_").FullName;
+        try
+        {
+            const string stepA = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo step_a\"}}</tool_call>";
+            const string stepB = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"echo step_b\"}}</tool_call>";
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            // Turns 1-4: A, B, A, B -> Nudge #1 after Turn 4
+            mockHttp.QueueResponse(stepA);
+            mockHttp.QueueResponse(stepB);
+            mockHttp.QueueResponse(stepA);
+            mockHttp.QueueResponse(stepB);
+            // Turn 5: A (repeating B,A,B,A) -> Nudge #2 after Turn 5
+            mockHttp.QueueResponse(stepA);
+            // Turn 6: B (repeating A,B,A,B) -> forceCycleBreakSynthesis = true
+            mockHttp.QueueResponse(stepB);
+            // Turn 7: forced synthesis
+            mockHttp.QueueResponse("Synthesized after two multi-step recovery nudges.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:5055/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                MaxAgentTurns = 12
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(),
+                graphService: graph);
+
+            await engine.ProcessUserMessageAsync("Run multi-step cycle test");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            Assert.Equal(7, mockHttp.CapturedRequests.Count);
+
+            var loopNudgedTools = state.ActiveSession.Messages
+                .Where(m => m.Role == "tool" && (m.Content ?? "").Contains("[Loop detected]", StringComparison.Ordinal))
+                .ToList();
+            Assert.Equal(2, loopNudgedTools.Count);
+
+            // Turn 5 (after Nudge #1) and Turn 6 (after Nudge #2) both keep tools enabled with recovery temperature >= 0.6
+            using var turn5Doc = JsonDocument.Parse(mockHttp.CapturedRequests[4].Content);
+            Assert.True(turn5Doc.RootElement.TryGetProperty("tools", out var turn5Tools) && turn5Tools.GetArrayLength() > 0);
+            Assert.True(turn5Doc.RootElement.GetProperty("temperature").GetDouble() >= 0.6);
+
+            using var turn6Doc = JsonDocument.Parse(mockHttp.CapturedRequests[5].Content);
+            Assert.True(turn6Doc.RootElement.TryGetProperty("tools", out var turn6Tools) && turn6Tools.GetArrayLength() > 0);
+            Assert.True(turn6Doc.RootElement.GetProperty("temperature").GetDouble() >= 0.6);
+
+            // Turn 7 forces synthesis with tools disabled
+            using var turn7Doc = JsonDocument.Parse(mockHttp.CapturedRequests[6].Content);
+            Assert.False(turn7Doc.RootElement.TryGetProperty("tools", out _));
+            string turn7Sys = turn7Doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", turn7Sys, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(ModelServerProvider.RemoteCustom)]
+    [InlineData(ModelServerProvider.LocalCustom)]
+    public void BuildMessagesPayload_InterleavedReasoning_PreservesAcrossUserTurnsAndOmitsOnSynthesis(ModelServerProvider provider)
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_interleaved_reasoning_").FullName;
+        try
+        {
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = provider,
+                SelectedModel = "qwen-thinking-test",
+                EndpointUrl = "http://127.0.0.1:8080/v1",
+                IsAgentMode = true
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(new CapturingMockHttpMessageHandler()),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "First prompt" });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                ThinkingContent = "  Earlier turn reasoning  ",
+                Content = "First answer"
+            });
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Second prompt" });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                ThinkingContent = "  Step 1 reasoning  ",
+                Content = "",
+                ToolCalls =
+                [
+                    new AgentToolCallRecord { Id = "call_r1", ToolName = "read_file", ArgumentsJson = "{\"path\":\"a.cs\"}" }
+                ]
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_r1",
+                ToolName = "read_file",
+                Content = "file a contents"
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                ThinkingContent = "Step 2 reasoning",
+                Content = "",
+                ToolCalls =
+                [
+                    new AgentToolCallRecord { Id = "call_r2", ToolName = "read_file", ArgumentsJson = "{\"path\":\"b.cs\"}" }
+                ]
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_r2",
+                ToolName = "read_file",
+                Content = "file b contents"
+            });
+
+            var payload = engine.BuildMessagesPayload(session, ws, isSynthesisTurn: false);
+            var assistantMessages = payload
+                .Where(m => m["role"]?.GetValue<string>() == "assistant")
+                .ToList();
+
+            Assert.Equal(3, assistantMessages.Count);
+            Assert.Equal("Earlier turn reasoning", assistantMessages[0]["reasoning_content"]?.GetValue<string>());
+            Assert.Equal("Step 1 reasoning", assistantMessages[1]["reasoning_content"]?.GetValue<string>());
+            Assert.Equal("Step 2 reasoning", assistantMessages[2]["reasoning_content"]?.GetValue<string>());
+
+            var synthesisPayload = engine.BuildMessagesPayload(session, ws, isSynthesisTurn: true);
+            var synthesisAssistants = synthesisPayload
+                .Where(m => m["role"]?.GetValue<string>() == "assistant")
+                .ToList();
+            Assert.All(synthesisAssistants, a => Assert.False(a.ContainsKey("reasoning_content")));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void BuildMessagesPayload_RemoteGemini_DoesNotEmitInterleavedReasoningContent()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_gemini_no_rc_").FullName;
+        try
+        {
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteGemini,
+                SelectedModel = "gemini-2.5-pro",
+                IsAgentMode = true
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(new CapturingMockHttpMessageHandler()),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Check Gemini" });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                ThinkingContent = "Internal Gemini thought",
+                Content = "",
+                ToolCalls =
+                [
+                    new AgentToolCallRecord { Id = "call_g1", ToolName = "read_file", ArgumentsJson = "{\"path\":\"a.cs\"}" }
+                ]
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_g1",
+                ToolName = "read_file",
+                Content = "ok"
+            });
+
+            var payload = engine.BuildMessagesPayload(session, ws, isSynthesisTurn: false);
+            var assistantMessages = payload
+                .Where(m => m["role"]?.GetValue<string>() == "assistant")
+                .ToList();
+
+            Assert.Single(assistantMessages);
+            Assert.False(assistantMessages[0].ContainsKey("reasoning_content"));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CompactSessionHistoryAsync_BoundsTailThinkingContent_WhileFreshPostCompactionTurnEmitsReasoningContent()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_compact_bound_rc_").FullName;
+        try
+        {
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteCustom,
+                SelectedModel = "qwen-thinking-test",
+                EndpointUrl = "http://127.0.0.1:8080/v1",
+                IsAgentMode = true
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(new CapturingMockHttpMessageHandler()),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Inspect codebase and fix bug" });
+            for (int i = 0; i < 5; i++)
+            {
+                string tcId = $"call_pre_{i}";
+                string thinking = i < 4
+                    ? $"Pre-compaction head {i} " + new string('R', 4000 - $"Pre-compaction head {i} ".Length - $" tail {i}".Length) + $" tail {i}"
+                    : $"Short pre-compaction reasoning {i}";
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    ThinkingContent = thinking,
+                    Content = "",
+                    ToolCalls = [new AgentToolCallRecord { Id = tcId, ToolName = "read_file", ArgumentsJson = $"{{\"path\":\"f{i}.cs\"}}" }]
+                });
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = tcId,
+                    ToolName = "read_file",
+                    Content = $"file {i} content"
+                });
+            }
+
+            await engine.CompactSessionHistoryAsync(session, CancellationToken.None, ws, isAutoCompaction: true);
+
+            // Auto-compaction with assistant-first tail emits the handoff as a user message at index 0
+            Assert.Equal("user", session.Messages[0].Role);
+            var preservedAssistants = session.Messages.Skip(1).Where(m => m.Role == "assistant").ToList();
+            Assert.NotEmpty(preservedAssistants);
+            Assert.All(preservedAssistants, a =>
+            {
+                Assert.False(string.IsNullOrWhiteSpace(a.ThinkingContent));
+                Assert.True(a.ThinkingContent!.Length <= 1200, $"Expected <= 1200 chars, got {a.ThinkingContent.Length}");
+            });
+            // Long 4,000-char thinking turns in preservedTail are head+tail truncated with "\n...\n"; short turns stay intact
+            var longPreserved = preservedAssistants.Where(a => a.ThinkingContent!.Contains("Pre-compaction head", StringComparison.Ordinal)).ToList();
+            Assert.NotEmpty(longPreserved);
+            Assert.All(longPreserved, a => Assert.Contains("...", a.ThinkingContent!, StringComparison.Ordinal));
+            Assert.Equal("Short pre-compaction reasoning 4", preservedAssistants[^1].ThinkingContent);
+
+            // Add a fresh post-compaction assistant + tool turn (>1,200 chars) after the compacted user handoff
+            string freshReasoning = "Fresh post-compaction reasoning " + new string('F', 1968);
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                ThinkingContent = freshReasoning,
+                Content = "",
+                ToolCalls = [new AgentToolCallRecord { Id = "call_post_1", ToolName = "read_file", ArgumentsJson = "{\"path\":\"post.cs\"}" }]
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_post_1",
+                ToolName = "read_file",
+                Content = "post content"
+            });
+
+            var payload = engine.BuildMessagesPayload(session, ws, isSynthesisTurn: false);
+            var payloadAssistants = payload.Where(m => m["role"]?.GetValue<string>() == "assistant").ToList();
+
+            Assert.Equal(preservedAssistants.Count + 1, payloadAssistants.Count);
+            for (int i = 0; i < preservedAssistants.Count; i++)
+            {
+                string emittedRc = payloadAssistants[i]["reasoning_content"]?.GetValue<string>() ?? "";
+                Assert.False(string.IsNullOrWhiteSpace(emittedRc));
+                Assert.True(emittedRc.Length <= 1200);
+                if (i < preservedAssistants.Count - 1)
+                {
+                    Assert.Contains("...", emittedRc, StringComparison.Ordinal);
+                }
+            }
+            Assert.Equal(freshReasoning, payloadAssistants[^1]["reasoning_content"]?.GetValue<string>());
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void BuildMessagesPayload_SlidingWindowEviction_InjectsWorkingMemoryWhenStartIndexPositive()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_wm_evict_unit_").FullName;
+        try
+        {
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                IsAgentMode = true
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(new CapturingMockHttpMessageHandler()),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Pinned task" });
+            for (int i = 0; i < 85; i++)
+            {
+                string tcId = $"call_sw_{i}";
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = "",
+                    ToolCalls = [new AgentToolCallRecord { Id = tcId, ToolName = "read_file", ArgumentsJson = "{\"path\":\"a.cs\"}" }]
+                });
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = tcId,
+                    ToolName = "read_file",
+                    Content = $"content_{i}"
+                });
+            }
+            session.WorkingMemory.RecordFact("Critical evicted fact: use ComputeV2");
+
+            var payload = engine.BuildMessagesPayload(session, ws, isSynthesisTurn: false);
+            string sysPrompt = payload[0]["content"]?.GetValue<string>() ?? "";
+            Assert.Contains("Session Working Memory", sysPrompt);
+            Assert.Contains("Critical evicted fact: use ComputeV2", sysPrompt);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AutoCompaction_HardShrinkCheckpoints_ArchiveAndCollapseBetweenStageAndMidTurn()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_autocompact_unit_").FullName;
+        try
+        {
+            // Scenario 1: Turn 1 between-stage checkpoint triggers when >= 160k chars & >= 10 msgs (0 LLM calls when no idle peer!)
+            var mockTurn1 = new CapturingMockHttpMessageHandler();
+            mockTurn1.QueueResponse("Turn 1 completed cleanly after hard shrink.");
+
+            var state0 = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19510/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false
+            };
+            using var console0 = new GlacierConsoleService(ws);
+            using var graph0 = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine0 = new GlacierAgentEngine(
+                new HttpClient(mockTurn1),
+                state0,
+                console0,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph0,
+                enableRoutineRunner: false);
+
+            var s0 = state0.ActiveSession;
+            s0.Messages.Add(new ChatMessage { Role = "user", Content = "Initial task" });
+            for (int i = 0; i < 7; i++)
+            {
+                string id = $"t0_{i}";
+                s0.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = $"Step {i}",
+                    ToolCalls = [new AgentToolCallRecord { Id = id, ToolName = "read_file", ArgumentsJson = "{\"path\":\"src/A.cs\"}" }]
+                });
+                s0.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = id,
+                    ToolName = "read_file",
+                    Content = $"PAYLOAD_{i}_" + new string('X', 24_000)
+                });
+            }
+
+            await engine0.ProcessUserMessageAsync("Continue after between-stage hard shrink");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state0.ExecutionStatus);
+            Assert.Single(mockTurn1.CapturedRequests); // Turn 1 only (0-LLM deterministic auto-compaction)
+            Assert.Equal("user", s0.Messages[0].Role);
+            Assert.Contains("Deterministic Ground-Truth Snapshot", s0.Messages[0].Content);
+            Assert.Contains("Continue after between-stage hard shrink", s0.Messages[0].Content);
+            Assert.Contains("Continue executing the active task immediately from the preserved tail below.", s0.Messages[0].Content);
+            Assert.DoesNotContain("PAYLOAD_0_", mockTurn1.CapturedRequests[0].Content);
+            Assert.True(Directory.Exists(Path.Combine(ws, ".glacier", "studio", "archives")));
+
+            // Scenario 2: Mid-turn checkpoint triggers when promptTokens >= 72_000 on Turn 1 -> Turn 2 hard-shrinks with 0 LLM calls and preserves 6-msg tail
+            var mockTier1 = new CapturingMockHttpMessageHandler();
+            mockTier1.QueueResponse("<tool_call>{\"name\":\"list_directory\",\"arguments\":{\"path\":\".\"}}</tool_call>", promptTokens: 74_000);
+            mockTier1.QueueResponse("Tier 1 finished cleanly.");
+
+            var state1 = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19511/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false,
+                MaxAgentTurns = 10
+            };
+            using var console1 = new GlacierConsoleService(ws);
+            using var graph1 = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine1 = new GlacierAgentEngine(
+                new HttpClient(mockTier1),
+                state1,
+                console1,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph1,
+                enableRoutineRunner: false);
+
+            var s1 = state1.ActiveSession;
+            s1.Messages.Add(new ChatMessage { Role = "user", Content = "Multi-turn history" });
+            for (int i = 0; i < 7; i++)
+            {
+                s1.Messages.Add(new ChatMessage { Role = "user", Content = $"User msg {i}" });
+                s1.Messages.Add(new ChatMessage { Role = "assistant", Content = $"Assistant msg {i}" });
+            }
+
+            await engine1.ProcessUserMessageAsync("Inspect workspace root");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state1.ExecutionStatus);
+            Assert.Equal(2, mockTier1.CapturedRequests.Count); // Turn 1, Turn 2 (0-LLM deterministic auto-compaction)
+            Assert.Contains("Deterministic Ground-Truth Snapshot", s1.Messages[0].Content);
+            Assert.Contains("Tier 1 finished cleanly.", s1.Messages.Last().Content);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task FileOscillationDetector_EditAFailEditBFailRevertA_InjectsWarningBumpsTemperatureAndForcesSynthesisOnRepeat()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_oscillation_unit_").FullName;
+        try
+        {
+            string targetFile = Path.Combine(ws, "Target.txt");
+            File.WriteAllText(targetFile, "init");
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            // Turn 1: write version A
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"Target.txt\",\"content\":\"version_A\"}}</tool_call>");
+            // Turn 2: fail command (exit 1)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"exit 1\"}}</tool_call>");
+            // Turn 3: write version B
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"Target.txt\",\"content\":\"version_B\"}}</tool_call>");
+            // Turn 4: fail command (exit 1)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"exit 1\"}}</tool_call>");
+            // Turn 5: revert to version A -> triggers oscillation #1 ([Oscillation detected], bumps Turn 6 temperature >= 0.6)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"Target.txt\",\"content\":\"version_A\"}}</tool_call>");
+            // Turn 6: revert to version B -> triggers oscillation #2 ([Oscillation detected], bumps Turn 7 temperature >= 0.6)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"Target.txt\",\"content\":\"version_B\"}}</tool_call>");
+            // Turn 7: revert to version A -> triggers oscillation #3 (forces synthesis on Turn 8, bumps Turn 8 temperature >= 0.6)
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"Target.txt\",\"content\":\"version_A\"}}</tool_call>");
+            // Turn 8 (forced synthesis): final answer
+            mockHttp.QueueResponse("Stopped oscillating and synthesized root cause.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19512/v1",
+                Temperature = 0.2f,
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false,
+                MaxAgentTurns = 12
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            await engine.ProcessUserMessageAsync("Fix Target.txt until exit 0");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            Assert.Equal(8, mockHttp.CapturedRequests.Count);
+
+            // Verify Turn 5 and Turn 6 tool results received [Oscillation detected] (counts 1 and 2 warn instead of terminating)
+            var toolMsgs = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Equal(7, toolMsgs.Count);
+            Assert.Contains("[Oscillation detected]", toolMsgs[4].Content);
+            Assert.Contains("[Oscillation detected]", toolMsgs[5].Content);
+
+            // Turn 5 (index 4) used base temperature (0.2), Turn 6 (index 5) and Turn 7 (index 6) bumped to >= 0.6 with tools still enabled!
+            using var turn5Doc = JsonDocument.Parse(mockHttp.CapturedRequests[4].Content);
+            double temp5 = turn5Doc.RootElement.GetProperty("temperature").GetDouble();
+            Assert.True(temp5 < 0.3, $"Expected base temperature before oscillation, got {temp5}");
+
+            using var turn6Doc = JsonDocument.Parse(mockHttp.CapturedRequests[5].Content);
+            Assert.True(turn6Doc.RootElement.TryGetProperty("tools", out _));
+            double temp6 = turn6Doc.RootElement.GetProperty("temperature").GetDouble();
+            Assert.True(temp6 >= 0.6, $"Expected recovery temperature >= 0.6 after oscillation #1, got {temp6}");
+
+            using var turn7Doc = JsonDocument.Parse(mockHttp.CapturedRequests[6].Content);
+            Assert.True(turn7Doc.RootElement.TryGetProperty("tools", out _));
+            double temp7 = turn7Doc.RootElement.GetProperty("temperature").GetDouble();
+            Assert.True(temp7 >= 0.6, $"Expected recovery temperature >= 0.6 after oscillation #2, got {temp7}");
+
+            // Turn 8 (index 7) was forced into synthesis mode (no tools property) with bumped temperature >= 0.6
+            using var turn8Doc = JsonDocument.Parse(mockHttp.CapturedRequests[7].Content);
+            Assert.False(turn8Doc.RootElement.TryGetProperty("tools", out _));
+            double temp8 = turn8Doc.RootElement.GetProperty("temperature").GetDouble();
+            Assert.True(temp8 >= 0.6, $"Expected recovery temperature >= 0.6 after oscillation #3, got {temp8}");
+            string turn8Sys = turn8Doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString() ?? "";
+            Assert.Contains("PHASE 4: EXECUTIVE SYNTHESIS", turn8Sys);
+            Assert.Contains("HONESTY INVARIANT", turn8Sys);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task HardShrinkCheckpoint_RespectsThresholdAnd10TurnCooldown_PreventsConsecutiveTurnThrashing()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_tier0_cooldown_unit_").FullName;
+        try
+        {
+            // Part 1: History below 160k chars does NOT trigger Turn 1 hard shrink
+            var mockSmall = new CapturingMockHttpMessageHandler();
+            mockSmall.QueueResponse("Small history ignored cleanly.");
+
+            var stateSmall = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19512/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false
+            };
+            using var consoleSmall = new GlacierConsoleService(ws);
+            using var graphSmall = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engineSmall = new GlacierAgentEngine(
+                new HttpClient(mockSmall),
+                stateSmall,
+                consoleSmall,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graphSmall,
+                enableRoutineRunner: false);
+
+            var sSmall = stateSmall.ActiveSession;
+            sSmall.Messages.Add(new ChatMessage { Role = "user", Content = "Context padding " + new string('P', 40_000) });
+            sSmall.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                Content = "Reading A.cs",
+                ToolCalls = [new AgentToolCallRecord { Id = "small_1", ToolName = "read_file", ArgumentsJson = "{\"path\":\"src/A.cs\"}" }]
+            });
+            sSmall.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "small_1",
+                ToolName = "read_file",
+                Content = "SMALL_PAYLOAD_" + new string('S', 1_500)
+            });
+            for (int i = 0; i < 6; i++)
+            {
+                sSmall.Messages.Add(new ChatMessage { Role = "user", Content = $"Tail user {i}" });
+                sSmall.Messages.Add(new ChatMessage { Role = "assistant", Content = $"Tail assistant {i}" });
+            }
+
+            await engineSmall.ProcessUserMessageAsync("Proceed");
+
+            Assert.Equal(AgentExecutionStatus.Completed, stateSmall.ExecutionStatus);
+            Assert.Single(mockSmall.CapturedRequests);
+            Assert.Contains("SMALL_PAYLOAD_", mockSmall.CapturedRequests[0].Content);
+            Assert.False(Directory.Exists(Path.Combine(ws, ".glacier", "studio", "archives")));
+
+            // Part 2: 10-turn cooldown prevents Hard-Shrink from firing again on Turn 2/3 after firing on Turn 1
+            File.WriteAllText(Path.Combine(ws, "Big1.txt"), new string('1', 62_000));
+            File.WriteAllText(Path.Combine(ws, "Big2.txt"), new string('2', 62_000));
+
+            var mockCooldown = new CapturingMockHttpMessageHandler();
+            mockCooldown.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Big1.txt\"}}</tool_call>");
+            mockCooldown.QueueResponse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Big2.txt\"}}</tool_call>");
+            mockCooldown.QueueResponse("Completed without thrashing.");
+
+            var stateCooldown = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19513/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false,
+                MaxAgentTurns = 6
+            };
+            using var consoleCooldown = new GlacierConsoleService(ws);
+            using var graphCooldown = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engineCooldown = new GlacierAgentEngine(
+                new HttpClient(mockCooldown),
+                stateCooldown,
+                consoleCooldown,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graphCooldown,
+                enableRoutineRunner: false);
+
+            var sCooldown = stateCooldown.ActiveSession;
+            sCooldown.Messages.Add(new ChatMessage { Role = "user", Content = "Initial task" });
+            for (int i = 0; i < 7; i++)
+            {
+                string id = $"cd_{i}";
+                sCooldown.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = $"Step {i}",
+                    ToolCalls = [new AgentToolCallRecord { Id = id, ToolName = "read_file", ArgumentsJson = "{\"path\":\"src/A.cs\"}" }]
+                });
+                sCooldown.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = id,
+                    ToolName = "read_file",
+                    Content = $"PAYLOAD_{i}_" + new string('X', 24_000)
+                });
+            }
+
+            await engineCooldown.ProcessUserMessageAsync("Continue with cooldown check");
+
+            Assert.Equal(AgentExecutionStatus.Completed, stateCooldown.ExecutionStatus);
+            // Turn 1 deterministic hard-shrink (0 LLM calls) + Turn 1 (1) + Turn 2 (1) + Turn 3 (1) = 3 requests; no Turn 3 re-compaction within 10-turn cooldown
+            Assert.Equal(3, mockCooldown.CapturedRequests.Count);
+
+            string archivesDir = Path.Combine(ws, ".glacier", "studio", "archives");
+            Assert.Single(Directory.GetFiles(archivesDir, "*.md"));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task EditFile_NoOpGuard_RejectsIdenticalTextAndDoesNotFalseTripOscillation()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_noop_oscillation_").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(ws, "FixMe.cs"), "public class FixMe { public int X => 1; }");
+
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"FixMe.cs\",\"content\":\"public class FixMe { public int X => 2; }\"}}</tool_call>");
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"exit 1\"}}</tool_call>");
+            // Agent retries edit_file with identical old_text and new_text (no-op) -> must reject with IsSuccess=false and NOT trip [Oscillation detected]
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"FixMe.cs\",\"old_text\":\"public int X => 2;\",\"new_text\":\"public int X => 2;\"}}</tool_call>");
+            // Agent writes identical content via write_file (no-op hash) -> must NOT trip [Oscillation detected]
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"FixMe.cs\",\"content\":\"public class FixMe { public int X => 2; }\"}}</tool_call>");
+            // Real fix
+            mockHttp.QueueResponse("<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"FixMe.cs\",\"old_text\":\"public int X => 2;\",\"new_text\":\"public int X => 3;\"}}</tool_call>");
+            mockHttp.QueueResponse("Applied real fix cleanly.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                SelectedModel = "gpt-test",
+                EndpointUrl = "http://127.0.0.1:19514/v1",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false,
+                MaxAgentTurns = 10
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            await engine.ProcessUserMessageAsync("Fix FixMe.cs");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            var toolMsgs = state.ActiveSession.Messages.Where(m => m.Role == "tool").ToList();
+            Assert.Equal(5, toolMsgs.Count);
+            Assert.True(toolMsgs[2].IsError);
+            Assert.Contains("identical", toolMsgs[2].Content, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(toolMsgs, m => m.Content.Contains("[Oscillation detected]", StringComparison.Ordinal));
+            Assert.Contains("public int X => 3;", File.ReadAllText(Path.Combine(ws, "FixMe.cs")));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Compactor_RoutesToHealthyPeerWithThinkingOff_AndFallsBackDeterministicallyUnder50Ms()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_peer_compactor_").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(ws, "SPEC.md"), "SPEC_TOKEN_99: Zero allocations required.");
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("1. Goal\n- Peer compacted.\n2. Key Interfaces\n- SPEC.md");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                EndpointUrl = "http://192.168.1.200:5055/v1",
+                SelectedModel = "qwen-lead",
+                EnableThinkingMode = true,
+                EnableThinkingOverride = true,
+                ReasoningEffort = "high",
+                StrixTeamEnabled = true,
+                StrixTeamEndpoint = "http://192.168.1.200:8085",
+                StrixTeamStatus = new Glacier.Agent.Llm.StrixTeamStatus
+                {
+                    Enabled = true,
+                    Ok = true,
+                    Members =
+                    [
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "lead", Role = "lead", Model = "qwen-lead", Enabled = true, Healthy = true },
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "beast-108", Role = "worker", Model = "qwen-35b", Enabled = true, Healthy = true },
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "worker-101", Role = "worker", Model = "qwen-14b", Enabled = true, Healthy = true },
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "a7-177", Role = "worker", Model = "gpt-oss-20b", Enabled = true, Healthy = true }
+                    ]
+                },
+                RequireDestructiveApproval = false,
+                IsAgentMode = true
+            };
+
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            var target = engine.ResolveFastCompactorTarget();
+            Assert.True(target.IsPeerOffload);
+            Assert.Equal("http://192.168.1.200:8085", target.EndpointUrl);
+            Assert.Equal("a7-177", target.ModelName);
+
+            var s = state.ActiveSession;
+            s.Messages.Add(new ChatMessage { Role = "user", Content = "Follow SPEC.md" });
+            for (int i = 0; i < 6; i++)
+            {
+                s.Messages.Add(new ChatMessage { Role = "user", Content = $"Msg {i}" });
+                s.Messages.Add(new ChatMessage { Role = "assistant", Content = $"Reply {i}" });
+            }
+
+            await engine.CompactSessionHistoryAsync(s, CancellationToken.None, ws, isAutoCompaction: true);
+
+            Assert.Single(mockHttp.CapturedRequests);
+            var req = mockHttp.CapturedRequests[0];
+            Assert.StartsWith("http://192.168.1.200:8085/v1/chat/completions", req.Url, StringComparison.OrdinalIgnoreCase);
+
+            using var doc = JsonDocument.Parse(req.Content);
+            Assert.Equal("a7-177", doc.RootElement.GetProperty("model").GetString());
+            Assert.False(doc.RootElement.GetProperty("enable_thinking").GetBoolean());
+            Assert.False(doc.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            Assert.Equal("off", doc.RootElement.GetProperty("reasoning_effort").GetString());
+            Assert.Equal(1024, doc.RootElement.GetProperty("max_tokens").GetInt32());
+
+            // Verify fast deterministic fallback (< 50ms) when LLM fails/times out
+            using var failHttp = new HttpClient(new FailingCompactorHandler());
+            state.StrixTeamStatus = null;
+            using var failEngine = new GlacierAgentEngine(
+                failHttp,
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            for (int i = 0; i < 4; i++)
+            {
+                s.Messages.Insert(1, new ChatMessage { Role = "user", Content = $"Extra {i}" });
+                s.Messages.Insert(2, new ChatMessage { Role = "assistant", Content = $"ExtraReply {i}" });
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await failEngine.CompactSessionHistoryAsync(s, CancellationToken.None, ws, isAutoCompaction: true, llmTimeout: TimeSpan.FromMilliseconds(20));
+            sw.Stop();
+
+            Assert.True(sw.ElapsedMilliseconds < 50, $"Deterministic fallback took {sw.ElapsedMilliseconds}ms, expected < 50ms");
+            Assert.Contains("Deterministic Ground-Truth Snapshot", s.Messages[0].Content);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task HardShrinkCheckpoint_Shrinks120KPlusHistoryUnder25K_Preserving6MessageTailAndSpecInfo()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_hardshrink_120k_").FullName;
+        try
+        {
+            var mockHttp = new CapturingMockHttpMessageHandler();
+            mockHttp.QueueResponse("Hard-shrunk successfully.");
+
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.RemoteOpenAI,
+                EndpointUrl = "http://127.0.0.1:19515/v1",
+                SelectedModel = "gpt-test",
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false
+            };
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(mockHttp),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Implement parser strictly per SPEC.md" });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "assistant",
+                Content = "Reading SPEC.md",
+                ToolCalls = [new AgentToolCallRecord { Id = "c_spec", ToolName = "read_file", ArgumentsJson = "{\"path\":\"SPEC.md\"}" }]
+            });
+            session.Messages.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = "c_spec",
+                ToolName = "read_file",
+                Content = "SPEC_CONTRACT_ALPHA: Must keep exact 1-based line numbers."
+            });
+
+            // Add > 160K chars across earlier turns plus clean 6-message active tail
+            for (int i = 0; i < 8; i++)
+            {
+                string id = $"big_{i}";
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = $"Inspecting file {i}",
+                    ToolCalls = [new AgentToolCallRecord { Id = id, ToolName = "read_file", ArgumentsJson = $"{{\"path\":\"src/File{i}.cs\"}}" }]
+                });
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = id,
+                    ToolName = "read_file",
+                    Content = $"LARGE_FILE_{i}_" + new string('D', 21_000)
+                });
+            }
+
+            // Last 6 messages form the active tail (3 user + 3 assistant)
+            for (int t = 0; t < 3; t++)
+            {
+                session.Messages.Add(new ChatMessage { Role = "user", Content = $"ActiveTailUser_{t}" });
+                session.Messages.Add(new ChatMessage { Role = "assistant", Content = $"ActiveTailAssistant_{t}" });
+            }
+
+            Assert.True(StudioContextCompactor.EstimateHistoryChars(session.Messages) > 160_000);
+
+            await engine.ProcessUserMessageAsync("ActiveTailFinalPrompt");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            // Note: ProcessUserMessageAsync appended "ActiveTailFinalPrompt" + final assistant reply, so at Turn 1 checkpoint
+            // the tail of 6 messages before Turn 1 had ActiveTailUser_0..ActiveTailFinalPrompt; total history must be < 25K chars!
+            int postShrinkChars = StudioContextCompactor.EstimateHistoryChars(session.Messages);
+            Assert.True(postShrinkChars < 25_000, $"Expected < 25,000 chars after hard shrink, got {postShrinkChars}");
+
+            string handoff = session.Messages[0].Content;
+            Assert.Contains("SPEC_CONTRACT_ALPHA", handoff);
+            Assert.Contains("Deterministic Ground-Truth Snapshot", handoff);
+
+            // Verify 6-message active tail at checkpoint was preserved
+            Assert.Contains(session.Messages, m => m.Content.Contains("ActiveTailUser_1", StringComparison.Ordinal));
+            Assert.Contains(session.Messages, m => m.Content.Contains("ActiveTailAssistant_2", StringComparison.Ordinal));
+            Assert.Contains(session.Messages, m => m.Content.Contains("ActiveTailFinalPrompt", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task AsyncPeerPreWarm_OffloadsToPeerAt85K_AndConsumedAtMidTurnHardShrink()
+    {
+        string ws = Directory.CreateTempSubdirectory("glacier_peer_prewarm_").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(ws, "ChunkA.txt"), "CHUNK_A_" + new string('A', 26_000));
+            File.WriteAllText(Path.Combine(ws, "ChunkB.txt"), "CHUNK_B_" + new string('B', 32_000));
+
+            var routingHandler = new PreWarmRoutingMockHandler();
+            var state = new GlacierStudioState(ws)
+            {
+                Provider = ModelServerProvider.LocalGlacierInference,
+                EndpointUrl = "http://192.168.1.200:5055/v1",
+                SelectedModel = "lead-model",
+                StrixTeamEnabled = true,
+                StrixTeamEndpoint = "http://192.168.1.200:8085",
+                StrixTeamStatus = new Glacier.Agent.Llm.StrixTeamStatus
+                {
+                    Enabled = true,
+                    Ok = true,
+                    Members =
+                    [
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "lead", Role = "lead", Model = "lead-model", Enabled = true, Healthy = true },
+                        new Glacier.Agent.Llm.StrixTeamMemberStatus { Id = "a7-177", Role = "worker", Model = "gpt-oss-20b", Enabled = true, Healthy = true }
+                    ]
+                },
+                IsAgentMode = true,
+                RequireDestructiveApproval = false,
+                BypassIntentRouter = true,
+                EnableMemory = false,
+                EnableSkills = false,
+                PersistSessions = false,
+                MaxAgentTurns = 6
+            };
+
+            using var console = new GlacierConsoleService(ws);
+            using var graph = new GlacierWorkspaceGraphService(ws, new WorkspaceRagOptions { EnableNpuEmbeddings = false });
+            using var engine = new GlacierAgentEngine(
+                new HttpClient(routingHandler),
+                state,
+                console,
+                new GlacierDocTreePreviewService(ws),
+                new GlacierMcpManager(ws),
+                graphService: graph,
+                enableRoutineRunner: false);
+
+            var session = state.ActiveSession;
+            // Start under 160K (~148K) so Turn 1 doesn't trigger between-stage compact; Turn 1 reads ChunkA+ChunkB (~48K -> >=180K)
+            // -> Turn 2 pre-warms peer and returns prompt_tokens=74000 -> Turn 3 consumes pre-warm at mid-turn hard-shrink!
+            session.Messages.Add(new ChatMessage { Role = "user", Content = "Start prewarm test" });
+            for (int i = 0; i < 6; i++)
+            {
+                string id = $"pw_{i}";
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = $"Step {i}",
+                    ToolCalls = [new AgentToolCallRecord { Id = id, ToolName = "read_file", ArgumentsJson = "{\"path\":\"src/Init.cs\"}" }]
+                });
+                session.Messages.Add(new ChatMessage
+                {
+                    Role = "tool",
+                    ToolCallId = id,
+                    ToolName = "read_file",
+                    Content = $"INIT_{i}_" + new string('I', 24_500)
+                });
+            }
+
+            await engine.ProcessUserMessageAsync("Read ChunkA then ChunkB");
+
+            Assert.Equal(AgentExecutionStatus.Completed, state.ExecutionStatus);
+            Assert.True(routingHandler.PeerCompactorBodies.Count == 1, $"Expected exactly 1 peer pre-warm request, got {routingHandler.PeerCompactorBodies.Count}");
+            Assert.Contains("PREWARM_PEER_SUMMARY", state.ActiveSession.Messages[0].Content);
+        }
+        finally
+        {
+            try { Directory.Delete(ws, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class PreWarmRoutingMockHandler : HttpMessageHandler
+    {
+        private int _leadTurn;
+        public List<string> PeerCompactorBodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? "";
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : "";
+            using var doc = JsonDocument.Parse(body);
+            string model = doc.RootElement.GetProperty("model").GetString() ?? "";
+
+            string replyText;
+            int promptTokens = 0;
+            if (url.Contains(":8085", StringComparison.Ordinal) && model == "a7-177")
+            {
+                PeerCompactorBodies.Add(body);
+                replyText = "1. Goal\n- PREWARM_PEER_SUMMARY";
+            }
+            else
+            {
+                int turn = Interlocked.Increment(ref _leadTurn);
+                if (turn == 1)
+                {
+                    replyText =
+                        "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"ChunkA.txt\"}}</tool_call>\n" +
+                        "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"ChunkB.txt\"}}</tool_call>";
+                }
+                else if (turn == 2)
+                {
+                    promptTokens = 74_000;
+                    replyText = "<tool_call>{\"name\":\"list_directory\",\"arguments\":{\"path\":\".\"}}</tool_call>";
+                }
+                else
+                {
+                    replyText = "Finished after consuming peer pre-warm.";
+                }
+            }
+
+            object payloadObj = promptTokens > 0
+                ? new
+                {
+                    choices = new[] { new { delta = new { content = replyText } } },
+                    usage = new { prompt_tokens = promptTokens, completion_tokens = 20, total_tokens = promptTokens + 20 }
+                }
+                : new
+                {
+                    choices = new[] { new { delta = new { content = replyText } } }
+                };
+            var chunk = JsonSerializer.Serialize(payloadObj);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"data: {chunk}\n\ndata: [DONE]\n\n", Encoding.UTF8, "text/event-stream")
+            };
+        }
+    }
+
+    private sealed class FailingCompactorHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => throw new HttpRequestException("Simulated fast endpoint failure");
     }
 }

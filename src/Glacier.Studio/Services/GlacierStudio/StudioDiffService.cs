@@ -217,8 +217,8 @@ public sealed class StudioDiffService
         int cap = maxLines <= 0 ? int.MaxValue : Math.Max(4, maxLines);
 
         bool isNewFile = beforeText == null;
-        string normalizedAfter = NormalizeNewlines(afterText ?? "");
-        string normalizedBefore = NormalizeNewlines(beforeText ?? "");
+        string normalizedAfter = NormalizeForDiff(afterText ?? "");
+        string normalizedBefore = NormalizeForDiff(beforeText ?? "");
 
         if (!isNewFile && string.Equals(normalizedBefore, normalizedAfter, StringComparison.Ordinal))
         {
@@ -381,9 +381,10 @@ public sealed class StudioDiffService
             if (ContainsBinaryNullByte(headShowRes.StdOut))
                 return null;
 
-            string headText = headShowRes.StdOut.Length > _maxBaselineChars
-                ? headShowRes.StdOut[.._maxBaselineChars]
-                : headShowRes.StdOut;
+            string rawHead = StripLeadingBom(headShowRes.StdOut);
+            string headText = rawHead.Length > _maxBaselineChars
+                ? rawHead[.._maxBaselineChars]
+                : rawHead;
             return BuildUnifiedDiff(gitRelPath, headText, afterText, source: DiffSource.GitHeadFallback);
         }
 
@@ -763,6 +764,12 @@ public sealed class StudioDiffService
         }
         return norm;
     }
+
+    private static string StripLeadingBom(string text)
+        => text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+
+    private static string NormalizeForDiff(string text)
+        => NormalizeNewlines(StripLeadingBom(text));
 
     private static string NormalizeNewlines(string text)
         => text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal);

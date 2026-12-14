@@ -36,6 +36,13 @@
                                 title="Edit prompt and replay turn">
                             Edit
                         </button>
+                        <button type="button"
+                                class="gs-msg-footer-fork-btn"
+                                data-testid="fork-turn-btn"
+                                @onclick="() => OnForkTurn.InvokeAsync(userMsg.Id)"
+                                title="Fork conversation from this turn">
+                            Fork
+                        </button>
                     }
                     <button type="button"
                             class="gs-msg-footer-copy-btn"
@@ -176,6 +183,16 @@ else
                         title="Copy full response turn to clipboard">
                     @(CopiedMessageId == turnId ? "Copied" : "Copy response")
                 </button>
+                @if (!StudioState.IsExecutingTurn)
+                {
+                    <button type="button"
+                            class="gs-msg-footer-fork-btn"
+                            data-testid="fork-turn-btn"
+                            @onclick="() => OnForkTurn.InvokeAsync(lastMsg.Id)"
+                            title="Fork conversation from this turn">
+                        Fork
+                    </button>
+                }
                 @if (IsLastTurn && !isActiveBuildingTurn && !StudioState.IsExecutingTurn)
                 {
                     <button type="button"
@@ -211,6 +228,7 @@ else
     [Parameter] public EventCallback<(string Text, string Id)> OnCopyText { get; set; }
     [Parameter] public EventCallback OnRegenerateTurn { get; set; }
     [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
+    [Parameter] public EventCallback<string> OnForkTurn { get; set; }
 
     private readonly HashSet<string> _toggledThinkingIds = new();
     private readonly Dictionary<string, bool> _toolExpandedOverrides = new();

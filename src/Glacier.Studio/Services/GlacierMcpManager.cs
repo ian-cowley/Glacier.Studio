@@ -38,13 +38,16 @@ public class GlacierMcpManager : IAsyncDisposable, IDisposable
         }
     }
 
-    public GlacierMcpManager(string? workspaceRoot = null)
+    public GlacierMcpManager(string? workspaceRoot = null, bool discoverServers = true)
     {
         _workspaceRoot = !string.IsNullOrEmpty(workspaceRoot) && Directory.Exists(workspaceRoot)
             ? Path.GetFullPath(workspaceRoot)
             : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
 
-        DiscoverConfiguredServers();
+        if (discoverServers)
+        {
+            DiscoverConfiguredServers();
+        }
     }
 
     public void DiscoverConfiguredServers()

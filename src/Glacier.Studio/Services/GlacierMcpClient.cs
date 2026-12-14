@@ -38,6 +38,8 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     private volatile bool _isStarted = false;
     private volatile bool _isInitialized = false;
     private volatile bool _isDisposed = false;
+    private volatile bool _stdoutClosed = false;
+    private Exception? _stdoutCloseException;
 
     private static readonly string[] SensitiveEnvTokens =
     [
@@ -84,6 +86,8 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         }
     }
     public bool IsInitialized => _isInitialized;
+    internal int PendingRequestCount => _pendingRequests.Count;
+    internal bool IsStdoutClosed => _stdoutClosed;
 
     public GlacierMcpClient(
         string serverName,
@@ -135,6 +139,8 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
 
             if (_inputStream != null && _outputStream != null)
             {
+                _stdoutClosed = false;
+                Volatile.Write(ref _stdoutCloseException, null);
                 _isStarted = true;
                 _streamReader = new StreamReader(_inputStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
                 _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
@@ -198,6 +204,8 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
                 throw new InvalidOperationException($"Failed to spawn MCP server '{_serverName}' with command '{_command}': {ex.Message}", ex);
             }
 
+            _stdoutClosed = false;
+            Volatile.Write(ref _stdoutCloseException, null);
             _process = proc;
             proc.BeginErrorReadLine();
             _stdoutReaderTask = Task.Run(() => ReadStdoutLoopAsync(_cts.Token));
@@ -214,6 +222,7 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         var stdout = _streamReader ?? _process?.StandardOutput;
         if (stdout == null) return;
 
+        Exception? readerError = null;
         try
         {
             while (!ct.IsCancellationRequested && IsRunning)
@@ -227,15 +236,27 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
                 {
                     using var doc = JsonDocument.Parse(line);
                     var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
+                    {
+                        Trace.TraceInformation($"[GlacierMcpClient:{_serverName}] Ignored non-object JSON stdout frame ({root.ValueKind}).");
+                        continue;
+                    }
 
                     if (root.TryGetProperty("method", out var methodElem) &&
                         root.TryGetProperty("id", out var reqIdElem))
                     {
+                        if (methodElem.ValueKind != JsonValueKind.String)
+                        {
+                            Trace.TraceInformation($"[GlacierMcpClient:{_serverName}] Ignored malformed JSON-RPC request frame with non-string method.");
+                            continue;
+                        }
                         string serverMethod = methodElem.GetString() ?? "";
                         JsonElement clonedId = reqIdElem.Clone();
                         _ = SendServerMethodNotFoundAsync(clonedId, serverMethod, ct);
                     }
-                    else if (root.TryGetProperty("id", out var idElem) && idElem.TryGetInt64(out long id))
+                    else if (root.TryGetProperty("id", out var idElem) &&
+                             idElem.ValueKind == JsonValueKind.Number &&
+                             idElem.TryGetInt64(out long id))
                     {
                         if (_pendingRequests.TryRemove(id, out var tcs))
                         {
@@ -260,12 +281,17 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         }
         catch (Exception ex)
         {
-            FailAllPendingRequests(new IOException($"MCP server '{_serverName}' stdout reader error: {ex.Message}", ex));
+            readerError = new IOException($"MCP server '{_serverName}' stdout reader error: {ex.Message}", ex);
         }
         finally
         {
             string lastStderr = GetRecentStderr();
-            FailAllPendingRequests(new IOException($"MCP server '{_serverName}' process terminated or closed stdout. Recent stderr:\n{lastStderr}"));
+            Exception closeEx = readerError ??
+                new IOException($"MCP server '{_serverName}' process terminated or closed stdout. Recent stderr:\n{lastStderr}");
+            Volatile.Write(ref _stdoutCloseException, closeEx);
+            _stdoutClosed = true;
+            Interlocked.MemoryBarrier();
+            FailAllPendingRequests(closeEx);
         }
     }
 
@@ -329,6 +355,13 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     public async Task<JsonElement> SendRequestAsync(string method, object? parameters, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        ct.ThrowIfCancellationRequested();
+
+        if (_stdoutClosed)
+        {
+            throw Volatile.Read(ref _stdoutCloseException)
+                ?? new IOException($"MCP server '{_serverName}' closed stdout unexpectedly.");
+        }
 
         if (!IsRunning)
         {
@@ -338,6 +371,14 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         long id = Interlocked.Increment(ref _nextRequestId);
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingRequests[id] = tcs;
+        Interlocked.MemoryBarrier();
+
+        if (_stdoutClosed)
+        {
+            _pendingRequests.TryRemove(id, out _);
+            throw Volatile.Read(ref _stdoutCloseException)
+                ?? new IOException($"MCP server '{_serverName}' closed stdout unexpectedly.");
+        }
 
         var requestObj = new Dictionary<string, object?>
         {
@@ -354,23 +395,42 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         string json = JsonSerializer.Serialize(requestObj);
         byte[] payloadBytes = Encoding.UTF8.GetBytes(json + "\n");
 
-        await _stdinLock.WaitAsync(ct).ConfigureAwait(false);
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        bool lockAcquired = false;
         try
         {
+            await _stdinLock.WaitAsync(writeCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(nameof(GlacierMcpClient));
+            }
+            if (_stdoutClosed)
+            {
+                throw Volatile.Read(ref _stdoutCloseException)
+                    ?? new IOException($"MCP server '{_serverName}' closed stdout unexpectedly.");
+            }
+
             if (_outputStream != null)
             {
-                await _outputStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, ct).ConfigureAwait(false);
-                await _outputStream.FlushAsync(ct).ConfigureAwait(false);
+                await _outputStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, writeCts.Token).ConfigureAwait(false);
+                await _outputStream.FlushAsync(writeCts.Token).ConfigureAwait(false);
             }
             else if (_process?.StandardInput != null)
             {
-                await _process.StandardInput.BaseStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, ct).ConfigureAwait(false);
-                await _process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
+                await _process.StandardInput.BaseStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, writeCts.Token).ConfigureAwait(false);
+                await _process.StandardInput.BaseStream.FlushAsync(writeCts.Token).ConfigureAwait(false);
             }
             else
             {
                 throw new InvalidOperationException($"StandardInput is not available for '{_serverName}'.");
             }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && _isDisposed)
+        {
+            _pendingRequests.TryRemove(id, out _);
+            throw new ObjectDisposedException(nameof(GlacierMcpClient));
         }
         catch
         {
@@ -379,23 +439,30 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _stdinLock.Release();
+            if (lockAcquired)
+            {
+                _stdinLock.Release();
+            }
         }
 
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token, _cts.Token);
 
         using var registration = linkedCts.Token.Register(() =>
         {
             if (_pendingRequests.TryRemove(id, out var removedTcs))
             {
-                if (timeoutCts.IsCancellationRequested)
+                if (ct.IsCancellationRequested)
+                {
+                    removedTcs.TrySetCanceled(ct);
+                }
+                else if (timeoutCts.IsCancellationRequested)
                 {
                     removedTcs.TrySetException(new TimeoutException($"Request '{method}' (id: {id}) to MCP server '{_serverName}' timed out after 45s. Stderr: {GetRecentStderr()}"));
                 }
                 else
                 {
-                    removedTcs.TrySetCanceled(ct);
+                    removedTcs.TrySetException(new ObjectDisposedException(nameof(GlacierMcpClient)));
                 }
             }
         });
@@ -411,10 +478,26 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
             throw;
         }
 
-        if (response.TryGetProperty("error", out var errorProp))
+        if (response.TryGetProperty("error", out var errorProp) &&
+            errorProp.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
         {
-            int code = errorProp.TryGetProperty("code", out var codeProp) ? codeProp.GetInt32() : -32000;
-            string message = errorProp.TryGetProperty("message", out var msgProp) ? msgProp.GetString() ?? "Unknown error" : errorProp.ToString();
+            int code = -32000;
+            string message = errorProp.ToString();
+            if (errorProp.ValueKind == JsonValueKind.Object)
+            {
+                if (errorProp.TryGetProperty("code", out var codeProp) &&
+                    codeProp.ValueKind == JsonValueKind.Number &&
+                    codeProp.TryGetInt32(out int parsedCode))
+                {
+                    code = parsedCode;
+                }
+                if (errorProp.TryGetProperty("message", out var msgProp))
+                {
+                    message = msgProp.ValueKind == JsonValueKind.String
+                        ? msgProp.GetString() ?? "Unknown error"
+                        : msgProp.ToString();
+                }
+            }
             throw new McpRpcException(code, message);
         }
 
@@ -432,6 +515,13 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
     public async Task SendNotificationAsync(string method, object? parameters = null, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_isDisposed, this);
+        ct.ThrowIfCancellationRequested();
+
+        if (_stdoutClosed)
+        {
+            throw Volatile.Read(ref _stdoutCloseException)
+                ?? new IOException($"MCP server '{_serverName}' closed stdout unexpectedly.");
+        }
 
         if (!IsRunning)
         {
@@ -452,27 +542,48 @@ public class GlacierMcpClient : IAsyncDisposable, IDisposable
         string json = JsonSerializer.Serialize(notificationObj);
         byte[] payloadBytes = Encoding.UTF8.GetBytes(json + "\n");
 
-        await _stdinLock.WaitAsync(ct).ConfigureAwait(false);
+        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        bool lockAcquired = false;
         try
         {
+            await _stdinLock.WaitAsync(writeCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(nameof(GlacierMcpClient));
+            }
+            if (_stdoutClosed)
+            {
+                throw Volatile.Read(ref _stdoutCloseException)
+                    ?? new IOException($"MCP server '{_serverName}' closed stdout unexpectedly.");
+            }
+
             if (_outputStream != null)
             {
-                await _outputStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, ct).ConfigureAwait(false);
-                await _outputStream.FlushAsync(ct).ConfigureAwait(false);
+                await _outputStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, writeCts.Token).ConfigureAwait(false);
+                await _outputStream.FlushAsync(writeCts.Token).ConfigureAwait(false);
             }
             else if (_process?.StandardInput != null)
             {
-                await _process.StandardInput.BaseStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, ct).ConfigureAwait(false);
-                await _process.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
+                await _process.StandardInput.BaseStream.WriteAsync(payloadBytes, 0, payloadBytes.Length, writeCts.Token).ConfigureAwait(false);
+                await _process.StandardInput.BaseStream.FlushAsync(writeCts.Token).ConfigureAwait(false);
             }
             else
             {
                 throw new InvalidOperationException($"StandardInput is not available for '{_serverName}'.");
             }
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && _isDisposed)
+        {
+            throw new ObjectDisposedException(nameof(GlacierMcpClient));
+        }
         finally
         {
-            _stdinLock.Release();
+            if (lockAcquired)
+            {
+                _stdinLock.Release();
+            }
         }
     }
 

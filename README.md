@@ -43,7 +43,8 @@ dotnet run --project src/Glacier.Studio/Glacier.Studio.csproj -c Release
 
 | Area | Modules & Services | Highlights |
 | :--- | :--- | :--- |
-| **Chat, Replay & Approvals** | `GlacierAgentEngine`, `MessageTurnCard`, `ToolApprovalBanner` | Prefix-cached prompts, `32K / 24 msgs` history, `Think`/`Fast` mode, `Regenerate` / `Edit & Replay`, **Ask**/**Auto** tool gating, Strix `Direct` / `Team N×` SSE dispatch |
+| **Chat, Replay & Approvals** | `GlacierAgentEngine`, `MessageTurnCard`, `ToolApprovalBanner` | KV-pinned prompts, interleaved `reasoning_content`, `Think`/`Fast` mode, `Regenerate` / `Edit & Replay`, **Ask**/**Auto** gating, Strix `Direct` / `Team N×` SSE dispatch, loop/oscillation/honesty guards |
+| **Headless CLI & Compaction** | `StudioHeadlessRunner`, `StudioContextCompactor`, `StudioFileToolExecutor` | `--headless --json-events --session-id --team`, BM25+MMR information-theoretic compaction (`48K`/`72K` `131K`-tuned thresholds, bounded tail thinking), line-indexed `.glacier/studio/archives/`, `start_line`/`end_line` reads, session forking |
 | **Memory, Skills & Routines** | `StudioMemoryService`, `StudioSkillsService`, `StudioRoutinesService` | Curated `USER.md` & `MEMORY.md`, `Glacier.MemEx` consolidation with opt-in NPU embeddings, BM25 session search, `SKILL.md` manager, persistent `/schedule` routines |
 | **Files, Diffs & Graph** | `DocumentPreviewTab`, `StudioDiffService`, `GlacierWorkspaceGraphService` | Workspace tree, unified `git diff HEAD` viewer, atomic inline **Raw** editing, background C# symbol graph, live **System** cockpit |
 | **Security & Theme Contract** | `StudioSecretProtector`, `studioInterop.js`, `StudioThemeService` | DPAPI / AES-256-GCM V3 AAD (`"GST\x03"`) keys, `.env*`/vault secret guards, SSRF-hardened web invoker, zero-`eval` JS, 5 allowlisted accents (`Glacial Cyan` default) |
@@ -58,6 +59,7 @@ dotnet run --project src/Glacier.Studio/Glacier.Studio.csproj -c Release
 - [User Manual](docs/manual.md) — workspace panes, composer pills, Memory/Skills/Routines modals, 6-tab Settings, built-in tools, and secret boundaries
 - [Architecture](docs/architecture.md) — modular Blazor layout, zero-`eval` JS interop, `GlacierIntentRouter`, `Studio*` services, and `v1.5.0` dependency graph
 - [Brand Guidelines](docs/brand-guidelines.md) and [Changelog](CHANGELOG.md) — Glacier Crest SVG mark, Obsidian/Glacial Cyan tokens, and release history (`v1.3.3`–`v1.5.0`)
+- [v1.6 Harness Architecture RFC](docs/GLACIER_STUDIO_V16_RFC.md) — headless execution, KV-pinned compaction, interleaved thinking, and file/loop hardening design notes
 
 ## Part of the Glacier Ecosystem
 

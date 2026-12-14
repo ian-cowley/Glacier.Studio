@@ -40,7 +40,8 @@
                OnQuickCommand="ExecuteQuickActionAsync"
                OnCancelExecution="CancelExecution"
                OnRegenerateTurn="RegenerateTurnAsync"
-               OnEditAndReplay="EditAndReplayAsync" />
+               OnEditAndReplay="EditAndReplayAsync"
+               OnForkTurn="ForkTurn" />
 
     @if (StudioState.IsRightPanelOpen)
     {
@@ -377,6 +378,12 @@
 
         await AgentEngine.ProcessUserMessageAsync(prompt);
         await StudioState.SaveSessionToDiskAsync(StudioState.ActiveSession);
+    }
+
+    private void ForkTurn(string messageId)
+    {
+        if (StudioState.IsExecutingTurn || string.IsNullOrWhiteSpace(messageId)) return;
+        StudioState.ForkSessionAtMessage(StudioState.ActiveSession.Id, messageId);
     }
 
     private async Task ExecuteQuickActionAsync(string slashCommand)

@@ -23,6 +23,7 @@ namespace Glacier.Studio.Services;
 
 public sealed class WorkspaceRagOptions
 {
+    public bool EnableBackgroundBootstrap { get; init; } = true;
     public bool EnableNpuEmbeddings { get; init; } = true;
     public string? EmbeddingEndpoint { get; init; }
     public string? EmbeddingModelId { get; init; }
@@ -209,7 +210,10 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             _customIndex = new VectorIndex(_customStorage);
         }
 
-        StartBackgroundBootstrap();
+        if (_options.EnableBackgroundBootstrap)
+        {
+            StartBackgroundBootstrap();
+        }
     }
 
     private void BeginIndexingScope()
@@ -317,7 +321,10 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             oldCts.Dispose();
         }
 
-        StartBackgroundBootstrap();
+        if (_options.EnableBackgroundBootstrap)
+        {
+            StartBackgroundBootstrap();
+        }
     }
 
     public void EnsureBootstrapped() => EnsureBootstrapped(CancellationToken.None, Interlocked.Read(ref _workspaceGeneration));
@@ -457,7 +464,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                         if (string.IsNullOrWhiteSpace(_options.EmbeddingModelId))
                         {
                             using HttpClient? ownedClient = _options.HttpClient == null
-                                ? new HttpClient { Timeout = _options.ProbeTimeout }
+                                ? GlacierStudioHttpClientFactory.CreateClient(_options.ProbeTimeout)
                                 : null;
                             var probed = await NpuSidecarDiscovery.ProbeSingleAsync(
                                 _options.HttpClient ?? ownedClient!,

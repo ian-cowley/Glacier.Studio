@@ -44,7 +44,7 @@ public class GlacierConsoleService : IDisposable
         {
             if (command.Contains(token, StringComparison.OrdinalIgnoreCase))
             {
-                reason = $"Command rejected: disallowed shell metacharacter or substitution '{token}' detected.";
+                reason = $"Command rejected: disallowed shell metacharacter or substitution '{token}' detected. Use search_workspace or read_file (with start_line/end_line) instead of shell search/pipe/redirection commands.";
                 return true;
             }
         }

@@ -81,17 +81,17 @@ public class StudioHarnessHardeningTests : IDisposable
     }
 
     [Fact]
-    public void StudioState_MaxAgentTurns_DefaultsTo50_AndAllowsUpTo100()
+    public void StudioState_MaxAgentTurns_DefaultsTo50_AndAllowsUpTo250()
     {
         var state = new GlacierStudioState(_tempDir);
 
         Assert.Equal(50, state.MaxAgentTurns);
 
-        state.MaxAgentTurns = 100;
-        Assert.Equal(100, state.MaxAgentTurns);
+        state.MaxAgentTurns = 250;
+        Assert.Equal(250, state.MaxAgentTurns);
 
-        state.MaxAgentTurns = 150;
-        Assert.Equal(100, state.MaxAgentTurns);
+        state.MaxAgentTurns = 300;
+        Assert.Equal(250, state.MaxAgentTurns);
     }
 
     [Fact]
@@ -361,7 +361,7 @@ public class StudioHarnessHardeningTests : IDisposable
         string sys1 = payload1[0]["content"]?.GetValue<string>() ?? "";
         Assert.Equal("user", payload1[1]["role"]?.GetValue<string>());
         Assert.Equal("PINNED_PAST_160_SPEC", payload1[1]["content"]?.GetValue<string>());
-        Assert.DoesNotContain("Fact_84", sys1);
+        Assert.Contains("Fact_84", sys1);
 
         session.Messages.Add(new ChatMessage
         {
@@ -386,7 +386,7 @@ public class StudioHarnessHardeningTests : IDisposable
         });
         session.WorkingMemory.RecordFact("Fact_85");
 
-        var payload2 = engine.BuildMessagesPayload(session, _tempDir, isSynthesisTurn: false);
+        var payload2 = engine.BuildMessagesPayload(session, _tempDir, isSynthesisTurn: false, pinnedSystemPrompt: sys1);
         string sys2 = payload2[0]["content"]?.GetValue<string>() ?? "";
 
         Assert.Equal(sys1, sys2);

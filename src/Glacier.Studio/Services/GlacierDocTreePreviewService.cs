@@ -47,11 +47,14 @@ public class GlacierDocTreePreviewService
     }
     public event Action? OnDocumentChanged;
 
-    public GlacierDocTreePreviewService(string? workspaceRoot = null)
+    public GlacierDocTreePreviewService(string? workspaceRoot = null, bool loadDefaultDocument = true)
     {
         _workspaceRoot = !string.IsNullOrEmpty(workspaceRoot) && Directory.Exists(workspaceRoot)
             ? Path.GetFullPath(workspaceRoot)
             : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
+
+        if (!loadDefaultDocument)
+            return;
 
         // Load default document (bounded)
         string defaultPath = Path.Combine(_workspaceRoot, "README.md");
