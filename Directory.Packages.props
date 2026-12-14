@@ -22,7 +22,7 @@
     <PackageVersion Include="Glacier.Rag" Version="1.6.0" />
     <PackageVersion Include="Glacier.Serve" Version="1.11.0" />
     <PackageVersion Include="Glacier.Vector" Version="1.5.0" />
-    <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.0" />
+    <PackageVersion Include="Microsoft.Extensions.Http" Version="11.0.1" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="Microsoft.Playwright" Version="1.66.0" />
     <PackageVersion Include="Photino.Blazor" Version="4.0.13" />
