@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Studio` are documented here.
 
+## v1.5.1 (2026-12-15)
+
+- **Dependency Alignment:** Aligned `Glacier.Gpu` and `Glacier.Vector` package dependencies to `2.0.0`.
+
 ## v1.5.0 (2026-12-10)
 
 - **Glacier Software Brand System (`GlacierBrandMark`, `favicon.svg`, `app.css`, `docs/brand-guidelines.md`):**
