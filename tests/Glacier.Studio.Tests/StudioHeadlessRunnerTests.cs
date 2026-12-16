@@ -428,7 +428,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         string help = StudioHeadlessRunner.GetHelpText();
         Assert.Contains("--chat-only", help);
         Assert.Contains("--reasoning-effort", help);
-        Assert.Contains("off|low|medium|high|xhigh", help);
+        Assert.Contains("off|low|medium|high|xhigh|draft", help);
         Assert.Contains("--repetition-penalty", help);
         Assert.Contains("--strix-endpoint", help);
         Assert.Contains("--isolated", help);
@@ -488,6 +488,9 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
 
         var xhighOpts = StudioHeadlessRunner.ParseOptions(["--reasoning-effort", "XHIGH", "-p", "Hi"]);
         Assert.Equal("xhigh", xhighOpts.ReasoningEffort);
+
+        var draftOpts = StudioHeadlessRunner.ParseOptions(["--reasoning-effort", "DRAFT", "-p", "Hi"]);
+        Assert.Equal("draft", draftOpts.ReasoningEffort);
     }
 
     [Fact]
@@ -632,6 +635,42 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         using var reqDoc = JsonDocument.Parse(handler.RequestBodies[0]);
         var root = reqDoc.RootElement;
         Assert.Equal("xhigh", root.GetProperty("reasoning_effort").GetString());
+        Assert.True(root.GetProperty("enable_thinking").GetBoolean());
+        Assert.True(root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+    }
+
+    [Fact]
+    public async Task RunAsync_ReasoningEffortDraft_ParsesCleanly_AndForwardsWirePayload()
+    {
+        string ws = Path.Combine(_tempRoot, "ws_draft");
+        Directory.CreateDirectory(ws);
+
+        using var handler = new StubSseHttpMessageHandler();
+        handler.QueueResponse("Draft answer.");
+        using var client = new HttpClient(handler);
+
+        using var outWriter = new StringWriter();
+        int exit = await StudioHeadlessRunner.RunAsync(
+            [
+                "--headless",
+                "--workspace", ws,
+                "--provider", "RemoteCustom",
+                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--model", "qwen3.6-35b-a3b",
+                "--chat-only",
+                "--no-system-prompt",
+                "--thinking",
+                "--reasoning-effort", "draft",
+                "-p", "Solve quickly"
+            ],
+            outWriter, new StringWriter(), httpClient: client);
+
+        Assert.Equal(0, exit);
+        Assert.Single(handler.RequestBodies);
+
+        using var reqDoc = JsonDocument.Parse(handler.RequestBodies[0]);
+        var root = reqDoc.RootElement;
+        Assert.Equal("draft", root.GetProperty("reasoning_effort").GetString());
         Assert.True(root.GetProperty("enable_thinking").GetBoolean());
         Assert.True(root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
     }
