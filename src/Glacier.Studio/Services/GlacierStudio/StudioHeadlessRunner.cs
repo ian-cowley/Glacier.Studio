@@ -782,6 +782,8 @@ public static class StudioHeadlessRunner
                 state.StrixTeamEndpoint = opts.StrixEndpoint;
             }
 
+            state.DisablePeerCompactorOffload = opts.NoTeam || opts.Isolated || opts.ChatOnly;
+
             if (opts.Team || opts.PreferTeam)
             {
                 state.StrixTeamEnabled = true;
@@ -794,6 +796,13 @@ public static class StudioHeadlessRunner
                 state.StrixTeamEnabled = false;
                 state.AllowAutonomousTeamDispatch = false;
                 state.PreferTeamDispatchMode = false;
+                if (!state.DisablePeerCompactorOffload &&
+                    (httpClient is null || !string.IsNullOrWhiteSpace(opts.StrixEndpoint)))
+                {
+                    await state.ProbePeerCompactorRosterAsync(
+                        cancellationToken,
+                        strixEndpointExplicitlyConfigured: !string.IsNullOrWhiteSpace(opts.StrixEndpoint)).ConfigureAwait(false);
+                }
             }
 
             consoleService = new GlacierConsoleService(workspaceRoot);

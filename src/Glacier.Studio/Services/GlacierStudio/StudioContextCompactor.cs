@@ -716,6 +716,22 @@ internal static class StudioContextCompactor
                 }
                 sb.AppendLine("```");
             }
+
+            if (latestBuildTest.Value.ExitStatus.StartsWith("Failed", StringComparison.OrdinalIgnoreCase))
+            {
+                var recentMutated = ExtractRecentMutatedPaths(messages, maxPaths: 6);
+                sb.AppendLine();
+                sb.AppendLine("#### Pinned Debug State Ledger");
+                if (recentMutated.Count > 0)
+                {
+                    sb.AppendLine($"- **Recently Modified Files**: `{string.Join("`, `", recentMutated)}`");
+                }
+                else
+                {
+                    sb.AppendLine("- **Recently Modified Files**: `(none recorded in active window)`");
+                }
+                sb.AppendLine("- **Recovery Directive**: Read full method bodies and return/initializer statements in the failing/modified files using `read_file(path, start_line, end_line)` BEFORE running further test commands.");
+            }
         }
 
         var failedAttempts = ExtractFailedAttemptsLedger(messages);
@@ -1693,6 +1709,49 @@ internal static class StudioContextCompactor
         string SummaryLine,
         List<string> ErrorLines);
 
+    public static bool HasUnresolvedBuildOrTestFailure(IReadOnlyList<ChatMessage>? messages)
+    {
+        var latest = FindLatestBuildOrTestSummary(messages);
+        return latest != null && latest.Value.ExitStatus.StartsWith("Failed", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static List<string> ExtractRecentMutatedPaths(IReadOnlyList<ChatMessage>? messages, int maxPaths = 6)
+    {
+        var paths = new List<string>();
+        if (messages == null || messages.Count == 0 || maxPaths <= 0)
+            return paths;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = messages.Count - 1; i >= 0 && paths.Count < maxPaths; i--)
+        {
+            var m = messages[i];
+            if (!string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase) || m.ToolCalls is not { Count: > 0 })
+                continue;
+
+            for (int j = m.ToolCalls.Count - 1; j >= 0 && paths.Count < maxPaths; j--)
+            {
+                var tc = m.ToolCalls[j];
+                if (!string.Equals(tc.ToolName, "write_file", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(tc.ToolName, "edit_file", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? rawPath = TryExtractToolCallPath(tc.ArgumentsJson);
+                if (string.IsNullOrWhiteSpace(rawPath))
+                    continue;
+
+                string normalized = StudioMemoryService.RedactSecrets(rawPath.Trim().Replace('\\', '/'), out _);
+                if (seen.Add(normalized))
+                {
+                    paths.Add(normalized);
+                }
+            }
+        }
+
+        return paths;
+    }
+
     private static BuildTestSummary? FindLatestBuildOrTestSummary(IReadOnlyList<ChatMessage>? messages)
     {
         if (messages == null || messages.Count == 0)
@@ -1747,7 +1806,7 @@ internal static class StudioContextCompactor
         return null;
     }
 
-    private static string ExtractCommandString(string argumentsJson)
+    internal static string ExtractCommandString(string argumentsJson)
     {
         if (string.IsNullOrWhiteSpace(argumentsJson))
             return "";
@@ -1765,7 +1824,7 @@ internal static class StudioContextCompactor
         return "";
     }
 
-    private static bool MatchesBuildOrTestCommand(string command)
+    internal static bool MatchesBuildOrTestCommand(string command)
     {
         foreach (string marker in BuildTestCommandMarkers)
         {
@@ -1808,7 +1867,7 @@ internal static class StudioContextCompactor
                 summaryLine = line;
             }
 
-            if (errorLines.Count < 8 && IsCompilerOrTestErrorLine(line))
+            if (errorLines.Count < 16 && IsCompilerOrTestErrorLine(line))
             {
                 errorLines.Add(line.Length > 260 ? line[..260] + "..." : line);
             }
@@ -1837,9 +1896,20 @@ internal static class StudioContextCompactor
         line.StartsWith("Failed ", StringComparison.Ordinal) ||
         line.StartsWith("FAILED ", StringComparison.Ordinal) ||
         line.Contains("Error Message:", StringComparison.OrdinalIgnoreCase) ||
-        line.Contains("Assert.", StringComparison.Ordinal);
+        line.Contains("Assert.", StringComparison.Ordinal) ||
+        line.Contains(":line ", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("Expected:", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("Actual:", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("Traceback (most recent", StringComparison.Ordinal) ||
+        line.Contains("File \"", StringComparison.Ordinal) ||
+        line.Contains("panicked at", StringComparison.Ordinal) ||
+        (line.StartsWith("at ", StringComparison.Ordinal) &&
+         (line.Contains(".cs", StringComparison.OrdinalIgnoreCase) ||
+          line.Contains(".py", StringComparison.OrdinalIgnoreCase) ||
+          line.Contains(".rs", StringComparison.OrdinalIgnoreCase) ||
+          line.Contains(".ts", StringComparison.OrdinalIgnoreCase)));
 
-    private static bool HasNonZeroExitCode(string output)
+    internal static bool HasNonZeroExitCode(string output)
     {
         var m = Regex.Match(output ?? "", @"Exit Code:\s*(-?\d+)", RegexOptions.IgnoreCase);
         return m.Success && m.Groups[1].Value != "0";

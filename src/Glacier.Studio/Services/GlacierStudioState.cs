@@ -650,6 +650,7 @@ public class GlacierStudioState : IDisposable
 
     // Live Strix Team State
     private readonly List<LiveTeamTaskStatus> _liveDispatchTasks = new();
+    public bool DisablePeerCompactorOffload { get; set; }
     public StrixTeamStatus? TeamStatus { get; internal set; }
     public StrixTeamStatus? StrixTeamStatus
     {
@@ -1041,6 +1042,50 @@ public class GlacierStudioState : IDisposable
                 NotifyStateChanged();
             }
         }
+    }
+
+    private static bool IsLoopbackEndpointUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return true;
+
+        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) && uri.IsLoopback;
+    }
+
+    public async Task<StrixTeamStatus?> ProbePeerCompactorRosterAsync(
+        CancellationToken cancellationToken = default,
+        bool strixEndpointExplicitlyConfigured = false)
+    {
+        if (DisablePeerCompactorOffload || cancellationToken.IsCancellationRequested)
+            return null;
+
+        if ((string.IsNullOrWhiteSpace(_strixTeamEndpoint) || !strixEndpointExplicitlyConfigured) &&
+            IsLoopbackEndpointUrl(EndpointUrl))
+        {
+            return null;
+        }
+
+        try
+        {
+            var client = GetOrCreateStrixTeamClient();
+            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            probeCts.CancelAfter(TimeSpan.FromSeconds(2));
+            var status = await client.GetTeamStatusAsync(probe: false, probeCts.Token).ConfigureAwait(false);
+            if (status.Ok && status.Members.Count > 0)
+            {
+                TeamStatus = status;
+                NotifyStateChanged();
+                return status;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+        }
+
+        return null;
     }
 
     public async Task<bool> ReloadStrixTeamAsync(CancellationToken ct = default)
