@@ -4,10 +4,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Bunit;
+using Glacier.Agent.Llm;
 using Glacier.Studio.Components.Chat;
 using Glacier.Studio.Serialization;
 using Glacier.Studio.Services;
@@ -458,5 +463,170 @@ public class StudioHarnessHardeningTests : IDisposable
         Assert.Equal(-1, exitCode);
         Assert.Contains("timed out", output, StringComparison.OrdinalIgnoreCase);
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"Expected timeout cleanup under 8s, got {sw.Elapsed}");
+    }
+
+    [Fact]
+    public void ResolveFastCompactorTarget_UsesDiscoveredPeerWhenStrixTeamDisabled_AndRespectsDisableFlag()
+    {
+        var state = new GlacierStudioState(_tempDir)
+        {
+            EndpointUrl = "http://192.168.1.200:8085/v1",
+            SelectedModel = "lead",
+            StrixTeamEnabled = false,
+            DisablePeerCompactorOffload = false,
+            TeamStatus = new StrixTeamStatus
+            {
+                Ok = true,
+                Members =
+                [
+                    new StrixTeamMemberStatus { Id = "lead", Role = "lead", Enabled = true, Healthy = true },
+                    new StrixTeamMemberStatus { Id = "a7-177", Role = "worker", Enabled = true, Healthy = true }
+                ]
+            }
+        };
+        using var http = new HttpClient();
+        using var console = new GlacierConsoleService(_tempDir);
+        using var engine = new GlacierAgentEngine(http, state, console, new GlacierDocTreePreviewService(_tempDir), new GlacierMcpManager());
+
+        var (_, peerModel, isPeer) = engine.ResolveFastCompactorTarget();
+        Assert.True(isPeer);
+        Assert.Equal("a7-177", peerModel);
+
+        state.DisablePeerCompactorOffload = true;
+        var (_, fallbackModel, isPeerDisabled) = engine.ResolveFastCompactorTarget();
+        Assert.False(isPeerDisabled);
+        Assert.Equal("lead", fallbackModel);
+    }
+
+    [Fact]
+    public async Task AgentEngine_FailingBuildOrTestEscalatesDraftToHigh_AndRestoresOnCleanPass()
+    {
+        var escalateHandler = new ScriptedToolHttpHandler();
+        escalateHandler.EnqueueToolCall("call_f1", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-A\"}");
+        escalateHandler.EnqueueToolCall("call_f2", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-B\"}");
+        escalateHandler.EnqueueToolCall("call_pass", "run_command", "{\"command\":\"echo Passed! dotnet test\"}");
+        escalateHandler.EnqueueText("All tests fixed.");
+
+        using var console1 = new GlacierConsoleService(_tempDir);
+        var state1 = new GlacierStudioState(_tempDir)
+        {
+            EndpointUrl = "http://127.0.0.1:19511/v1",
+            SelectedModel = "lead",
+            ReasoningEffort = "draft",
+            IsAgentMode = true,
+            RequireDestructiveApproval = false,
+            DisableLocalFallback = true
+        };
+        using var engine1 = new GlacierAgentEngine(
+            new HttpClient(escalateHandler),
+            state1,
+            console1,
+            new GlacierDocTreePreviewService(_tempDir),
+            new GlacierMcpManager(_tempDir),
+            enableRoutineRunner: false);
+
+        await engine1.ProcessUserMessageAsync("Fix tests", isScheduled: false);
+
+        Assert.Equal(4, escalateHandler.ReasoningEfforts.Count);
+        Assert.Equal("draft", escalateHandler.ReasoningEfforts[0]);
+        Assert.Equal("high", escalateHandler.ReasoningEfforts[1]);
+        Assert.Equal("high", escalateHandler.ReasoningEfforts[2]);
+        Assert.Equal("draft", escalateHandler.ReasoningEfforts[3]);
+        Assert.Contains(console1.Logs, l => l.Message.Contains("[AdaptiveEffort] Escalated reasoning_effort 'draft' -> 'high'", StringComparison.Ordinal));
+        Assert.Contains(console1.Logs, l => l.Message.Contains("[AdaptiveEffort] Restored reasoning_effort 'high' -> 'draft'", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AgentEngine_RotatingFailingCommands_EscalateAndRestoreOrHaltAt6()
+    {
+        var handler = new ScriptedToolHttpHandler();
+        handler.EnqueueToolCall("c1", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-A\"}");
+        handler.EnqueueToolCall("c2", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-B\"}");
+        handler.EnqueueToolCall("c3", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-C\"}");
+        handler.EnqueueToolCall("c4", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-D\"}");
+        handler.EnqueueToolCall("c5", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-E\"}");
+        handler.EnqueueToolCall("c6", "run_command", "{\"command\":\"dotnet test --nonexistent-filter-F\"}");
+        handler.EnqueueText("Stopped cleanly at cumulative stall limit 6.");
+
+        using var console = new GlacierConsoleService(_tempDir);
+        var state = new GlacierStudioState(_tempDir)
+        {
+            EndpointUrl = "http://127.0.0.1:19512/v1",
+            SelectedModel = "lead",
+            ReasoningEffort = "draft",
+            IsAgentMode = true,
+            RequireDestructiveApproval = false,
+            DisableLocalFallback = true
+        };
+        using var engine = new GlacierAgentEngine(
+            new HttpClient(handler),
+            state,
+            console,
+            new GlacierDocTreePreviewService(_tempDir),
+            new GlacierMcpManager(_tempDir),
+            enableRoutineRunner: false);
+
+        await engine.ProcessUserMessageAsync("Run tests", isScheduled: false);
+
+        Assert.Equal(7, handler.ReasoningEfforts.Count);
+        Assert.Equal("draft", handler.ReasoningEfforts[0]);
+        Assert.All(handler.ReasoningEfforts.Skip(1), e => Assert.Equal("high", e));
+        Assert.Contains(console.Logs, l => l.Message.Contains("Cumulative zero-edit failing run_command limit (#6)", StringComparison.Ordinal));
+        Assert.Contains(console.Logs, l => l.Message.Contains("[AdaptiveEffort] Escalated reasoning_effort 'draft' -> 'high'", StringComparison.Ordinal));
+    }
+
+    private sealed class ScriptedToolHttpHandler : HttpMessageHandler
+    {
+        private readonly Queue<string> _sseResponses = new();
+        public List<string?> ReasoningEfforts { get; } = new();
+
+        public void EnqueueToolCall(string callId, string toolName, string argsJson)
+        {
+            string chunk = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        delta = new
+                        {
+                            tool_calls = new[]
+                            {
+                                new { index = 0, id = callId, function = new { name = toolName, arguments = argsJson } }
+                            }
+                        }
+                    }
+                },
+                usage = new { prompt_tokens = 50, completion_tokens = 12, total_tokens = 62 }
+            });
+            _sseResponses.Enqueue($"data: {chunk}\n\ndata: [DONE]\n\n");
+        }
+
+        public void EnqueueText(string text)
+        {
+            string chunk = JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { delta = new { content = text } } },
+                usage = new { prompt_tokens = 50, completion_tokens = 10, total_tokens = 60 }
+            });
+            _sseResponses.Enqueue($"data: {chunk}\n\ndata: [DONE]\n\n");
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content != null)
+            {
+                string body = await request.Content.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(body);
+                string? effort = doc.RootElement.TryGetProperty("reasoning_effort", out var p) ? p.GetString() : null;
+                ReasoningEfforts.Add(effort);
+            }
+
+            string sse = _sseResponses.Count > 0 ? _sseResponses.Dequeue() : "data: [DONE]\n\n";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            };
+        }
     }
 }

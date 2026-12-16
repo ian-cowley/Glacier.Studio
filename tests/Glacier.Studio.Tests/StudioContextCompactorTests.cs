@@ -835,6 +835,57 @@ public sealed class StudioContextCompactorTests : IDisposable
         Assert.Equal("tool", payload[3]["role"]?.GetValue<string>());
     }
 
+    [Fact]
+    public void GroundTruthSnapshot_RetainsXUnitStackTraces_AndEmitsPinnedDebugStateLedgerOnFailure()
+    {
+        var messages = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "Fix CurlArgumentParser.Parse returning empty Options" },
+            new()
+            {
+                Role = "assistant",
+                ToolCalls =
+                [
+                    new AgentToolCallRecord { Id = "c_edit1", ToolName = "edit_file", ArgumentsJson = "{\"path\":\"CurlTools.Cli/Program.cs\"}" },
+                    new AgentToolCallRecord { Id = "c_test1", ToolName = "run_command", ArgumentsJson = "{\"command\":\"dotnet test CurlTools.slnx -c Release\"}" }
+                ]
+            },
+            new() { Role = "tool", ToolCallId = "c_edit1", ToolName = "edit_file", Content = "Applied edit." },
+            new()
+            {
+                Role = "tool",
+                ToolCallId = "c_test1",
+                ToolName = "run_command",
+                IsError = true,
+                Content = """
+                    Failed CliArgumentParsingTests.ParsesMethodAndHeaders [12 ms]
+                    Error Message:
+                    Assert.Equal() Failure: Strings differ
+                    Expected: POST
+                    Actual:   GET
+                    Stack Trace:
+                       at CurlTools.Tests.CliArgumentParsingTests.ParsesMethodAndHeaders() in C:\repo\CurlTools.Tests\CliArgumentParsingTests.cs:line 48
+                    Failed!  - Failed:     1, Passed:    33, Skipped:     0, Total:    34
+                    Exit Code: 1
+                    """
+            }
+        };
+
+        Assert.True(StudioContextCompactor.HasUnresolvedBuildOrTestFailure(messages));
+
+        string snapshot = StudioContextCompactor.BuildDeterministicGroundTruthSnapshot(
+            _tempRoot,
+            new StudioSession { Id = "dbg_ledger" },
+            messages,
+            archiveRelPath: ".glacier/studio/archives/dbg_001.md");
+
+        Assert.Contains("Expected: POST", snapshot);
+        Assert.Contains("Actual:   GET", snapshot);
+        Assert.Contains(":line 48", snapshot);
+        Assert.Contains("#### Pinned Debug State Ledger", snapshot);
+        Assert.Contains("CurlTools.Cli/Program.cs", snapshot);
+    }
+
     private sealed class CompactorMockHttpHandler : HttpMessageHandler
     {
         private readonly Queue<(HttpStatusCode Status, string Body, string MediaType)> _responses = new();

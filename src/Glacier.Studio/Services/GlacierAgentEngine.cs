@@ -1150,6 +1150,11 @@ public class GlacierAgentEngine : IDisposable
         bool forceCycleBreakSynthesis = false;
         string? lastFailingRunCommandSig = null;
         int consecutiveSameFailingCommandWithoutEdit = 0;
+        int cumulativeFailingCommandsWithoutEdit = 0;
+        int toolsSinceLastEditWhileFailing = 0;
+        bool activeBuildOrTestFailure = StudioContextCompactor.HasUnresolvedBuildOrTestFailure(session.Messages);
+        int postCompactionHighEffortTurns = activeBuildOrTestFailure ? 3 : 0;
+        bool wasAdaptiveEffortEscalated = false;
         int lastTurnPromptTokens = 0;
         int lastHardCompactTurn = -100;
         Task<string?>? pendingBackgroundSummaryTask = null;
@@ -1235,10 +1240,10 @@ public class GlacierAgentEngine : IDisposable
                             ct,
                             workspaceRoot,
                             isAutoCompaction: true,
-                            precomputedLlmSummary: precomputedSummary,
-                            llmTimeout: TimeSpan.FromSeconds(12)).ConfigureAwait(false);
+                            precomputedLlmSummary: precomputedSummary).ConfigureAwait(false);
 
                         lastHardCompactTurn = currentTurn;
+                        postCompactionHighEffortTurns = Math.Max(postCompactionHighEffortTurns, 3);
                         pinnedTurnSystemPrompt = null;
                         lastTurnPromptTokens = 0;
                         int postCompactChars = StudioContextCompactor.EstimateHistoryChars(session.Messages);
@@ -1260,7 +1265,7 @@ public class GlacierAgentEngine : IDisposable
                                 string prewarmDigest = StudioContextCompactor.SelectHighInformationDigest(
                                     prewarmOlder,
                                     prewarmQuery,
-                                    maxDigestChars: 14_000);
+                                    maxDigestChars: 8_000);
                                 if (!string.IsNullOrWhiteSpace(prewarmDigest))
                                 {
                                     pendingSummaryMsgCount = session.Messages.Count;
@@ -1284,7 +1289,7 @@ public class GlacierAgentEngine : IDisposable
                                         try
                                         {
                                             using var bgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                                            bgCts.CancelAfter(TimeSpan.FromSeconds(15));
+                                            bgCts.CancelAfter(TimeSpan.FromSeconds(65));
                                             var bgResult = await StreamModelEndpointCoreAsync(
                                                 peerUrl,
                                                 peerModel,
@@ -1453,6 +1458,28 @@ public class GlacierAgentEngine : IDisposable
                     ? Math.Max(_state.Temperature, 0.6f)
                     : null;
                 useRecoveryTemperatureNextTurn = false;
+
+                bool baseIsLowOrDraft =
+                    string.Equals(_state.ReasoningEffort, "draft", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(_state.ReasoningEffort, "low", StringComparison.OrdinalIgnoreCase);
+                bool shouldEscalateEffort = _state.IsAgentMode &&
+                    baseIsLowOrDraft &&
+                    (activeBuildOrTestFailure ||
+                     cumulativeFailingCommandsWithoutEdit > 0 ||
+                     fileOscillationCount > 0 ||
+                     postCompactionHighEffortTurns > 0);
+                string? turnReasoningEffortOverride = shouldEscalateEffort ? "high" : null;
+                if (shouldEscalateEffort && !wasAdaptiveEffortEscalated)
+                {
+                    wasAdaptiveEffortEscalated = true;
+                    _consoleService.AddLog("CLAVIER", $"[AdaptiveEffort] Escalated reasoning_effort '{_state.ReasoningEffort}' -> 'high' (failingBuild={activeBuildOrTestFailure}, stallCount={cumulativeFailingCommandsWithoutEdit}, oscillation={fileOscillationCount}, postCompactTurns={postCompactionHighEffortTurns}).");
+                }
+                else if (!shouldEscalateEffort && wasAdaptiveEffortEscalated)
+                {
+                    wasAdaptiveEffortEscalated = false;
+                    _consoleService.AddLog("CLAVIER", $"[AdaptiveEffort] Restored reasoning_effort 'high' -> '{_state.ReasoningEffort}' after clean build/test.");
+                }
+
                 try
                 {
                     streamResult = await StreamWithGpuBusyTrackingAsync(
@@ -1476,7 +1503,13 @@ public class GlacierAgentEngine : IDisposable
                             _state.NotifyStreamingStateChanged();
                         },
                         ct,
-                        temperatureOverride: turnTemperatureOverride).ConfigureAwait(false);
+                        temperatureOverride: turnTemperatureOverride,
+                        reasoningEffortOverride: turnReasoningEffortOverride).ConfigureAwait(false);
+
+                    if (postCompactionHighEffortTurns > 0)
+                    {
+                        postCompactionHighEffortTurns--;
+                    }
 
                     if (turnTier == AgentTurnTier.RemoteDeepReasoning && targetEndpoint == _launcherService?.BeastEndpointUrl)
                     {
@@ -1527,7 +1560,13 @@ public class GlacierAgentEngine : IDisposable
                                 _state.NotifyStreamingStateChanged();
                             },
                             ct,
-                            temperatureOverride: turnTemperatureOverride).ConfigureAwait(false);
+                            temperatureOverride: turnTemperatureOverride,
+                            reasoningEffortOverride: turnReasoningEffortOverride).ConfigureAwait(false);
+
+                        if (postCompactionHighEffortTurns > 0)
+                        {
+                            postCompactionHighEffortTurns--;
+                        }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -1815,6 +1854,7 @@ public class GlacierAgentEngine : IDisposable
                                     toolResult = $"{toolResult}\n\n{recoveryHint}";
                                 }
 
+                                bool trackNonEditRecoveryTool = false;
                                 if (isToolSuccess &&
                                     (string.Equals(normalizedToolName, "write_file", StringComparison.OrdinalIgnoreCase) ||
                                      string.Equals(normalizedToolName, "edit_file", StringComparison.OrdinalIgnoreCase) ||
@@ -1822,6 +1862,8 @@ public class GlacierAgentEngine : IDisposable
                                 {
                                     lastFailingRunCommandSig = null;
                                     consecutiveSameFailingCommandWithoutEdit = 0;
+                                    cumulativeFailingCommandsWithoutEdit = 0;
+                                    toolsSinceLastEditWhileFailing = 0;
 
                                     if (string.Equals(normalizedToolName, "write_file", StringComparison.OrdinalIgnoreCase) ||
                                         string.Equals(normalizedToolName, "edit_file", StringComparison.OrdinalIgnoreCase))
@@ -1858,6 +1900,24 @@ public class GlacierAgentEngine : IDisposable
                                         }
                                     }
                                 }
+                                else if (isToolSuccess &&
+                                         string.Equals(normalizedToolName, "run_command", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string executedCmd = StudioContextCompactor.ExtractCommandString(toolCall.Arguments);
+                                    if (StudioContextCompactor.MatchesBuildOrTestCommand(executedCmd) &&
+                                        !StudioContextCompactor.HasNonZeroExitCode(toolResult))
+                                    {
+                                        activeBuildOrTestFailure = false;
+                                        cumulativeFailingCommandsWithoutEdit = 0;
+                                        toolsSinceLastEditWhileFailing = 0;
+                                        lastFailingRunCommandSig = null;
+                                        consecutiveSameFailingCommandWithoutEdit = 0;
+                                    }
+                                    else
+                                    {
+                                        trackNonEditRecoveryTool = cumulativeFailingCommandsWithoutEdit > 0;
+                                    }
+                                }
                                 else if (!isToolSuccess &&
                                          string.Equals(normalizedToolName, "run_command", StringComparison.OrdinalIgnoreCase))
                                 {
@@ -1865,6 +1925,10 @@ public class GlacierAgentEngine : IDisposable
                                     {
                                         failedBuildFileHashes.Add($"{kvp.Key}|{kvp.Value}");
                                     }
+
+                                    cumulativeFailingCommandsWithoutEdit++;
+                                    toolsSinceLastEditWhileFailing++;
+                                    activeBuildOrTestFailure = true;
 
                                     if (string.Equals(sig, lastFailingRunCommandSig, StringComparison.Ordinal))
                                     {
@@ -1886,6 +1950,36 @@ public class GlacierAgentEngine : IDisposable
                                     {
                                         forceCycleBreakSynthesis = true;
                                         _consoleService.AddLog("CLAVIER", "Zero-edit failing run_command stall persisted; forcing final synthesis turn.");
+                                    }
+                                    else if (consecutiveSameFailingCommandWithoutEdit == 1 && cumulativeFailingCommandsWithoutEdit is >= 2 and <= 5)
+                                    {
+                                        useRecoveryTemperatureNextTurn = true;
+                                        toolResult = $"{toolResult}\n\n[Multi-command failure stall #{cumulativeFailingCommandsWithoutEdit}] You have executed {cumulativeFailingCommandsWithoutEdit} failing commands with zero file edits in between. Stop rotating test filters — inspect the full implementation method and return initializer with read_file(path, start_line, end_line) and apply an edit_file fix now.";
+                                        _consoleService.AddLog("CLAVIER", $"Multi-command failing run_command stall detected (#{cumulativeFailingCommandsWithoutEdit}); injecting corrective directive.");
+                                    }
+                                    else if (cumulativeFailingCommandsWithoutEdit >= 6)
+                                    {
+                                        forceCycleBreakSynthesis = true;
+                                        _consoleService.AddLog("CLAVIER", "Cumulative zero-edit failing run_command limit (#6) reached; forcing final synthesis turn.");
+                                    }
+                                }
+                                else
+                                {
+                                    trackNonEditRecoveryTool = cumulativeFailingCommandsWithoutEdit > 0;
+                                }
+
+                                if (trackNonEditRecoveryTool)
+                                {
+                                    toolsSinceLastEditWhileFailing++;
+                                    if (toolsSinceLastEditWhileFailing == 8)
+                                    {
+                                        toolResult = $"{toolResult}\n\n[Recovery stall warning] You have run {toolsSinceLastEditWhileFailing} non-edit tools since the last build/test failure. Stop browsing and apply a surgical edit_file fix now.";
+                                        _consoleService.AddLog("CLAVIER", $"Non-mutating recovery stall warning (#{toolsSinceLastEditWhileFailing} tools since last edit while failing).");
+                                    }
+                                    else if (toolsSinceLastEditWhileFailing >= 14)
+                                    {
+                                        forceCycleBreakSynthesis = true;
+                                        _consoleService.AddLog("CLAVIER", $"Non-mutating recovery stall limit (#{toolsSinceLastEditWhileFailing} tools) reached; forcing final synthesis turn.");
                                     }
                                 }
 
@@ -2949,7 +3043,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
 
     internal (string EndpointUrl, string ModelName, bool IsPeerOffload) ResolveFastCompactorTarget()
     {
-        if (_state.StrixTeamEnabled && _state.StrixTeamStatus?.Members is { Count: > 0 } members)
+        if ((_state.StrixTeamEnabled || !_state.DisablePeerCompactorOffload) &&
+            _state.StrixTeamStatus?.Members is { Count: > 0 } members)
         {
             var healthyNonLead = members
                 .Where(static m =>
@@ -3287,23 +3382,41 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                         }
                     };
 
-                    TimeSpan effectiveTimeout = llmTimeout ?? TimeSpan.FromSeconds(isAutoCompaction ? 12 : 45);
+                    TimeSpan effectiveTimeout = llmTimeout ?? TimeSpan.FromSeconds(isAutoCompaction ? (isPeerOffload ? 65 : 12) : 45);
                     using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeoutCts.CancelAfter(effectiveTimeout);
 
-                    var summaryRes = await SafeQueryNodeAsync(
-                        compactorEndpoint,
-                        compactorModel,
-                        _state.EndpointUrl,
-                        _state.SelectedModel,
-                        promptMsgs,
-                        isPeerOffload ? $"Compactor({compactorModel})" : "Compactor",
-                        timeoutCts.Token,
-                        temperatureOverride: 0.1f,
-                        enableThinkingOverride: false,
-                        reasoningEffortOverride: "off",
-                        maxTokensOverride: 1024).ConfigureAwait(false);
+                    var summaryRes = isPeerOffload
+                        ? await StreamModelEndpointCoreAsync(
+                            compactorEndpoint,
+                            compactorModel,
+                            null,
+                            promptMsgs,
+                            new JsonArray(),
+                            null,
+                            null,
+                            timeoutCts.Token,
+                            temperatureOverride: 0.1f,
+                            enableThinkingOverride: false,
+                            reasoningEffortOverride: "off",
+                            maxTokensOverride: 1024).ConfigureAwait(false)
+                        : await SafeQueryNodeAsync(
+                            compactorEndpoint,
+                            compactorModel,
+                            _state.EndpointUrl,
+                            _state.SelectedModel,
+                            promptMsgs,
+                            "Compactor",
+                            timeoutCts.Token,
+                            temperatureOverride: 0.1f,
+                            enableThinkingOverride: false,
+                            reasoningEffortOverride: "off",
+                            maxTokensOverride: 1024).ConfigureAwait(false);
                     summary = (summaryRes.Content ?? "").Trim();
+                    if (isPeerOffload && !string.IsNullOrEmpty(summary))
+                    {
+                        _consoleService.AddLog("CLAVIER", $"[Compact/Peer] Compactor({compactorModel}) generated engineering handoff ({summary.Length} chars).");
+                    }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
