@@ -164,7 +164,7 @@ public static class StudioHeadlessRunner
           --repetition-penalty <f>    Repetition penalty (> 0; 1.0 omits field from payload)
           --thinking                  Force thinking/reasoning mode on
           --no-thinking               Force thinking/reasoning mode off
-          --reasoning-effort <level>  Reasoning effort level: off|low|medium|high|xhigh
+          --reasoning-effort <level>  Reasoning effort level: off|low|medium|high|xhigh|draft
           --system-prompt <text>      Custom system prompt (empty "" implies --no-system-prompt)
           --system-prompt-file <path> Read custom system prompt from a UTF-8 file
           --no-system-prompt          Suppress system prompt entirely
@@ -1232,8 +1232,8 @@ public static class StudioHeadlessRunner
     private static string ValidateReasoningEffort(string flag, string value)
     {
         string norm = value.Trim().ToLowerInvariant();
-        if (norm is not ("off" or "low" or "medium" or "high" or "xhigh" or "none"))
-            throw new ArgumentException($"Option '{flag}' must be one of: off, low, medium, high, xhigh (got '{value}').");
+        if (norm is not ("off" or "low" or "medium" or "high" or "xhigh" or "draft" or "none"))
+            throw new ArgumentException($"Option '{flag}' must be one of: off, low, medium, high, xhigh, draft (got '{value}').");
         return norm;
     }
 
