@@ -1264,7 +1264,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             return;
 
         string clean = targetQuery.Trim().Replace('\\', '/').Split('/')[0];
-        if (string.IsNullOrEmpty(clean)) return;
+        if (string.IsNullOrEmpty(clean) || clean is "." or ".." || Path.IsPathRooted(clean) || clean.Contains(':')) return;
 
         string rootSnapshot;
         lock (_BootstrapLock)
@@ -1273,7 +1273,8 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             rootSnapshot = _workspaceRoot;
         }
 
-        string projDir = Path.Combine(rootSnapshot, clean);
+        if (!StudioFileToolExecutor.TryResolveWorkspacePath(clean, rootSnapshot, allowEmptyAsRoot: false, out string projDir, out _))
+            return;
         if (!Directory.Exists(projDir)) return;
 
         string srcDir = Path.Combine(projDir, "src");
@@ -1426,8 +1427,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
         string rootSnapshot = WorkspaceRoot;
         string clean = queryName.Trim().Replace('\\', '/');
-        string fullCandidate = Path.IsPathRooted(clean) ? clean : Path.Combine(rootSnapshot, clean);
-        if (File.Exists(fullCandidate)) return fullCandidate;
+        if (StudioFileToolExecutor.TryResolveWorkspacePath(clean, rootSnapshot, allowEmptyAsRoot: false, out string safeCandidate, out _) &&
+            !StudioFileToolExecutor.ContainsSensitiveSecretTarget(safeCandidate, out _) &&
+            File.Exists(safeCandidate))
+        {
+            return safeCandidate;
+        }
 
         lock (_graphLock)
         {
@@ -1438,8 +1443,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                 if (rel == "DEFINED_IN")
                 {
                     string targetRel = _graph.GetExternalId(enumerator.CurrentTargetNodeId);
-                    string resolved = Path.Combine(rootSnapshot, targetRel);
-                    if (File.Exists(resolved)) return resolved;
+                    if (StudioFileToolExecutor.TryResolveWorkspacePath(targetRel, rootSnapshot, allowEmptyAsRoot: false, out string resolved, out _) &&
+                        !StudioFileToolExecutor.ContainsSensitiveSecretTarget(resolved, out _) &&
+                        File.Exists(resolved))
+                    {
+                        return resolved;
+                    }
                 }
                 enumerator.Advance();
             }
@@ -1456,7 +1465,12 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                     f => string.Equals(Path.GetFileName(f), targetFileName, StringComparison.OrdinalIgnoreCase),
                     1,
                     CancellationToken.None).FirstOrDefault();
-                if (!string.IsNullOrEmpty(found)) return found;
+                if (!string.IsNullOrEmpty(found) &&
+                    StudioFileToolExecutor.TryResolveWorkspacePath(found, rootSnapshot, allowEmptyAsRoot: false, out string safeFound, out _) &&
+                    !StudioFileToolExecutor.ContainsSensitiveSecretTarget(safeFound, out _))
+                {
+                    return safeFound;
+                }
             }
             catch (Exception ex)
             {
@@ -1711,6 +1725,9 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
     private string? TryReadSafeTextFile(string filePath)
     {
+        if (StudioFileToolExecutor.ContainsSensitiveSecretTarget(filePath, out _))
+            return null;
+
         try
         {
             var info = new FileInfo(filePath);
@@ -1732,6 +1749,9 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
     private async Task<string?> TryReadSafeTextFileAsync(string filePath, CancellationToken ct)
     {
+        if (StudioFileToolExecutor.ContainsSensitiveSecretTarget(filePath, out _))
+            return null;
+
         try
         {
             var info = new FileInfo(filePath);
@@ -1758,13 +1778,11 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     private string ResolveScopeDirectory(string? scopePath)
     {
         string root = WorkspaceRoot;
-        if (!string.IsNullOrWhiteSpace(scopePath))
+        if (!string.IsNullOrWhiteSpace(scopePath) &&
+            StudioFileToolExecutor.TryResolveWorkspacePath(scopePath, root, allowEmptyAsRoot: true, out string safeDir, out _) &&
+            Directory.Exists(safeDir))
         {
-            string candidateDir = Path.IsPathRooted(scopePath)
-                ? scopePath
-                : Path.Combine(root, scopePath);
-            if (Directory.Exists(candidateDir))
-                return candidateDir;
+            return safeDir;
         }
         return root;
     }

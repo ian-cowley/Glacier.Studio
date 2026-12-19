@@ -1543,10 +1543,46 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
     }
 
     private static readonly Regex SafeHostRegex = new(@"^[A-Za-z0-9.\-:\[\]]+$", RegexOptions.Compiled);
-    private static readonly char[] UnsafeArgChars = ['"', '\'', ';', '&', '|', '`', '$', '\r', '\n', '\0'];
+    private static readonly Regex SafeRemoteTokenRegex = new(@"^[A-Za-z0-9._:/\\-]+$", RegexOptions.Compiled);
 
-    private static bool IsSafeCliToken(string? value) =>
-        !string.IsNullOrWhiteSpace(value) && value.IndexOfAny(UnsafeArgChars) < 0 && !value.Any(char.IsWhiteSpace);
+    private readonly record struct OwnedChildProcess(int Pid, DateTime StartTimeUtc);
+
+    private OwnedChildProcess? _ownedInferenceProcess;
+    private OwnedChildProcess? _ownedDistributedProcess;
+
+    internal static bool IsSafeCliToken(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && SafeRemoteTokenRegex.IsMatch(value);
+
+    private static OwnedChildProcess? CaptureOwnedProcess(Process? proc)
+    {
+        if (proc == null) return null;
+        try
+        {
+            return new OwnedChildProcess(proc.Id, proc.StartTime.ToUniversalTime());
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static void KillOwnedProcessIfAlive(ref OwnedChildProcess? owned)
+    {
+        if (owned is not { } record) return;
+        owned = null;
+        try
+        {
+            using var proc = Process.GetProcessById(record.Pid);
+            if (!proc.HasExited && proc.StartTime.ToUniversalTime() == record.StartTimeUtc)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            Trace.TraceWarning($"[GlacierRuntimeLauncherService] Owned process {record.Pid} cleanup skipped: {ex.Message}");
+        }
+    }
 
     private static void KillAndDisposeProcess(ref Process? proc)
     {
@@ -1564,31 +1600,6 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
         }
         try { proc.Dispose(); } catch { }
         proc = null;
-    }
-
-    private void KillProcessesByNames(params string[] processNames)
-    {
-        foreach (string name in processNames)
-        {
-            foreach (var proc in Process.GetProcessesByName(name))
-            {
-                try
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.Kill(entireProcessTree: true);
-                    }
-                }
-                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
-                {
-                    Trace.TraceWarning($"[GlacierRuntimeLauncherService] Failed to terminate {name} process {proc.Id}: {ex.Message}");
-                }
-                finally
-                {
-                    try { proc.Dispose(); } catch { }
-                }
-            }
-        }
     }
 
     private static void PopulateInferenceServeArgumentList(
@@ -1824,8 +1835,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             lock (_processLock)
             {
                 KillAndDisposeProcess(ref _inferenceProcess);
+                _ownedInferenceProcess = null;
                 started = Process.Start(psi);
                 _inferenceProcess = started;
+                _ownedInferenceProcess = CaptureOwnedProcess(started);
             }
             if (started != null)
             {
@@ -1877,10 +1890,14 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             {
                 hadTracked = _inferenceProcess is { HasExited: false };
                 KillAndDisposeProcess(ref _inferenceProcess);
-            }
-            if (!hadTracked)
-            {
-                KillProcessesByNames("glacier-ai", "glacier");
+                if (!hadTracked)
+                {
+                    KillOwnedProcessIfAlive(ref _ownedInferenceProcess);
+                }
+                else
+                {
+                    _ownedInferenceProcess = null;
+                }
             }
             _consoleService.AddLog("SYSTEM", "Stopped Glacier.Inference server.");
         }
@@ -1979,8 +1996,10 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             lock (_processLock)
             {
                 KillAndDisposeProcess(ref _distributedProcess);
+                _ownedDistributedProcess = null;
                 started = Process.Start(psi);
                 _distributedProcess = started;
+                _ownedDistributedProcess = CaptureOwnedProcess(started);
             }
             if (started != null)
             {
@@ -2049,10 +2068,14 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
             {
                 hadTracked = _distributedProcess is { HasExited: false };
                 KillAndDisposeProcess(ref _distributedProcess);
-            }
-            if (!hadTracked)
-            {
-                KillProcessesByNames("glacier-cluster", "Glacier.Cluster.Cli", "glacier-ai");
+                if (!hadTracked)
+                {
+                    KillOwnedProcessIfAlive(ref _ownedDistributedProcess);
+                }
+                else
+                {
+                    _ownedDistributedProcess = null;
+                }
             }
             _consoleService.AddLog("SYSTEM", "Stopped Glacier.Cluster runtime.");
         }
@@ -2160,14 +2183,15 @@ public sealed class GlacierRuntimeLauncherService : IDisposable
 
         try
         {
-            string remoteClusterDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_CLUSTER_DIR") ?? "%USERPROFILE%\\.glacier\\cluster";
-            string remoteModelsDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_MODELS_DIR") ?? "%USERPROFILE%\\.glacier\\models";
+            string remoteClusterDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_CLUSTER_DIR") ?? @"C:\glacier\cluster";
+            string remoteModelsDir = Environment.GetEnvironmentVariable("GLACIER_REMOTE_MODELS_DIR") ?? @"C:\glacier\models";
             string remoteClusterBin = Environment.GetEnvironmentVariable("GLACIER_REMOTE_CLUSTER_BIN") ?? "glacier-ai.exe";
-            if (remoteClusterDir.IndexOfAny(UnsafeArgChars) >= 0 ||
-                remoteModelsDir.IndexOfAny(UnsafeArgChars) >= 0 ||
-                !IsSafeCliToken(remoteClusterBin))
+            if (!SafeRemoteTokenRegex.IsMatch(remoteClusterDir) ||
+                !SafeRemoteTokenRegex.IsMatch(remoteModelsDir) ||
+                !SafeRemoteTokenRegex.IsMatch(remoteClusterBin) ||
+                !SafeRemoteTokenRegex.IsMatch(BeastDefaultModel))
             {
-                throw new InvalidOperationException("Remote cluster path or binary environment variable contains disallowed shell characters.");
+                throw new InvalidOperationException("Remote cluster path, binary, or model name contains disallowed characters.");
             }
 
             _consoleService.AddLog("CLUSTER", $"Launching {BeastDefaultModel} standalone server on cluster node ({targetHost})...");

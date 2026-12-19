@@ -215,6 +215,40 @@ public sealed class UiChromeAndMojibakeAuditTests : IDisposable
     }
 
     [Fact]
+    public void Pillar4_Security_CspMetaTagPresent_AndAllMarkupStringUsagesAreSanitized()
+    {
+        string srcDir = ResolveStudioSourceDir();
+        string indexHtml = File.ReadAllText(Path.Combine(srcDir, "wwwroot", "index.html"), Encoding.UTF8);
+        string programCs = File.ReadAllText(Path.Combine(srcDir, "Program.cs"), Encoding.UTF8);
+        Assert.Contains("Content-Security-Policy", indexHtml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("default-src 'self'", indexHtml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Content-Security-Policy", programCs, StringComparison.OrdinalIgnoreCase);
+
+        string[] allowedMarkupStringSources =
+        [
+            "GlacierMarkdownRenderer.Render(",
+            "StudioUiHelpers.GetSlashIconSvg(",
+            "ResolveFormattedHtmlWithWorkspaceImages(",
+            "log.HtmlMessage"
+        ];
+
+        foreach (string razorFile in Directory.EnumerateFiles(srcDir, "*.razor", SearchOption.AllDirectories)
+                     .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                                 !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)))
+        {
+            string rel = Path.GetRelativePath(srcDir, razorFile);
+            string content = File.ReadAllText(razorFile, Encoding.UTF8);
+            foreach (Match m in Regex.Matches(content, @"\(\s*MarkupString\s*\)\s*([^\r\n\)]+\)?)"))
+            {
+                string expr = m.Groups[1].Value.Trim();
+                bool isAllowed = allowedMarkupStringSources.Any(s => expr.StartsWith(s, StringComparison.Ordinal));
+                Assert.True(isAllowed,
+                    $"Unsanitized or unreviewed MarkupString expression '{expr}' found in {rel}.");
+            }
+        }
+    }
+
+    [Fact]
     public async Task RenderedDom_AllDrawersAndModals_HaveValidAriaLabelsLandmarksAndZeroBrokenText()
     {
         File.WriteAllText(Path.Combine(_tempDir, "README.md"), "# Glacier Audit\n\nClean content.\n");

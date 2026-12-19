@@ -79,7 +79,7 @@ public sealed class RemoteNodeProfile
 public sealed class StrixTeamConfig
 {
     public bool StrixTeamEnabled { get; set; } = true;
-    public string StrixTeamEndpoint { get; set; } = "http://192.168.1.200:8085";
+    public string StrixTeamEndpoint { get; set; } = "http://127.0.0.1:8085";
     public string StrixNeuraleseMode { get; set; } = "shorthand";
     public string StrixSynthesizer { get; set; } = "fastest";
     public int StrixHedgeMs { get; set; } = 0;

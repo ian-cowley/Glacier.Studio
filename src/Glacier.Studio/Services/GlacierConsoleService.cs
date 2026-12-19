@@ -21,8 +21,170 @@ public class GlacierConsoleService : IDisposable
     ];
 
     private static readonly Regex DisallowedAgentCmdletRegex = new(
-        @"\b(iex|icm|saps|Start-Job|sajb|Invoke-Item|ii|New-Service|Register-ScheduledTask)\b",
+        @"\b(iex|icm|saps|Start-Job|sajb|Invoke-Item|ii|New-Service|Register-ScheduledTask|New-Item|Set-Content|Add-Content|Remove-Item|Move-Item|Copy-Item|Set-Item|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl|wget|python3?|node|perl|ruby|rm|del|erase|ri|ni|sc|ac)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> AllowedGitReadOnlyVerbs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "status", "diff", "log", "show", "branch", "rev-parse", "tag", "describe"
+    };
+
+    private static readonly HashSet<string> AllowedGitBranchReadOnlyFlags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "-l", "--list", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+        "--merged", "--no-merged", "--contains", "--points-at"
+    };
+
+    private static readonly string[] DisallowedGitArgPrefixes =
+    [
+        "-c", "--config-env", "--ext-diff", "--exec", "--output", "-O",
+        "--no-index", "--git-dir", "--work-tree", "--pager", "--upload-pack", "--receive-pack", "--textconv"
+    ];
+
+    private static readonly HashSet<string> AllowedDotnetReadOnlyArgs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--version", "--info", "--list-sdks", "--list-runtimes"
+    };
+
+    private static readonly HashSet<string> AllowedStandaloneReadOnlyExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pwd", "whoami", "hostname"
+    };
+
+    /// <summary>
+    /// Strict executable + verb allowlist for read-only / scheduled execution.
+    /// Returns structured executable + ArgumentList tokens (never invokes a shell interpreter).
+    /// </summary>
+    public static bool TryParseReadOnlyAllowlistedCommand(
+        string command,
+        out string executable,
+        out string[] arguments,
+        out string rejectReason)
+    {
+        executable = "";
+        arguments = [];
+        rejectReason = "";
+
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            rejectReason = "Command cannot be empty.";
+            return false;
+        }
+
+        if (command.IndexOfAny(['&', '|', ';', '>', '<', '`', '$', '\r', '\n', '\0']) >= 0)
+        {
+            rejectReason = "Shell metacharacters and chaining are not permitted in read-only/scheduled mode.";
+            return false;
+        }
+
+        string[] tokens = TokenizeSimpleArgs(command);
+        if (tokens.Length == 0)
+        {
+            rejectReason = "Command cannot be empty.";
+            return false;
+        }
+
+        string exe = tokens[0];
+        if (exe.Contains('/') || exe.Contains('\\') || exe.Contains(".."))
+        {
+            rejectReason = $"Explicit executable path '{exe}' is not permitted in read-only/scheduled mode.";
+            return false;
+        }
+
+        if (AllowedStandaloneReadOnlyExes.Contains(exe) && tokens.Length == 1)
+        {
+            executable = exe;
+            arguments = [];
+            return true;
+        }
+
+        if (exe.Equals("git", StringComparison.OrdinalIgnoreCase) && tokens.Length >= 2)
+        {
+            string verb = tokens[1];
+            if (AllowedGitReadOnlyVerbs.Contains(verb))
+            {
+                bool isListingOnlyVerb = verb.Equals("branch", StringComparison.OrdinalIgnoreCase) ||
+                                         verb.Equals("tag", StringComparison.OrdinalIgnoreCase);
+
+                // Reject git options that execute arbitrary external commands/pagers/hooks or escape workspace
+                foreach (string arg in tokens.Skip(2))
+                {
+                    if (isListingOnlyVerb && !AllowedGitBranchReadOnlyFlags.Contains(arg))
+                    {
+                        rejectReason = $"Git '{verb}' argument '{arg}' is not permitted in read-only/scheduled mode (listing flags only).";
+                        return false;
+                    }
+
+                    foreach (string prefix in DisallowedGitArgPrefixes)
+                    {
+                        StringComparison cmp = prefix.Length == 2 ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                        if (arg.StartsWith(prefix, cmp))
+                        {
+                            rejectReason = $"Disallowed git argument '{arg}' in read-only/scheduled mode.";
+                            return false;
+                        }
+                    }
+                }
+                executable = "git";
+                arguments = ["--no-pager", .. tokens.Skip(1)];
+                return true;
+            }
+            rejectReason = $"Git subcommand '{verb}' is not on the read-only allowlist.";
+            return false;
+        }
+
+        if (exe.Equals("dotnet", StringComparison.OrdinalIgnoreCase) && tokens.Length == 2 &&
+            AllowedDotnetReadOnlyArgs.Contains(tokens[1]))
+        {
+            executable = "dotnet";
+            arguments = [tokens[1]];
+            return true;
+        }
+
+        rejectReason = $"Command '{exe}' is not on the read-only/scheduled allowlist (allowed: git status/diff/log/show/branch/rev-parse/tag/describe, dotnet --version/--info/--list-sdks/--list-runtimes, pwd, whoami, hostname).";
+        return false;
+    }
+
+    private static string[] TokenizeSimpleArgs(string command)
+    {
+        var result = new List<string>();
+        var current = new StringBuilder();
+        bool inQuotes = false;
+        char quoteChar = '\0';
+
+        foreach (char c in command.Trim())
+        {
+            if (inQuotes)
+            {
+                if (c == quoteChar)
+                    inQuotes = false;
+                else
+                    current.Append(c);
+            }
+            else if (c is '"' or '\'')
+            {
+                inQuotes = true;
+                quoteChar = c;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                if (current.Length > 0)
+                {
+                    result.Add(current.ToString());
+                    current.Clear();
+                }
+            }
+            else
+            {
+                current.Append(c);
+            }
+        }
+
+        if (current.Length > 0)
+            result.Add(current.ToString());
+
+        return inQuotes ? [] : result.ToArray();
+    }
 
     private static readonly Regex DisallowedAgentEncodedFlagRegex = new(
         @"(?:^|\s)--?(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?)?)?)?)?)?)?)(?=\s|$|:|=)",
@@ -172,7 +334,7 @@ public class GlacierConsoleService : IDisposable
                     string candidate = Path.Combine(p.Trim(), "pwsh.exe");
                     if (File.Exists(candidate))
                     {
-                        return "pwsh.exe";
+                        return candidate;
                     }
                 }
 
@@ -270,12 +432,32 @@ public class GlacierConsoleService : IDisposable
         string command, 
         string source = "USER", 
         CancellationToken cancellationToken = default,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        bool readOnlyAllowlistOnly = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         bool isAgentSource = string.Equals(source, "AGENT", StringComparison.OrdinalIgnoreCase);
-        if (isAgentSource && ContainsDisallowedAgentShellConstruct(command, out string rejectReason))
+        if ((isAgentSource || readOnlyAllowlistOnly) &&
+            StudioFileToolExecutor.ContainsSensitiveSecretTarget(command, out string secretReason))
+        {
+            AddLog("SYSTEM", $"Blocked sensitive credential command: {secretReason}", isError: true);
+            return (1, $"Error: {secretReason}");
+        }
+
+        string? directExe = null;
+        string[]? directArgs = null;
+        if (readOnlyAllowlistOnly)
+        {
+            if (!TryParseReadOnlyAllowlistedCommand(command, out string allowExe, out string[] allowArgs, out string allowReject))
+            {
+                AddLog("SYSTEM", $"Blocked non-allowlisted read-only command: {allowReject}", isError: true);
+                return (1, $"Error: {allowReject}");
+            }
+            directExe = allowExe;
+            directArgs = allowArgs;
+        }
+        else if (isAgentSource && ContainsDisallowedAgentShellConstruct(command, out string rejectReason))
         {
             AddLog("SYSTEM", $"Blocked unsafe AGENT command: {rejectReason}", isError: true);
             return (1, $"Error: {rejectReason}");
@@ -371,13 +553,30 @@ public class GlacierConsoleService : IDisposable
 
         try
         {
-            string currentCwd = CurrentWorkingDirectory;
-            string workingDir = Directory.Exists(currentCwd) ? currentCwd : _workspaceRoot;
-            var (shellArgs, _) = BuildShellInvocation(_shellExecutable, command);
+            string currentCwd;
+            string wsRoot;
+            lock (_lock)
+            {
+                currentCwd = _currentWorkingDirectory;
+                wsRoot = _workspaceRoot;
+            }
+            string workingDir = Directory.Exists(currentCwd) ? currentCwd : wsRoot;
+            string targetFileName;
+            string[] shellArgs;
+            if (directExe != null && directArgs != null)
+            {
+                targetFileName = directExe;
+                shellArgs = directArgs;
+            }
+            else
+            {
+                targetFileName = _shellExecutable;
+                (shellArgs, _) = BuildShellInvocation(_shellExecutable, command);
+            }
 
             var psi = new ProcessStartInfo
             {
-                FileName = _shellExecutable,
+                FileName = targetFileName,
                 WorkingDirectory = workingDir,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,

@@ -36,9 +36,9 @@
     }
 
     <div class="gs-setting-card" style="font-size: 0.76rem; color: var(--text-secondary); line-height: 1.6;">
-        <strong>Workspace Boundary &amp; Zero-Secrets Policy</strong>: All file tools enforce canonical workspace-root confinement,
-        SSRF-hardened outbound web fetch disables automatic redirects and blocks private/loopback IP ranges, and shell commands
-        run through allowlisted argument validation.
+        <strong>Workspace Boundary &amp; Zero-Secrets Policy</strong>: File tools and document preview enforce canonical workspace-root confinement and secret-target blocking,
+        API keys are stored per-user under local application data (never inside the workspace), SSRF-hardened web fetch disables automatic redirects and blocks private/loopback IP ranges,
+        and scheduled/read-only terminal commands enforce a strict executable allowlist (no shell interpreter). Interactive agent shell commands require explicit approval.
     </div>
 </div>
 

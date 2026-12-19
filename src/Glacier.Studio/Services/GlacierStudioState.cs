@@ -41,7 +41,7 @@ public class GlacierStudioState : IDisposable
     private bool _requireDestructiveApproval = true;
 
     private bool _strixTeamEnabled = true;
-    private string _strixTeamEndpoint = "http://192.168.1.200:8085";
+    private string _strixTeamEndpoint = "http://127.0.0.1:8085";
     private string _strixNeuraleseMode = "shorthand";
     private string _strixSynthesizer = "fastest";
     private int _strixHedgeMs = 0;
@@ -549,7 +549,7 @@ public class GlacierStudioState : IDisposable
         set
         {
             string normalized = string.IsNullOrWhiteSpace(value)
-                ? "http://192.168.1.200:8085"
+                ? "http://127.0.0.1:8085"
                 : value.Trim().TrimEnd('/');
             if (string.Equals(_strixTeamEndpoint, normalized, StringComparison.Ordinal)) return;
             _strixTeamEndpoint = normalized;
@@ -796,7 +796,7 @@ public class GlacierStudioState : IDisposable
         _sessionsDir = Path.Combine(_workspaceRoot, ".glacier", "studio", "sessions");
         _exportsDir = Path.Combine(_workspaceRoot, ".glacier", "studio", "exports");
         _prefsPath = Path.Combine(_workspaceRoot, ".glacier", "studio", "studio-prefs.json");
-        _secretsPath = Path.Combine(_workspaceRoot, ".glacier", "studio", "secrets.enc.json");
+        _secretsPath = ResolveUserSecretsPath(_workspaceRoot);
 
         // Try reading environment variable for Gemini if available, scoped to RemoteGemini
         var geminiEnv = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
@@ -1725,6 +1725,39 @@ public class GlacierStudioState : IDisposable
         {
             Trace.TraceWarning($"[GlacierStudioState] Failed to save session async '{session.Id}': {ex.Message}");
         }
+    }
+
+    internal string SecretsFilePath => _secretsPath;
+
+    private static string ResolveUserSecretsPath(string workspaceRoot)
+    {
+        string baseAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(baseAppData))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            baseAppData = string.IsNullOrWhiteSpace(home)
+                ? Path.GetTempPath()
+                : Path.Combine(home, ".local", "share");
+        }
+
+        string normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? normalizedRoot.ToLowerInvariant() : normalizedRoot));
+        string vaultKey = Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
+        string vaultDir = Path.Combine(baseAppData, "GlacierStudio", "vaults", vaultKey);
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                Directory.CreateDirectory(vaultDir);
+                File.SetUnixFileMode(vaultDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                Trace.TraceWarning($"[GlacierStudioState] Could not set 0700 mode on '{vaultDir}': {ex.Message}");
+            }
+        }
+        return Path.Combine(vaultDir, "secrets.enc.json");
     }
 
     public void SaveProviderApiKey(ModelServerProvider provider, string apiKey, string? keyFilePath = null)

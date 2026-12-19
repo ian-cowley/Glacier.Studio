@@ -3,7 +3,7 @@
 - **Status:** Proposed (Grounded Read-Only Code Audit of `Glacier.Studio v1.5.0`)
 - **Target Runtime:** `.NET 10` (`net10.0`, Photino.Blazor, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, NativeAOT-compatible source-generated `System.Text.Json`)
 - **Primary Audited Modules:** `GlacierAgentEngine.cs`, `StudioDiffService.cs`, `StudioMemoryService.cs`, `StudioSkillsService.cs`, `GlacierWorkspaceGraphService.cs`, `GlacierIntentRouter.cs`, `GlacierConsoleService.cs`, `GlacierStudioState.cs`, `ChatPanel.razor`, `MessageTurnCard.razor`, `ToolApprovalBanner.razor`, `ChatComposer.razor`, `AgentsTeamTab.razor`
-- **Goal:** Close the five highest-leverage reliability, context-retention, verification, delegation, and operator-ergonomics gaps between `v1.5.0` and a frontier-grade local/hybrid coding harness.
+- **Goal:** Close the five highest-impact reliability, context-retention, verification, delegation, and operator-ergonomics gaps between `v1.5.0` and a frontier-grade local/hybrid coding harness.
 
 ---
 
@@ -133,7 +133,7 @@ public interface IStudioAnchoredEditService
 1. **Hardcoded 240 KB window contradicts `v1.5.0` claims and overflows local KV budgets:** `Glacier.Studio.csproj:11` advertises `32K/24-msg local history compaction`, yet `GlacierAgentEngine.BuildMessagesPayload` (`GlacierAgentEngine.cs:4921-4922`) sets `maxTotalChars = 240000` (~60K tokens) and `maxMessageCount = isLocalModel ? 160 : cleanedHistory.Count`. Local 8B–32B runtimes (`Glacier.Inference`, Ollama, LM Studio) configured with 16K–32K context silently truncate from the front on the server, destroying the system prompt and pinned user specification, or return empty completions (`GlacierAgentEngine.cs:1645-1677`).
 2. **Quantized eviction loses state without folding:** When `BuildMessagesPayload` finally evicts at 20-message boundaries (`GlacierAgentEngine.cs:4943-4950`), `WorkingMemory` is **not** injected unless `isSynthesisTurn == true` (`GlacierAgentEngine.cs:5147-5155`). Worse, `StudioWorkingMemory` (`GlacierStudioModels.cs:122-213`) caps `EstablishedFacts` at 20 and `EpisodicTrace` at 25 FIFO items—silently dropping early architectural invariants and edited-file paths.
 3. **Destructive `/compact` wipes tool provenance:** `CompactSessionHistoryAsync` (`GlacierAgentEngine.cs:2792-2873`) builds `textToSummarize` from only `user` and `assistant` prose (`GlacierAgentEngine.cs:2812-2823`), **completely skipping all `role == "tool"` messages** (compiler errors, diffs, read excerpts), then executes `session.Messages.Clear()` (`GlacierAgentEngine.cs:2842`), erasing recent turns and destroying KV prefix stability.
-4. **Under-utilized `StudioMemoryService` / `Glacier.MemEx`:** `BuildTurnOneMemoryContextAsync` (`StudioMemoryService.cs:606-618`) aborts whenever `sessionMessageCount > 2`, and `MemExOptions.FoldDeepSubtrees` is explicitly disabled (`false`, `StudioMemoryService.cs:1133`), meaning mid-session topic shifts or post-compaction recalls cannot pull evicted tool evidence back from `Glacier.MemEx`.
+4. **Under-used `StudioMemoryService` / `Glacier.MemEx`:** `BuildTurnOneMemoryContextAsync` (`StudioMemoryService.cs:606-618`) aborts whenever `sessionMessageCount > 2`, and `MemExOptions.FoldDeepSubtrees` is explicitly disabled (`false`, `StudioMemoryService.cs:1133`), meaning mid-session topic shifts or post-compaction recalls cannot pull evicted tool evidence back from `Glacier.MemEx`.
 
 #### Concrete C# Interface & Method Signature Sketch (AOT-Friendly)
 Add `src/Glacier.Studio/Services/GlacierStudio/StudioContextCompactor.cs` and wire into `GlacierAgentEngine.BuildMessagesPayload` and `CompactSessionHistoryAsync`:
@@ -204,7 +204,7 @@ public interface IStudioContextCompactor
 
 #### Failure Modes & Guardrails
 - **KV cache thrashing:** Never mutate `messages[0]` (system prompt) on every turn; freeze each `FoldedTurnSpan` checkpoint as an immutable message block and only roll forward on checkpoint creation (every ~8–12 turns or on explicit `/compact`).
-- **Secret leakage into checkpoints or MemEx:** Every `FoldedTurnSpan.LedgerMarkdown`, `SemanticSummary`, and evicted tool trace **must** pass through `StudioMemoryService.RedactSecrets` (`StudioMemoryService.cs:498-515`) prior to persisting to session JSON or `memex.jsonl`.
+- **Secret leakage into checkpoints or MemEx:** Every `FoldedTurnSpan.LedgerMarkdown`, `SemanticSummary`, and evicted tool trace **must** pass through `StudioMemoryService.RedactSecrets` (`StudioMemoryService.cs:498-515`) before persisting to session JSON or `memex.jsonl`.
 - **Orphaned `tool_calls` / `tool` pairs:** `ActiveWindowStartIndex` must snap backward/forward to a clean `user` turn boundary (preserving the exact pairing check in `BuildMessagesPayload`, `GlacierAgentEngine.cs:4952-4959, 5199-5206`).
 - **Summarizer failure or cancellation:** If `summarizeCallback` times out, throws, or is cancelled (`ct`), Stage 2 deterministically falls back to `LedgerMarkdown` (files touched, symbols discovered, last build/test exit codes, pinned user goal) without clearing `session.Messages`.
 - **Thread safety:** Compaction runs strictly inside `_turnLock` (`GlacierAgentEngine.cs:33`) and snapshots `session.Messages` before calling async MemEx storage.
@@ -493,7 +493,7 @@ All five upgrades must uphold `Glacier.Studio`'s existing architecture guarantee
 1. **NativeAOT / Source-Generated JSON:** Every new persisted or wire DTO (`FileReadWindowRequest`, `AnchoredEditRequest`, `FoldedTurnSpan`, `StudioDiagnosticItem`, `TeamHandoffEnvelope`, `ToolApprovalRequest`, updated `StudioPreferencesPayload`) must be annotated with `[JsonSerializable(typeof(...))]` in `src/Glacier.Studio/Serialization/StudioJsonContext.cs`—zero reflection-based `JsonSerializer.Serialize<T>()` calls.
 2. **Zero Warnings (`<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`):** Verified against `src/Glacier.Studio/Glacier.Studio.csproj:9` with nullable reference types enabled.
 3. **Zero Secrets Policy:** Every new file-read, compaction ledger, diagnostic output, and Strix context handoff path must pass both `GlacierAgentEngine.TryResolveWorkspacePath` + `ContainsSensitiveSecretTarget` (`GlacierAgentEngine.cs:2989, 5731`) and `StudioMemoryService.RedactSecrets` (`StudioMemoryService.cs:498`).
-4. **Cancellation & Lock Hygiene:** No synchronous blocking I/O on the Blazor UI thread; all turn mutations serialize under `_turnLock`; every child process (`dotnet`, `git`) links to turn `CancellationToken` and terminates its entire process tree on timeout/cancel.
+4. **Cancellation & Lock Hygiene:** No synchronous blocking I/O on the Blazor UI thread; all turn mutations serialize under `_turnLock`; every child process (`dotnet`, `git`) links to turn `CancellationToken` and stops its entire process tree on timeout/cancel.
 
 ---
 

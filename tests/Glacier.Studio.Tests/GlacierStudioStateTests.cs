@@ -282,9 +282,17 @@ public class GlacierStudioStateTests
 
             const string dummySecret = "not-a-real-secret-unit-test-value";
             state.SaveProviderApiKey(ModelServerProvider.RemoteOpenAI, dummySecret, keyFile);
-            string secretsDiskText = File.ReadAllText(Path.Combine(tempRoot, ".glacier", "studio", "secrets.enc.json"));
+            Assert.False(File.Exists(Path.Combine(tempRoot, ".glacier", "studio", "secrets.enc.json")));
+            string secretsDiskText = File.ReadAllText(state.SecretsFilePath);
             Assert.DoesNotContain(dummySecret, secretsDiskText, StringComparison.Ordinal);
             Assert.Equal(dummySecret, reloaded.LoadProviderApiKey(ModelServerProvider.RemoteOpenAI, keyFile));
+            try
+            {
+                string? vaultDir = Path.GetDirectoryName(state.SecretsFilePath);
+                if (!string.IsNullOrEmpty(vaultDir) && Directory.Exists(vaultDir))
+                    Directory.Delete(vaultDir, recursive: true);
+            }
+            catch { }
 
             string aesCipher = StudioSecretProtector.EncryptAesGcm(dummySecret, keyFile);
             Assert.Equal(dummySecret, StudioSecretProtector.DecryptAesGcm(aesCipher, keyFile));
@@ -644,7 +652,7 @@ public class GlacierStudioStateTests
         {
             var state = new GlacierStudioState(tempRoot);
             Assert.True(state.StrixTeamEnabled);
-            Assert.Equal("http://192.168.1.200:8085", state.StrixTeamEndpoint);
+            Assert.Equal("http://127.0.0.1:8085", state.StrixTeamEndpoint);
             Assert.Equal("shorthand", state.StrixNeuraleseMode);
             Assert.Equal("fastest", state.StrixSynthesizer);
             Assert.Equal(0, state.StrixHedgeMs);

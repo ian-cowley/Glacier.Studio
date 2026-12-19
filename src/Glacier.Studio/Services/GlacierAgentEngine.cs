@@ -378,12 +378,24 @@ public class GlacierAgentEngine : IDisposable
             case "/terminal":
                 if (!string.IsNullOrWhiteSpace(args))
                 {
-                    if (isScheduled && GlacierConsoleService.ContainsDisallowedAgentShellConstruct(args, out string rejectReason))
+                    if (ContainsSensitiveSecretTarget(args, out string termSecretErr))
                     {
                         session.Messages.Add(new ChatMessage
                         {
                             Role = "assistant",
-                            Content = $"⚠️ Scheduled `/terminal` command rejected: {rejectReason}",
+                            Content = $"⚠️ `/terminal` command rejected: {termSecretErr}",
+                            IsError = true,
+                            Timestamp = DateTime.Now
+                        });
+                        break;
+                    }
+                    if ((isScheduled || _state.EnforceReadOnlyMode) &&
+                        !GlacierConsoleService.TryParseReadOnlyAllowlistedCommand(args, out _, out _, out string rejectReason))
+                    {
+                        session.Messages.Add(new ChatMessage
+                        {
+                            Role = "assistant",
+                            Content = $"⚠️ Scheduled/read-only `/terminal` command rejected: {rejectReason}",
                             IsError = true,
                             Timestamp = DateTime.Now
                         });
@@ -391,11 +403,15 @@ public class GlacierAgentEngine : IDisposable
                     }
                     _state.ActiveRightTab = "console";
                     _state.NotifyStateChanged();
-                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(args, isScheduled ? "AGENT" : "USER", ct).ConfigureAwait(false);
+                    var (exitCode, output) = await _consoleService.ExecuteCommandAsync(
+                        args,
+                        isScheduled ? "AGENT" : "USER",
+                        ct,
+                        readOnlyAllowlistOnly: isScheduled || _state.EnforceReadOnlyMode).ConfigureAwait(false);
                     session.Messages.Add(new ChatMessage
                     {
                         Role = "assistant",
-                        Content = $"```powershell\n$ {args}\n# Exit code: {exitCode}\n{output}\n```",
+                        Content = $"```powershell\n$ {args}\n# Exit code: {exitCode}\n{StudioMemoryService.RedactSecrets(output)}\n```",
                         Timestamp = DateTime.Now
                     });
                 }
@@ -610,7 +626,7 @@ public class GlacierAgentEngine : IDisposable
                     await RunAgentLoopAsync(session, workspaceRoot, skillPrompt, ct, isScheduled, explicitSkill: skill).ConfigureAwait(false);
                     break;
                 }
-                if (cmd.StartsWith("/mcp:"))
+                if (cmd.StartsWith("/mcp:", StringComparison.OrdinalIgnoreCase))
                 {
                     var segs = cmd.Substring(5).Split(':', 2);
                     if (segs.Length == 2)
@@ -618,11 +634,45 @@ public class GlacierAgentEngine : IDisposable
                         string sName = segs[0];
                         string tName = segs[1];
                         string callArgs = string.IsNullOrWhiteSpace(args) ? "{}" : args;
+                        if (isScheduled || _state.EnforceReadOnlyMode)
+                        {
+                            session.Messages.Add(new ChatMessage
+                            {
+                                Role = "assistant",
+                                IsError = true,
+                                Content = $"⚠️ MCP tool `{sName}:{tName}` is blocked during scheduled or read-only runs.",
+                                Timestamp = DateTime.Now
+                            });
+                            break;
+                        }
+                        if (ContainsSensitiveSecretTarget(callArgs, out string mcpSecretErr))
+                        {
+                            session.Messages.Add(new ChatMessage
+                            {
+                                Role = "assistant",
+                                IsError = true,
+                                Content = $"⚠️ MCP tool `{sName}:{tName}` rejected: {mcpSecretErr}",
+                                Timestamp = DateTime.Now
+                            });
+                            break;
+                        }
+                        if (!await ConfirmDestructiveToolIfNeededAsync("call_mcp_tool", $"{sName}:{tName} {callArgs}", null, ct, isScheduled).ConfigureAwait(false))
+                        {
+                            session.Messages.Add(new ChatMessage
+                            {
+                                Role = "assistant",
+                                IsError = true,
+                                Content = $"⚠️ MCP tool `{sName}:{tName}` was denied by approval policy.",
+                                Timestamp = DateTime.Now
+                            });
+                            break;
+                        }
                         string mcpOut = await _mcpManager.ExecuteMcpToolAsync(sName, tName, callArgs, ct).ConfigureAwait(false);
+                        string redactedMcpOut = StudioMemoryService.RedactSecrets(mcpOut);
                         session.Messages.Add(new ChatMessage
                         {
                             Role = "assistant",
-                            Content = $"### 🛠️ MCP Result: `{sName}:{tName}`\n```json\n{mcpOut}\n```",
+                            Content = $"### 🛠️ MCP Result: `{sName}:{tName}`\n```json\n{redactedMcpOut}\n```",
                             Timestamp = DateTime.Now
                         });
                         break;
@@ -1482,10 +1532,11 @@ public class GlacierAgentEngine : IDisposable
 
                 try
                 {
+                    string? primaryApiKey = ResolveOriginBoundApiKey(targetEndpoint, _state.ApiKey);
                     streamResult = await StreamWithGpuBusyTrackingAsync(
                         targetEndpoint,
                         targetModel,
-                        _state.ApiKey,
+                        primaryApiKey,
                         messagesPayload,
                         toolsPayload,
                         onContentDelta: delta =>
@@ -1542,7 +1593,7 @@ public class GlacierAgentEngine : IDisposable
                         streamResult = await StreamWithGpuBusyTrackingAsync(
                             fallbackEndpoint,
                             fallbackModel,
-                            _state.ApiKey,
+                            apiKey: null,
                             messagesPayload,
                             toolsPayload,
                             onContentDelta: delta =>
@@ -2939,14 +2990,23 @@ public class GlacierAgentEngine : IDisposable
                 remoteUrl, remoteModel, _state.EndpointUrl, _state.SelectedModel, implPrompt, "Remote-Implementation", ct).ConfigureAwait(false);
 
             var savedFiles = new List<string>();
-            bool allowArtifactWrite = true;
-            if (_state.RequireDestructiveApproval && _state.HasUiApprovalSubscriber)
+            bool allowArtifactWrite = !_state.EnforceReadOnlyMode &&
+                                      !(_state.HeadlessNonInteractive && _state.RequireDestructiveApproval);
+            if (allowArtifactWrite && _state.RequireDestructiveApproval)
             {
-                allowArtifactWrite = await _state.RequestToolApprovalAsync(
-                    "write_file",
-                    "Write generated team implementation artifacts to workspace",
-                    null,
-                    ct).ConfigureAwait(false);
+                if (!_state.HasUiApprovalSubscriber)
+                {
+                    allowArtifactWrite = false;
+                    _consoleService.AddLog("SECURITY", "Denied automatic team artifact persistence because no interactive UI approval handler is subscribed.");
+                }
+                else
+                {
+                    allowArtifactWrite = await _state.RequestToolApprovalAsync(
+                        "write_file",
+                        "Write generated team implementation artifacts to workspace",
+                        null,
+                        ct).ConfigureAwait(false);
+                }
             }
             if (allowArtifactWrite)
             {
@@ -3108,10 +3168,11 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         catch (Exception ex)
         {
             _consoleService.AddLog("TEAM", $"Node '{nodeName}' ({nodeUrl}) error: {ex.Message}. Falling back to default studio endpoint ({fallbackUrl}).", isError: true);
+            string? fallbackKey = ResolveOriginBoundApiKey(fallbackUrl, _state.ApiKey);
             return await StreamWithGpuBusyTrackingAsync(
                 fallbackUrl,
                 fallbackModel,
-                _state.ApiKey,
+                fallbackKey,
                 messages,
                 new JsonArray(),
                 null,
@@ -3186,59 +3247,68 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return text.Trim();
     }
 
+    private static readonly TimeSpan ArtifactRegexTimeout = TimeSpan.FromSeconds(1);
+
     private List<string> PersistExtractedCodeArtifacts(StudioSession session, string workspaceRoot, string? text)
     {
         var writtenFiles = new List<string>();
         if (string.IsNullOrWhiteSpace(text)) return writtenFiles;
 
-        // Pattern 1: Explicit <write_file path="...">content</write_file>
-        var xmlMatches = Regex.Matches(text, @"<write_file\s+path=[""']([^""']+)[""']\s*>(.*?)</write_file>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        foreach (Match m in xmlMatches)
+        try
         {
-            string p = m.Groups[1].Value.Trim();
-            string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
+            // Pattern 1: Explicit <write_file path="...">content</write_file>
+            var xmlMatches = Regex.Matches(text, @"<write_file\s+path=[""']([^""']+)[""']\s*>(.*?)</write_file>", RegexOptions.Singleline | RegexOptions.IgnoreCase, ArtifactRegexTimeout);
+            foreach (Match m in xmlMatches)
             {
-                if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
+                string p = m.Groups[1].Value.Trim();
+                string content = m.Groups[2].Value.Trim();
+                if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
+                {
+                    if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
+                }
+            }
+
+            // Pattern 2: Markdown headers with file paths right before code blocks
+            var splitPathMatches = Regex.Matches(text, @"create (?:the )?[`""']([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]+)[`""'] (?:file )?in [`""']([a-zA-Z0-9_\-\./\\]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase, ArtifactRegexTimeout);
+            foreach (Match m in splitPathMatches)
+            {
+                string fileName = m.Groups[1].Value.Trim();
+                string dirName = m.Groups[2].Value.Trim();
+                string fullRel = Path.Combine(dirName, fileName).Replace('\\', '/');
+                string content = m.Groups[3].Value.Trim();
+                if (TrySaveArtifact(session, workspaceRoot, fullRel, content, out string savedRel))
+                {
+                    if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
+                }
+            }
+
+            // Pattern 3: Direct file paths in text before code blocks
+            var codeBlockMatches = Regex.Matches(text, @"(?:in|at|file|path|to)\s*[`""']([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase, ArtifactRegexTimeout);
+            foreach (Match m in codeBlockMatches)
+            {
+                string p = m.Groups[1].Value.Trim();
+                string content = m.Groups[2].Value.Trim();
+                if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
+                {
+                    if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
+                }
+            }
+
+            // Pattern 4: In-code comment header "// File: <path>"
+            var commentMatches = Regex.Matches(text, @"```(?:csharp|cs|dotnet)?\s*[\r\n]+(?://|#)\s*(?:File|Path|filepath):\s*[`""']?([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)[`""']?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase, ArtifactRegexTimeout);
+            foreach (Match m in commentMatches)
+            {
+                string p = m.Groups[1].Value.Trim();
+                string content = m.Groups[2].Value.Trim();
+                if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
+                {
+                    if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
+                }
             }
         }
-
-        // Pattern 2: Markdown headers with file paths right before code blocks
-        var splitPathMatches = Regex.Matches(text, @"create (?:the )?[`""']([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]+)[`""'] (?:file )?in [`""']([a-zA-Z0-9_\-\./\\]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        foreach (Match m in splitPathMatches)
+        catch (RegexMatchTimeoutException)
         {
-            string fileName = m.Groups[1].Value.Trim();
-            string dirName = m.Groups[2].Value.Trim();
-            string fullRel = Path.Combine(dirName, fileName).Replace('\\', '/');
-            string content = m.Groups[3].Value.Trim();
-            if (TrySaveArtifact(session, workspaceRoot, fullRel, content, out string savedRel))
-            {
-                if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
-            }
-        }
-
-        // Pattern 3: Direct file paths in text before code blocks
-        var codeBlockMatches = Regex.Matches(text, @"(?:in|at|file|path|to)\s*[`""']([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)[`""'][^\n\r]*[\r\n]+[^\n\r`]*```(?:csharp|cs|dotnet)?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        foreach (Match m in codeBlockMatches)
-        {
-            string p = m.Groups[1].Value.Trim();
-            string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
-            {
-                if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
-            }
-        }
-
-        // Pattern 4: In-code comment header "// File: <path>"
-        var commentMatches = Regex.Matches(text, @"```(?:csharp|cs|dotnet)?\s*[\r\n]+(?://|#)\s*(?:File|Path|filepath):\s*[`""']?([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)[`""']?\s*[\r\n]+(.*?)```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        foreach (Match m in commentMatches)
-        {
-            string p = m.Groups[1].Value.Trim();
-            string content = m.Groups[2].Value.Trim();
-            if (TrySaveArtifact(session, workspaceRoot, p, content, out string savedRel))
-            {
-                if (!writtenFiles.Contains(savedRel)) writtenFiles.Add(savedRel);
-            }
+            _consoleService.AddLog("TEAM", "Artifact extraction timed out while scanning model output.", isError: true);
         }
 
         return writtenFiles;
@@ -3649,9 +3719,14 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             _consoleService.AddLog("HEADLESS", $"Denied destructive tool '{toolName}' in headless mode (pass --auto-approve to allow mutating tools).");
             return false;
         }
-        if (!_state.RequireDestructiveApproval || !_state.HasUiApprovalSubscriber)
+        if (!_state.RequireDestructiveApproval)
         {
             return true;
+        }
+        if (!_state.HasUiApprovalSubscriber)
+        {
+            _consoleService.AddLog("SECURITY", $"Auto-denied destructive tool '{toolName}' because no interactive UI approval handler is subscribed.");
+            return false;
         }
         return await _state.RequestToolApprovalAsync(toolName, summary, diffPreview, ct).ConfigureAwait(false);
     }
@@ -3838,7 +3913,19 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                     string server = root.TryGetProperty("server", out var sProp) ? sProp.GetString() ?? "" : "SharpTools";
                     string mcpTool = root.TryGetProperty("tool", out var tProp) ? tProp.GetString() ?? "" : "query";
                     string mcpArgs = root.TryGetProperty("arguments", out var aProp) ? aProp.ToString() : "{}";
-                    string mcpResult = await _mcpManager.ExecuteMcpToolAsync(server, mcpTool, mcpArgs, ct).ConfigureAwait(false);
+                    if (isScheduled || _state.EnforceReadOnlyMode)
+                    {
+                        return (false, $"Error: MCP tool '{server}.{mcpTool}' is blocked during scheduled or read-only runs.");
+                    }
+                    if (ContainsSensitiveSecretTarget(mcpArgs, out string mcpSecretErr))
+                    {
+                        return (false, $"Error: {mcpSecretErr}");
+                    }
+                    if (!await ConfirmDestructiveToolIfNeededAsync("call_mcp_tool", $"{server}:{mcpTool} {mcpArgs}", null, ct, isScheduled).ConfigureAwait(false))
+                    {
+                        return (false, "Error: MCP tool execution was denied by approval policy.");
+                    }
+                    string mcpResult = StudioMemoryService.RedactSecrets(await _mcpManager.ExecuteMcpToolAsync(server, mcpTool, mcpArgs, ct).ConfigureAwait(false));
                     bool mcpSuccess = !mcpResult.Contains("\"error\": true", StringComparison.OrdinalIgnoreCase) &&
                                       !mcpResult.StartsWith("Error:", StringComparison.OrdinalIgnoreCase);
                     memory.AddTrace($"Called MCP {server}.{mcpTool} (Success: {mcpSuccess})");
@@ -4486,6 +4573,39 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         return html;
     }
 
+    private string? ResolveOriginBoundApiKey(string targetEndpointUrl, string? candidateApiKey)
+    {
+        if (string.IsNullOrEmpty(candidateApiKey))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(NormalizeChatCompletionsUrl(targetEndpointUrl), UriKind.Absolute, out var targetUri) ||
+            !Uri.TryCreate(NormalizeChatCompletionsUrl(_state.EndpointUrl), UriKind.Absolute, out var configuredUri))
+        {
+            return null;
+        }
+
+        // Reject sending credentials over cleartext HTTP to non-loopback hosts.
+        if (!targetUri.IsLoopback && string.Equals(targetUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // Never forward a cloud provider key to a loopback fallback endpoint.
+        if (targetUri.IsLoopback && !IsLocalModelProvider(_state.Provider) && _state.Provider != ModelServerProvider.LocalCustom)
+        {
+            return null;
+        }
+
+        bool sameOrigin =
+            string.Equals(targetUri.Scheme, configuredUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(targetUri.Host, configuredUri.Host, StringComparison.OrdinalIgnoreCase) &&
+            targetUri.Port == configuredUri.Port;
+
+        return sameOrigin ? candidateApiKey : null;
+    }
+
     private Task<LlmStreamResult> StreamModelEndpointAsync(
         List<JsonObject> messages,
         JsonArray tools,
@@ -4577,7 +4697,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         string stickySessionId = !string.IsNullOrWhiteSpace(_state.ActiveTurnSessionId)
             ? _state.ActiveTurnSessionId
             : _state.ActiveSession.Id;
-        string effectiveKey = !string.IsNullOrEmpty(apiKey) ? apiKey : _state.ApiKey;
+        string? effectiveKey = ResolveOriginBoundApiKey(url, apiKey);
+
+        if (!string.IsNullOrEmpty(apiKey) &&
+            Uri.TryCreate(url, UriKind.Absolute, out var checkUri) &&
+            !checkUri.IsLoopback &&
+            string.Equals(checkUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Refusing to transmit API credentials over cleartext HTTP to non-loopback host '{checkUri.Host}'. Use HTTPS.");
+        }
 
         HttpRequestMessage CreateHttpRequest()
         {
@@ -6103,8 +6231,8 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
         }
         working = Regex.Replace(working, @"</?tool_call>", "", RegexOptions.IgnoreCase);
 
-        // 2. Match ```tool_call ... ``` or ```tool ... ``` blocks
-        var codeBlockMatches = Regex.Matches(working, @"```(?:tool_call|tool|action|json)?\s*(\{\s*""(?:name|tool|function|action)""\s*:.*?\}?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        // 2. Match explicit ```tool_call ... ``` or ```tool ... ``` protocol blocks only
+        var codeBlockMatches = Regex.Matches(working, @"```(?:tool_call|tool)\s*(\{\s*""(?:name|tool|function|action)""\s*:.*?\}?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
         foreach (Match match in codeBlockMatches)
         {
             string raw = match.Groups[1].Value.Trim();
@@ -6116,8 +6244,9 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             }
         }
 
-        // 3. Match classic ReAct "Action: <tool>\nAction Input: <json or string>"
-        var reactMatches = Regex.Matches(working, @"(?:Action|Tool):\s*([a-zA-Z0-9_\-\.]+)\s*(?:\r?\n)+(?:Action Input|Arguments|Parameters):\s*(\{[^\r\n]*\}|""[^""\r\n]*""|'[^'\r\n]*'|[^\r\n]+)", RegexOptions.IgnoreCase);
+        // 3. Match classic ReAct "Action: <tool>\nAction Input: <json or string>" outside fenced code examples
+        string reactScanText = Regex.Replace(working, @"```.*?```", "", RegexOptions.Singleline);
+        var reactMatches = Regex.Matches(reactScanText, @"(?:^|\r?\n)\s*(?:Action|Tool):\s*([a-zA-Z0-9_\-\.]+)\s*(?:\r?\n)+(?:Action Input|Arguments|Parameters):\s*(\{[^\r\n]*\}|""[^""\r\n]*""|'[^'\r\n]*'|[^\r\n]+)", RegexOptions.IgnoreCase);
         foreach (Match match in reactMatches)
         {
             string toolName = match.Groups[1].Value.Trim();
@@ -6129,32 +6258,10 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
                 Name = toolName,
                 Arguments = argsJson
             });
-            working = working.Replace(match.Value, "");
+            working = working.Replace(match.Value.TrimStart('\r', '\n'), "");
         }
 
-        // 4. Match direct function call syntax: list_directory("Glacier.Gpu") or read_file("path")
-        var directCallMatches = Regex.Matches(working, @"\b(run_command|read_file|edit_file|write_file|delete_file|list_directory|search_workspace|query_knowledge_graph|inspect_document|call_mcp_tool|fetch_web_url|search_web)\s*\(\s*(?:(?:path|command|file|query|entity|url)\s*=\s*)?[""']([^""']*)[""']\s*\)", RegexOptions.IgnoreCase);
-        foreach (Match match in directCallMatches)
-        {
-            string fn = match.Groups[1].Value.Trim();
-            string argVal = match.Groups[2].Value.Trim();
-            string argKey = fn switch
-            {
-                "run_command" => "command",
-                "search_workspace" or "search_web" => "query",
-                "query_knowledge_graph" => "entity",
-                "fetch_web_url" => "url",
-                _ => "path"
-            };
-            toolCalls.Add(new ToolCallItem
-            {
-                Id = $"call_{Guid.NewGuid():N}"[..12],
-                Name = fn,
-                Arguments = JsonSerializer.Serialize(new Dictionary<string, string> { [argKey] = argVal }, StudioJsonContext.Default.DictionaryStringString)
-            });
-            working = working.Replace(match.Value, "");
-        }
-
+        // Do not extract bare direct function-call syntax (e.g. delete_file("...")) from prose or code examples.
         return (toolCalls, working.Trim());
     }
 
