@@ -499,6 +499,8 @@ public sealed partial class StudioMemoryService : IDisposable
         }
     }
 
+    public static string RedactSecrets(string? input) => RedactSecrets(input, out _);
+
     public static string RedactSecrets(string? input, out bool redactedAny)
     {
         redactedAny = false;

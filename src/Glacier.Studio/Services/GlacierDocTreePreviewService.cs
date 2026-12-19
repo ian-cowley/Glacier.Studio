@@ -123,21 +123,34 @@ public class GlacierDocTreePreviewService
             rootFull = Path.GetFullPath(_workspaceRoot);
         }
 
+        string trimmed = filePath.Trim();
+        if (StudioFileToolExecutor.HasDisallowedWindowsPathSyntax(trimmed, out errorMessage))
+        {
+            return false;
+        }
+
+        if (StudioFileToolExecutor.ContainsSensitiveSecretTarget(trimmed, out string secretReason))
+        {
+            errorMessage = $"Error: {secretReason}";
+            return false;
+        }
+
+        string rawCandidate;
         string rootPrefix = rootFull.EndsWith(Path.DirectorySeparatorChar)
             ? rootFull
             : rootFull + Path.DirectorySeparatorChar;
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-        string trimmed = filePath.Trim();
         if (Path.IsPathRooted(trimmed))
         {
             // Treat leading '/' (e.g. '/assets/banner.jpg' from markdown) as workspace-relative if not an actual workspace path
-            if ((trimmed.StartsWith('/') || trimmed.StartsWith('\\')) && !trimmed.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            if ((trimmed.StartsWith('/') || trimmed.StartsWith('\\')) && !trimmed.StartsWith(rootPrefix, cmp))
             {
-                candidate = Path.GetFullPath(Path.Combine(rootFull, trimmed.TrimStart('/', '\\')));
+                rawCandidate = Path.Combine(rootFull, trimmed.TrimStart('/', '\\'));
             }
             else
             {
-                candidate = Path.GetFullPath(trimmed);
+                rawCandidate = trimmed;
             }
         }
         else
@@ -146,36 +159,19 @@ public class GlacierDocTreePreviewService
                 ? relativeBaseDir
                 : rootFull;
             string underBase = Path.GetFullPath(Path.Combine(baseDir, trimmed));
-            candidate = File.Exists(underBase) ? underBase : Path.GetFullPath(Path.Combine(rootFull, trimmed));
+            rawCandidate = File.Exists(underBase) ? underBase : Path.Combine(rootFull, trimmed);
         }
 
-        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!candidate.StartsWith(rootPrefix, cmp))
+        if (!StudioFileToolExecutor.TryResolveWorkspacePath(rawCandidate, rootFull, allowEmptyAsRoot: false, out candidate, out errorMessage))
         {
-            errorMessage = $"Path '{filePath}' resolves outside the active workspace root.";
             return false;
         }
 
-        try
+        if (StudioFileToolExecutor.ContainsSensitiveSecretTarget(candidate, out secretReason))
         {
-            if (File.Exists(candidate))
-            {
-                var linkTarget = File.ResolveLinkTarget(candidate, returnFinalTarget: true);
-                if (linkTarget != null)
-                {
-                    string resolvedTarget = Path.GetFullPath(linkTarget.FullName);
-                    if (!resolvedTarget.StartsWith(rootPrefix, cmp))
-                    {
-                        errorMessage = $"Symlink '{filePath}' resolves outside the active workspace root.";
-                        return false;
-                    }
-                    candidate = resolvedTarget;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            Trace.TraceWarning($"[GlacierDocTreePreviewService] Symlink resolution check skipped for '{candidate}': {ex.Message}");
+            errorMessage = $"Error: {secretReason}";
+            candidate = "";
+            return false;
         }
 
         return true;

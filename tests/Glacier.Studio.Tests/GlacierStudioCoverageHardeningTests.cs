@@ -776,7 +776,8 @@ public sealed class GlacierStudioCoverageHardeningTests : IDisposable
         await engine.ProcessUserMessageAsync("/compact");
         Assert.Contains("Compacted", state.ActiveSession.Messages[0].Content);
 
-        // /teamwork heterogeneous workflow + artifact persistence
+        // /teamwork heterogeneous workflow + artifact persistence (explicitly opt out of interactive approval for headless test)
+        state.RequireDestructiveApproval = false;
         await engine.ProcessUserMessageAsync("/teamwork Build Art1 and Art2");
         Assert.True(File.Exists(Path.Combine(_tempDir, "src", "Art1.cs")));
     }

@@ -519,9 +519,14 @@ public sealed class StudioFileToolExecutor
             _consoleService.AddLog("HEADLESS", $"Auto-denied destructive tool '{toolName}' in non-interactive headless mode without --auto-approve.");
             return false;
         }
-        if (!_state.RequireDestructiveApproval || !_state.HasUiApprovalSubscriber)
+        if (!_state.RequireDestructiveApproval)
         {
             return true;
+        }
+        if (!_state.HasUiApprovalSubscriber)
+        {
+            _consoleService.AddLog("SECURITY", $"Auto-denied destructive tool '{toolName}' because no interactive UI approval handler is subscribed.");
+            return false;
         }
         return await _state.RequestToolApprovalAsync(toolName, summary, diffPreview, ct).ConfigureAwait(false);
     }
@@ -656,7 +661,11 @@ public sealed class StudioFileToolExecutor
             ".vault_pass",
             ".strix_cluster_psk",
             "secrets.enc.json",
+            "provider-keys.enc.json",
+            "local.key",
             "http-client.private.env.json",
+            "id_rsa",
+            ".git/config",
             "GLACIER_VAULT_PASSPHRASE",
             "GEMINI_API_KEY",
             "OPENAI_API_KEY",
@@ -670,6 +679,12 @@ public sealed class StudioFileToolExecutor
                 reason = $"Access to sensitive credential target '{target}' is blocked by Zero Secrets Policy.";
                 return true;
             }
+        }
+
+        if (Regex.IsMatch(normalizedSlashes, @"(?:^|[\s""'/\\=;,|&()<>])[^\s""'/\\;,|&()<>]+\.(?:pfx|pem|key)(?=$|[\s""'/\\;,|&()<>:])", RegexOptions.IgnoreCase))
+        {
+            reason = "Access to private key/certificate files (*.pfx, *.pem, *.key) is blocked by Zero Secrets Policy.";
+            return true;
         }
 
         // Match every .env token across paths, commands, ADS streams (e.g. .env:stream, foo/.env.prod:ads),
@@ -733,8 +748,16 @@ public sealed class StudioFileToolExecutor
             if (proc == null) return (-1, "", $"Failed to start {exe}");
             Task<string> outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             Task<string> errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            return (proc.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
+            try
+            {
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return (proc.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                throw;
+            }
         }
 
         try

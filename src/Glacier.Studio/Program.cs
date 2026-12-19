@@ -71,6 +71,7 @@ public class Program
 <head>
     <meta charset=""utf-8"" />
     <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"" />
+    <meta http-equiv=""Content-Security-Policy"" content=""default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"" />
     <title>Glacier Studio</title>
     <base href=""/"" />
     <link href=""app.css"" rel=""stylesheet"" />
