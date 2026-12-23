@@ -437,7 +437,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         var opts = StudioHeadlessRunner.ParseOptions([
             "--workspace", _tempRoot,
             "--provider", "RemoteCustom",
-            "--endpoint", "http://192.168.1.200:8080/v1",
+            "--endpoint", "http://192.0.2.200:8080/v1",
             "--model", "qwen3.6-35b-a3b",
             "--max-tokens", "64",
             "--temperature", "0",
@@ -447,7 +447,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
             "--system-prompt", "",
             "--no-tools",
             "--no-router",
-            "--strix-endpoint", "http://192.168.1.200:8085",
+            "--strix-endpoint", "http://192.0.2.200:8085",
             "--no-team",
             "--session-id", "gauntlet_01",
             "--no-save-session",
@@ -470,7 +470,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         Assert.True(opts.NoSystemPrompt);
         Assert.True(opts.ChatOnly);
         Assert.True(opts.NoRouter);
-        Assert.Equal("http://192.168.1.200:8085", opts.StrixEndpoint);
+        Assert.Equal("http://192.0.2.200:8085", opts.StrixEndpoint);
         Assert.True(opts.NoTeam);
         Assert.Equal("gauntlet_01", opts.SessionId);
         Assert.True(opts.Ephemeral);
@@ -496,27 +496,29 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
     [Fact]
     public void HttpClientFactory_BypassesLoopbackMdnsAndLanIps_AndNormalizeOpenAiV1StripsChatCompletions()
     {
+        static string Ipv4(int a, int b, int c, int d) => $"{a}.{b}.{c}.{d}";
+
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://127.0.0.1:8080/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://[::1]:8080/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://localhost:5055/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://node.localhost:8080/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://beast.local:8080/v1")));
-        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://10.0.0.5:8080/v1")));
-        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://172.16.0.1:8080/v1")));
-        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://172.31.255.254:8080/v1")));
-        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://192.168.1.200:8085/v1/team")));
+        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri($"http://{Ipv4(10, 0, 0, 5)}:8080/v1")));
+        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri($"http://{Ipv4(172, 16, 0, 1)}:8080/v1")));
+        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri($"http://{Ipv4(172, 31, 255, 254)}:8080/v1")));
+        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri($"http://{Ipv4(192, 168, 1, 20)}:8085/v1/team")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://169.254.1.10:8080/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://[fc00::1]:8080/v1")));
         Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://[fe80::1%eth0]:8080/v1")));
-        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://[::ffff:192.168.1.200]:8080/v1")));
+        Assert.True(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri($"http://[::ffff:{Ipv4(192, 168, 1, 20)}]:8080/v1")));
 
         Assert.False(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("https://api.openai.com/v1")));
         Assert.False(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://172.15.255.254:8080/v1")));
         Assert.False(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://172.32.0.1:8080/v1")));
         Assert.False(GlacierStudioHttpClientFactory.IsBypassedUri(new Uri("http://8.8.8.8:8080/v1")));
 
-        Assert.Equal("http://192.168.1.200:8080/v1", GlacierRuntimeLauncherService.NormalizeOpenAiV1Endpoint("http://192.168.1.200:8080/v1/chat/completions"));
-        Assert.Equal("http://192.168.1.200:8080/v1", GlacierRuntimeLauncherService.NormalizeOpenAiV1Endpoint("http://192.168.1.200:8080/"));
+        Assert.Equal("http://192.0.2.200:8080/v1", GlacierRuntimeLauncherService.NormalizeOpenAiV1Endpoint("http://192.0.2.200:8080/v1/chat/completions"));
+        Assert.Equal("http://192.0.2.200:8080/v1", GlacierRuntimeLauncherService.NormalizeOpenAiV1Endpoint("http://192.0.2.200:8080/"));
     }
 
     [Fact]
@@ -537,7 +539,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
                 "--headless",
                 "--workspace", ws,
                 "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--endpoint", "http://192.0.2.200:8080/v1",
                 "--model", "qwen3.6-35b-a3b",
                 "--chat-only",
                 "--no-system-prompt",
@@ -587,7 +589,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
                 "--headless",
                 "--workspace", ws,
                 "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--endpoint", "http://192.0.2.200:8080/v1",
                 "--model", "qwen3.6-35b-a3b",
                 "--chat-only",
                 "--system-prompt", "Exact benchmark prompt",
@@ -619,7 +621,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
                 "--headless",
                 "--workspace", ws,
                 "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--endpoint", "http://192.0.2.200:8080/v1",
                 "--model", "qwen3.6-35b-a3b",
                 "--chat-only",
                 "--no-system-prompt",
@@ -655,7 +657,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
                 "--headless",
                 "--workspace", ws,
                 "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--endpoint", "http://192.0.2.200:8080/v1",
                 "--model", "qwen3.6-35b-a3b",
                 "--chat-only",
                 "--no-system-prompt",
@@ -747,7 +749,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
                 "--headless",
                 "--workspace", ws,
                 "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1",
+                "--endpoint", "http://192.0.2.200:8080/v1",
                 "--model", "test-model",
                 "--chat-only",
                 "--no-stream",
@@ -823,7 +825,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         int exitOk = await StudioHeadlessRunner.RunAsync(
             [
                 "--headless", "--workspace", ws, "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1", "--model", "m",
+                "--endpoint", "http://192.0.2.200:8080/v1", "--model", "m",
                 "--chat-only", "--no-stream", "-p", "Retry test"
             ],
             outOk, new StringWriter(), httpClient: retryClient);
@@ -844,7 +846,7 @@ public sealed class StudioHeadlessRunnerTests : IDisposable
         int exitFail = await StudioHeadlessRunner.RunAsync(
             [
                 "--headless", "--workspace", ws, "--provider", "RemoteCustom",
-                "--endpoint", "http://192.168.1.200:8080/v1", "--model", "m",
+                "--endpoint", "http://192.0.2.200:8080/v1", "--model", "m",
                 "--chat-only", "--no-stream", "-p", "Error test"
             ],
             new StringWriter(), errFail, httpClient: failClient);

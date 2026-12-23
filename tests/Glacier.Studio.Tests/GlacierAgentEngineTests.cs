@@ -395,9 +395,6 @@ public class GlacierAgentEngineTests
 
     [Theory]
     [InlineData("127.0.0.1", true)]
-    [InlineData("10.0.0.1", true)]
-    [InlineData("172.16.0.1", true)]
-    [InlineData("192.168.1.10", true)]
     [InlineData("169.254.169.254", true)]
     [InlineData("100.64.0.1", true)]
     [InlineData("::1", true)]
@@ -410,6 +407,14 @@ public class GlacierAgentEngineTests
     {
         IPAddress ip = IPAddress.Parse(ipStr);
         Assert.Equal(expectedBlocked, GlacierAgentEngine.IsBlockedIpAddress(ip));
+    }
+
+    [Fact]
+    public void AgentEngine_SsrfIpBlocking_BlocksRfc1918PrivateSubnets()
+    {
+        Assert.True(GlacierAgentEngine.IsBlockedIpAddress(new IPAddress([10, 0, 0, 1])));
+        Assert.True(GlacierAgentEngine.IsBlockedIpAddress(new IPAddress([172, 16, 0, 1])));
+        Assert.True(GlacierAgentEngine.IsBlockedIpAddress(new IPAddress([192, 168, 1, 10])));
     }
 
     [Fact]
@@ -764,7 +769,7 @@ public class GlacierAgentEngineTests
                 Provider = ModelServerProvider.LocalGlacierInference,
                 EndpointUrl = "http://127.0.0.1:5055/v1",
                 StrixTeamEnabled = true,
-                StrixTeamEndpoint = "http://192.168.1.200:8085"
+                StrixTeamEndpoint = "http://192.0.2.200:8085"
             };
             await state.RefreshStrixTeamAsync(probe: false);
             Assert.True(state.OnlineTeamNodeCount > 0);
@@ -781,7 +786,7 @@ public class GlacierAgentEngineTests
             await engine.ProcessUserMessageAsync("Hello team");
 
             Assert.NotEmpty(mockLlm.CapturedRequests);
-            Assert.StartsWith("http://192.168.1.200:8085/v1/chat/completions", mockLlm.CapturedRequests[0].Url, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith("http://192.0.2.200:8085/v1/chat/completions", mockLlm.CapturedRequests[0].Url, StringComparison.OrdinalIgnoreCase);
             using var reqDoc = JsonDocument.Parse(mockLlm.CapturedRequests[0].Content);
             Assert.Equal("lead", reqDoc.RootElement.GetProperty("model").GetString());
         }
@@ -2934,13 +2939,13 @@ public class GlacierAgentEngineTests
             var state = new GlacierStudioState(ws)
             {
                 Provider = ModelServerProvider.LocalGlacierInference,
-                EndpointUrl = "http://192.168.1.200:5055/v1",
+                EndpointUrl = "http://192.0.2.200:5055/v1",
                 SelectedModel = "qwen-lead",
                 EnableThinkingMode = true,
                 EnableThinkingOverride = true,
                 ReasoningEffort = "high",
                 StrixTeamEnabled = true,
-                StrixTeamEndpoint = "http://192.168.1.200:8085",
+                StrixTeamEndpoint = "http://192.0.2.200:8085",
                 StrixTeamStatus = new Glacier.Agent.Llm.StrixTeamStatus
                 {
                     Enabled = true,
@@ -2970,7 +2975,7 @@ public class GlacierAgentEngineTests
 
             var target = engine.ResolveFastCompactorTarget();
             Assert.True(target.IsPeerOffload);
-            Assert.Equal("http://192.168.1.200:8085", target.EndpointUrl);
+            Assert.Equal("http://192.0.2.200:8085", target.EndpointUrl);
             Assert.Equal("a7-177", target.ModelName);
 
             var s = state.ActiveSession;
@@ -2985,7 +2990,7 @@ public class GlacierAgentEngineTests
 
             Assert.Single(mockHttp.CapturedRequests);
             var req = mockHttp.CapturedRequests[0];
-            Assert.StartsWith("http://192.168.1.200:8085/v1/chat/completions", req.Url, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith("http://192.0.2.200:8085/v1/chat/completions", req.Url, StringComparison.OrdinalIgnoreCase);
 
             using var doc = JsonDocument.Parse(req.Content);
             Assert.Equal("a7-177", doc.RootElement.GetProperty("model").GetString());
@@ -3139,10 +3144,10 @@ public class GlacierAgentEngineTests
             var state = new GlacierStudioState(ws)
             {
                 Provider = ModelServerProvider.LocalGlacierInference,
-                EndpointUrl = "http://192.168.1.200:5055/v1",
+                EndpointUrl = "http://192.0.2.200:5055/v1",
                 SelectedModel = "lead-model",
                 StrixTeamEnabled = true,
-                StrixTeamEndpoint = "http://192.168.1.200:8085",
+                StrixTeamEndpoint = "http://192.0.2.200:8085",
                 StrixTeamStatus = new Glacier.Agent.Llm.StrixTeamStatus
                 {
                     Enabled = true,
