@@ -470,7 +470,7 @@ public class StudioHarnessHardeningTests : IDisposable
     {
         var state = new GlacierStudioState(_tempDir)
         {
-            EndpointUrl = "http://192.168.1.200:8085/v1",
+            EndpointUrl = "http://192.0.2.200:8085/v1",
             SelectedModel = "lead",
             StrixTeamEnabled = false,
             DisablePeerCompactorOffload = false,

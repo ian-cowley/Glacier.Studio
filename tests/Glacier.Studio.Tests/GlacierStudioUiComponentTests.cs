@@ -130,10 +130,10 @@ public class GlacierStudioUiComponentTests : IDisposable
                           "default_neuralese": "shorthand",
                           "wire_bytes_saved_pct": 8.4,
                           "members": [
-                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.168.1.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"last_latency_ms":4900,"wire_bytes_saved_pct":0.0},
-                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":31.8,"last_latency_ms":2800,"wire_bytes_saved_pct":9.9},
-                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"last_latency_ms":5200,"wire_bytes_saved_pct":2.1},
-                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"last_latency_ms":7800,"wire_bytes_saved_pct":14.2}
+                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.0.2.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"last_latency_ms":4900,"wire_bytes_saved_pct":0.0},
+                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":31.8,"last_latency_ms":2800,"wire_bytes_saved_pct":9.9},
+                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"last_latency_ms":5200,"wire_bytes_saved_pct":2.1},
+                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"last_latency_ms":7800,"wire_bytes_saved_pct":14.2}
                           ]
                         }
                         """,
@@ -803,7 +803,7 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         cut.Find("[data-testid='legacy-cluster-toggle']").Click();
         cut.Find("input[placeholder*='Node name']").Change("Lab Node 1");
-        cut.Find("input[placeholder*='Endpoint URL']").Change("http://192.168.1.77:8080/v1");
+        cut.Find("input[placeholder*='Endpoint URL']").Change("http://192.0.2.77:8080/v1");
         cut.Find("input[placeholder*='Model ID']").Change("qwen2.5-coder-14b");
         cut.FindAll("button").First(b => b.TextContent.Trim() == "Add Node").Click();
 
@@ -927,10 +927,10 @@ public class GlacierStudioUiComponentTests : IDisposable
                           "default_neuralese": "shorthand",
                           "wire_bytes_saved_pct": 8.4,
                           "members": [
-                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.168.1.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"wire_bytes_saved_pct":0.0},
-                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":1,"max_concurrency":1,"ewma_tok_s":31.8,"wire_bytes_saved_pct":9.9},
-                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"wire_bytes_saved_pct":2.1},
-                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.168.1.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"wire_bytes_saved_pct":14.2}
+                            {"id":"lead","role":"lead","backend":"local","transport":"local","base_url":"http://192.0.2.200:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":25.3,"wire_bytes_saved_pct":0.0},
+                            {"id":"beast-108","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.108:8091","model":"qwen3.6-35b-a3b","enabled":true,"healthy":true,"in_flight":1,"max_concurrency":1,"ewma_tok_s":31.8,"wire_bytes_saved_pct":9.9},
+                            {"id":"a7-177","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.177:8085","model":"gpt-oss-20b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":22.7,"wire_bytes_saved_pct":2.1},
+                            {"id":"worker-101","role":"worker","backend":"strixs","transport":"strixs (X25519+ML-KEM-768+ChaCha20-Poly1305)","base_url":"strixs://192.0.2.101:8085","model":"qwen4-35b-a3b","enabled":true,"healthy":true,"in_flight":0,"max_concurrency":1,"ewma_tok_s":15.1,"wire_bytes_saved_pct":14.2}
                           ]
                         }
                         """,
@@ -1012,8 +1012,8 @@ public class GlacierStudioUiComponentTests : IDisposable
         Assert.Empty(cut.FindAll("div.gs-runtime-cli-preview"));
 
         // Edit Strix Team settings
-        cut.Find("[data-testid='strix-endpoint-input']").Change("http://192.168.1.200:8085");
-        Assert.Equal("http://192.168.1.200:8085", state.StrixTeamEndpoint);
+        cut.Find("[data-testid='strix-endpoint-input']").Change("http://192.0.2.200:8085");
+        Assert.Equal("http://192.0.2.200:8085", state.StrixTeamEndpoint);
 
         cut.Find("[data-testid='strix-neuralese-select']").Change("auto");
         Assert.Equal("auto", state.StrixNeuraleseMode);

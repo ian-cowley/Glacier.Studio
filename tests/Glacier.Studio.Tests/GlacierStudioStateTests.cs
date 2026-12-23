@@ -525,7 +525,7 @@ public class GlacierStudioStateTests
             {
                 Id = "gpu-node-1",
                 Name = "Workstation GPU",
-                EndpointUrl = "http://192.168.1.50:8080/v1",
+                EndpointUrl = "http://192.0.2.50:8080/v1",
                 DefaultModel = "qwen2.5-coder-14b",
                 CoderModel = "qwen2.5-coder-14b",
                 Role = "Cluster"
@@ -534,7 +534,7 @@ public class GlacierStudioStateTests
             state.SetProvider(ModelServerProvider.LocalGlacierInference);
             state.SetActiveRemoteNode("gpu-node-1");
             Assert.Equal(ModelServerProvider.ClusterBeastCoder, state.Provider);
-            Assert.Equal("http://192.168.1.50:8080/v1", state.EndpointUrl);
+            Assert.Equal("http://192.0.2.50:8080/v1", state.EndpointUrl);
             Assert.Equal("qwen2.5-coder-14b", state.SelectedModel);
             Assert.Contains("Remote Cluster", state.ActiveSession.ModelSnapshot, StringComparison.Ordinal);
 
@@ -658,7 +658,7 @@ public class GlacierStudioStateTests
             Assert.Equal(0, state.StrixHedgeMs);
             Assert.True(state.AllowAutonomousTeamDispatch);
 
-            state.StrixTeamEndpoint = "http://192.168.1.210:8085";
+            state.StrixTeamEndpoint = "http://192.0.2.210:8085";
             state.StrixNeuraleseMode = "auto";
             state.StrixSynthesizer = "lead";
             state.StrixHedgeMs = 99999; // clamped to 30000
@@ -669,7 +669,7 @@ public class GlacierStudioStateTests
 
             var reloaded = new GlacierStudioState(tempRoot);
             Assert.False(reloaded.StrixTeamEnabled);
-            Assert.Equal("http://192.168.1.210:8085", reloaded.StrixTeamEndpoint);
+            Assert.Equal("http://192.0.2.210:8085", reloaded.StrixTeamEndpoint);
             Assert.Equal("auto", reloaded.StrixNeuraleseMode);
             Assert.Equal("lead", reloaded.StrixSynthesizer);
             Assert.Equal(30000, reloaded.StrixHedgeMs);
