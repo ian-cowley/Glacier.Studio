@@ -545,7 +545,7 @@ public sealed class StudioAdversarialHardeningTests : IDisposable
                 {
                     Id = "node-01",
                     Name = "Strix Beast",
-                    EndpointUrl = "http://192.168.1.200:8080/v1",
+                    EndpointUrl = "http://192.0.2.200:8080/v1",
                     DefaultModel = "qwen3-coder",
                     ArchitectModel = "deepseek-r1",
                     CoderModel = "qwen3-coder",
@@ -556,7 +556,7 @@ public sealed class StudioAdversarialHardeningTests : IDisposable
             StrixTeam = new StrixTeamConfig
             {
                 StrixTeamEnabled = true,
-                StrixTeamEndpoint = "http://192.168.1.200:8085",
+                StrixTeamEndpoint = "http://192.0.2.200:8085",
                 StrixNeuraleseMode = "shorthand",
                 StrixSynthesizer = "fastest",
                 StrixHedgeMs = 250,
