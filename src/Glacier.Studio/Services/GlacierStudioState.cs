@@ -454,14 +454,14 @@ public class GlacierStudioState : IDisposable
         }
     }
 
-    // Active tab on right auxiliary pane: "agents", "doc", "console", "graph", "telemetry"
+    // Active tab on right auxiliary pane: "agents", "doc", "console", "media", "graph", "telemetry"
     public string ActiveRightTab
     {
         get => _activeRightTab;
         set
         {
             string normalized = string.IsNullOrWhiteSpace(value) ? "agents" : value.Trim().ToLowerInvariant();
-            if (normalized is not ("agents" or "doc" or "console" or "graph" or "telemetry"))
+            if (normalized is not ("agents" or "doc" or "console" or "media" or "graph" or "telemetry"))
                 normalized = "agents";
             if (_activeRightTab == normalized) return;
             _activeRightTab = normalized;
@@ -475,12 +475,12 @@ public class GlacierStudioState : IDisposable
         if (!string.IsNullOrWhiteSpace(tab))
         {
             string normalized = tab.Trim().ToLowerInvariant();
-            if (normalized is "agents" or "doc" or "console" or "graph" or "telemetry" && _activeRightTab != normalized)
+            if (normalized is "agents" or "doc" or "console" or "media" or "graph" or "telemetry" && _activeRightTab != normalized)
             {
                 _activeRightTab = normalized;
                 changed = true;
             }
-            if (normalized is "graph" or "telemetry" && !_showAdvancedDrawerTabs)
+            if (normalized is "media" or "graph" or "telemetry" && !_showAdvancedDrawerTabs)
             {
                 _showAdvancedDrawerTabs = true;
                 changed = true;

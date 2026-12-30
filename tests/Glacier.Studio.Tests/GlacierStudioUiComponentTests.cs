@@ -195,6 +195,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         ctx.Services.AddSingleton(docPreview);
         ctx.Services.AddSingleton(graph);
         ctx.Services.AddSingleton(launcher);
+        ctx.Services.AddSingleton(new StudioMediaClient(httpClient, state));
         ctx.Services.AddSingleton(engine);
 
         return (ctx, state, launcher);
@@ -299,10 +300,11 @@ public class GlacierStudioUiComponentTests : IDisposable
         Assert.Equal("console", state.ActiveRightTab);
         Assert.Contains("git status", cut.Markup);
 
-        // Overflow '...' reveals Graph and System tabs
+        // Overflow '...' reveals Media, Graph, and System tabs
         cut.Find("[data-testid='drawer-overflow-btn']").Click();
         Assert.True(state.ShowAdvancedDrawerTabs);
-        Assert.Equal(5, cut.FindAll("button.gs-aux-tab").Count);
+        Assert.Equal(6, cut.FindAll("button.gs-aux-tab").Count);
+        Assert.NotNull(cut.Find("button.gs-aux-tab[data-tab='media']"));
 
         cut.Find("button.gs-aux-tab[data-tab='graph']").Click();
         Assert.Equal("graph", state.ActiveRightTab);

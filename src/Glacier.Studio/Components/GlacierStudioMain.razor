@@ -11,6 +11,7 @@
 @inject GlacierDocTreePreviewService DocPreviewService
 @inject GlacierWorkspaceGraphService GraphService
 @inject GlacierRuntimeLauncherService RuntimeLauncher
+@inject IServiceProvider Services
 @inject IJSRuntime JS
 @implements IDisposable
 
@@ -23,6 +24,7 @@
                    IsCollapsed="@_isSidebarCollapsed"
                    OnToggleCollapse="() => _isSidebarCollapsed = !_isSidebarCollapsed"
                    OnOpenSettings="OpenSettingsModal"
+                   OnOpenRightTab="OpenRightDrawerTab"
                    OnWorkspaceSwitched="SyncWorkspaceServicesToActiveRoot" />
 
     <ChatPanel @ref="_chatPanel"
@@ -41,7 +43,8 @@
                OnCancelExecution="CancelExecution"
                OnRegenerateTurn="RegenerateTurnAsync"
                OnEditAndReplay="EditAndReplayAsync"
-               OnForkTurn="ForkTurn" />
+               OnForkTurn="ForkTurn"
+               OnGenUiAction="HandleGenUiActionAsync" />
 
     @if (StudioState.IsRightPanelOpen)
     {
@@ -52,7 +55,8 @@
                               OnRefreshHardware="RefreshHardwareTelemetryAsync"
                               OnOpenSettings="OpenSettingsModal"
                               OnClose="() => StudioState.CloseRightPanel()"
-                              OnCancelExecution="CancelExecution" />
+                              OnCancelExecution="CancelExecution"
+                              OnSendTextToChat="InsertComposerText" />
     }
 
     <SettingsModal StateTick="@_stateTick"
@@ -427,6 +431,59 @@
     private void InsertComposerText(string text)
     {
         _chatPanel?.SetComposerInput(text);
+    }
+
+    private Task HandleGenUiActionAsync(GenUiActionEvent actionEvent)
+    {
+        if (actionEvent == null) return Task.CompletedTask;
+
+        if (string.Equals(actionEvent.Target, "studio", StringComparison.OrdinalIgnoreCase))
+        {
+            var mediaClient = Services.GetService(typeof(StudioMediaClient)) as StudioMediaClient;
+            if (mediaClient != null)
+            {
+                string? b64 = actionEvent.Values.TryGetValue("data_b64", out var rawB64) ? rawB64 : null;
+                string? mime = actionEvent.Values.TryGetValue("mime_type", out var rawMime) ? rawMime : null;
+                int? steps = actionEvent.Values.TryGetValue("steps", out var sStr) && int.TryParse(sStr, out int sVal) ? sVal : null;
+                float? strength = actionEvent.Values.TryGetValue("strength", out var stStr) && float.TryParse(stStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float stVal) ? stVal : null;
+                float? duration = actionEvent.Values.TryGetValue("duration_sec", out var dStr) && float.TryParse(dStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float dVal) ? dVal : null;
+                int? fps = actionEvent.Values.TryGetValue("fps", out var fStr) && int.TryParse(fStr, out int fVal) ? fVal : null;
+                bool? upscale = actionEvent.Values.TryGetValue("upscale", out var uStr) && bool.TryParse(uStr, out bool uVal) ? uVal : null;
+                string? voice = actionEvent.Values.TryGetValue("voice", out var vStr) ? vStr : null;
+
+                if (string.Equals(actionEvent.ActionId, "animate-i2v", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(b64))
+                {
+                    mediaClient.QueueAnimateInLtx2(b64, actionEvent.FormattedPrompt, "Chained from chat");
+                }
+                else
+                {
+                    mediaClient.QueueChainToStudio(new StudioMediaChainPayload
+                    {
+                        TargetMode = string.IsNullOrWhiteSpace(actionEvent.StudioMode) ? "video" : actionEvent.StudioMode,
+                        Base64Data = b64,
+                        MimeType = mime,
+                        PromptHint = actionEvent.FormattedPrompt,
+                        Steps = steps,
+                        Strength = strength,
+                        DurationSec = duration,
+                        Fps = fps,
+                        Upscale = upscale,
+                        Voice = voice
+                    });
+                }
+            }
+            else
+            {
+                OpenRightDrawerTab("media");
+            }
+            return Task.CompletedTask;
+        }
+
+        string textToInsert = !string.IsNullOrWhiteSpace(actionEvent.FormattedPrompt)
+            ? actionEvent.FormattedPrompt
+            : actionEvent.JsonPayload;
+        InsertComposerText(textToInsert);
+        return Task.CompletedTask;
     }
 
     private void OpenSettingsModal(string tab)
