@@ -118,7 +118,11 @@
     private bool _isSidebarCollapsed;
     private bool _isCommandPaletteOpen;
     private long _stateTick;
+    private int _stateChangePending;
+    private Task _startupTasks = Task.CompletedTask;
     private volatile bool _disposed;
+
+    internal Task WaitForStartupTasksAsync() => _startupTasks;
 
     private IReadOnlyList<DeviceInfo> _cachedDevices = Array.Empty<DeviceInfo>();
     private DeviceInfo? _cachedOptimalDevice;
@@ -152,11 +156,25 @@
         {
             if (!_disposed && (StudioState.IsExecutingTurn || StudioState.IsTeamDispatchActive))
             {
-                InvokeAsync(StateHasChanged);
+                try
+                {
+                    _ = InvokeAsync(() =>
+                    {
+                        if (!_disposed)
+                        {
+                            StateHasChanged();
+                        }
+                    });
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         };
         _liveTurnTimer.Start();
 
+        CancellationToken ct = _disposeCts.Token;
+        var startupTasks = new List<Task>(3);
         _cachedTotalRamGb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
         if (s_initialDevicesCache != null)
         {
@@ -165,13 +183,31 @@
         }
         else
         {
-            _ = RefreshHardwareTelemetryAsync();
+            startupTasks.Add(RefreshHardwareTelemetryCoreAsync(ct));
         }
-        _ = GraphService.InitializeEmbeddingsAsync();
+        startupTasks.Add(InitializeGraphEmbeddingsBackgroundAsync(ct));
 
         if (StudioState.StrixTeamEnabled)
         {
-            _ = RefreshStrixTeamBackgroundAsync(_disposeCts.Token);
+            startupTasks.Add(RefreshStrixTeamBackgroundAsync(ct));
+        }
+        _startupTasks = startupTasks.Count == 0 ? Task.CompletedTask : Task.WhenAll(startupTasks);
+    }
+
+    private async Task InitializeGraphEmbeddingsBackgroundAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (_disposed || ct.IsCancellationRequested) return;
+            await GraphService.InitializeEmbeddingsAsync(cancellationToken: ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Component disposed before background initialization finished
+        }
+        catch
+        {
+            // Silent non-blocking background initialization on startup
         }
     }
 
@@ -286,41 +322,95 @@
         return "⏱ 0.0s";
     }
 
-    private async Task RefreshHardwareTelemetryAsync()
+    private Task RefreshHardwareTelemetryAsync()
+    {
+        if (_disposed) return Task.CompletedTask;
+        CancellationToken ct;
+        try
+        {
+            ct = _disposeCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return Task.CompletedTask;
+        }
+
+        return RefreshHardwareTelemetryCoreAsync(ct);
+    }
+
+    private async Task RefreshHardwareTelemetryCoreAsync(CancellationToken ct)
     {
         try
         {
-            var devices = await Task.Run(() => DeviceManager.GetDevices());
-            var optimal = await Task.Run(() => DeviceManager.GetOptimalDevice());
+            if (_disposed || ct.IsCancellationRequested) return;
+            var devices = await Task.Run(() => DeviceManager.GetDevices(), ct);
+            if (_disposed || ct.IsCancellationRequested) return;
+            var optimal = await Task.Run(() => DeviceManager.GetOptimalDevice(), ct);
             s_initialDevicesCache = devices;
             s_initialOptimalDeviceCache = optimal;
-            if (_disposed) return;
+            if (_disposed || ct.IsCancellationRequested) return;
 
             _cachedDevices = devices;
             _cachedOptimalDevice = optimal;
             _cachedTotalRamGb = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0);
             if ((StudioState.IsRightPanelOpen && StudioState.ActiveRightTab == "telemetry") || StudioState.IsSettingsModalOpen)
             {
-                await InvokeAsync(StateHasChanged);
+                try
+                {
+                    await InvokeAsync(() =>
+                    {
+                        if (!_disposed)
+                        {
+                            StateHasChanged();
+                        }
+                    });
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Component disposed before hardware probe finished
         }
         catch (Exception ex)
         {
-            ConsoleService.AddLog("SYSTEM", $"Hardware telemetry query warning: {ex.Message}", isError: true);
+            if (!_disposed && !ct.IsCancellationRequested)
+            {
+                ConsoleService.AddLog("SYSTEM", $"Hardware telemetry query warning: {ex.Message}", isError: true);
+            }
         }
     }
 
     private void HandleStateChanged()
     {
         if (_disposed) return;
-        bool nowHud = StudioState.IsCompactHudMode;
-        if (nowHud && !_lastCompactHud)
+        if (Interlocked.Exchange(ref _stateChangePending, 1) != 0)
         {
-            _isSidebarCollapsed = true;
+            return;
         }
-        _lastCompactHud = nowHud;
-        Interlocked.Increment(ref _stateTick);
-        InvokeAsync(StateHasChanged);
+
+        try
+        {
+            _ = InvokeAsync(() =>
+            {
+                Interlocked.Exchange(ref _stateChangePending, 0);
+                if (_disposed) return;
+                bool nowHud = StudioState.IsCompactHudMode;
+                if (nowHud && !_lastCompactHud)
+                {
+                    _isSidebarCollapsed = true;
+                }
+                _lastCompactHud = nowHud;
+                Interlocked.Increment(ref _stateTick);
+                StateHasChanged();
+            });
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _stateChangePending, 0);
+        }
     }
 
     private void ToggleCompactHud()

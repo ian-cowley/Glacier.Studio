@@ -15,7 +15,8 @@
                     {
                         var cmd = _filteredSlashCommands[i];
                         int index = i;
-                        <div class="gs-slash-item @(index == _selectedSlashIndex ? "selected" : "")"
+                        <div @key="cmd.Command"
+                             class="gs-slash-item @(index == _selectedSlashIndex ? "selected" : "")"
                              role="option"
                              aria-selected="@(index == _selectedSlashIndex)"
                              @onclick="() => SelectSlashCommand(cmd)"
@@ -46,7 +47,8 @@
                         int index = i;
                         bool isTouched = StudioState.TouchedFiles.Any(t =>
                             string.Equals(t.TrimStart('/'), relPath, StringComparison.OrdinalIgnoreCase));
-                        <div class="gs-slash-item @(index == _selectedMentionIndex ? "selected" : "")"
+                        <div @key="relPath"
+                             class="gs-slash-item @(index == _selectedMentionIndex ? "selected" : "")"
                              data-testid="mention-item"
                              role="option"
                              aria-selected="@(index == _selectedMentionIndex)"
@@ -83,7 +85,8 @@
                         @foreach (var p in QuickProviders)
                         {
                             bool isCurrent = StudioState.Provider == p.Provider;
-                            <button type="button"
+                            <button @key="p.Provider"
+                                    type="button"
                                     class="gs-target-option @(isCurrent ? "active" : "")"
                                     data-testid="target-provider-@p.Provider"
                                     @onclick="() => SelectQuickProvider(p.Provider)">
@@ -99,7 +102,8 @@
                             {
                                 bool isCurrentNode = StudioState.Provider == ModelServerProvider.ClusterBeastCoder &&
                                     string.Equals(StudioState.ActiveRemoteNodeId, node.Id, StringComparison.OrdinalIgnoreCase);
-                                <button type="button"
+                                <button @key="node.Id"
+                                        type="button"
                                         class="gs-target-option @(isCurrentNode ? "active" : "")"
                                         data-testid="target-node-@node.Id"
                                         @onclick="() => SelectRemoteNode(node.Id)">
