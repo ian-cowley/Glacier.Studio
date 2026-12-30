@@ -282,6 +282,12 @@ public class ConsoleLogEntry
     public string HtmlMessage => GlacierAnsiParser.ToHtml(Message);
 }
 
+public sealed record StudioRequestExtensionOptions(
+    string? ResponseFormatJson = null,
+    bool StrictTools = false,
+    string? AdapterId = null,
+    string? RepoCommitSha = null);
+
 public class DocumentPreviewModel
 {
     public string Title { get; set; } = "Document";
@@ -294,6 +300,10 @@ public class DocumentPreviewModel
     public int EstimatedTokens { get; set; }
     public bool IsTruncated { get; set; }
     public bool IsBinary { get; set; }
+    public bool RequiresImageInput { get; set; }
+    public List<int> PagesRequiringImageInput { get; set; } = new();
+    public double? PdfTokenReductionPercent { get; set; }
+    public string? PdfTriageSummary { get; set; }
     public DateTime LastModified { get; set; } = DateTime.Now;
 }
 

@@ -396,6 +396,10 @@ public class GlacierStudioState : IDisposable
     public bool SuppressDefaultSystemPrompt { get; set; }
     public string? ReasoningEffort { get; set; }
     public bool? EnableThinkingOverride { get; set; }
+    public string? ResponseFormatJson { get; set; }
+    public bool StrictTools { get; set; }
+    public string? AdapterId { get; set; }
+    public string? RepoCommitSha { get; set; }
     public bool BypassIntentRouter { get; set; }
     public bool PersistSessions { get; set; } = true;
     public bool StreamResponses { get; set; } = true;

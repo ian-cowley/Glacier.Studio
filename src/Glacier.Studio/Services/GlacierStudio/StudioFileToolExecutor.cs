@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Agent.Tools;
+using Glacier.Pdf.Markdown;
 
 namespace Glacier.Studio.Services;
 
@@ -146,6 +147,10 @@ public sealed class StudioFileToolExecutor
             if (!pdfOk)
             {
                 return (false, pdfText);
+            }
+            if (_state.EnableDocPreview)
+            {
+                await _docPreviewService.LoadFileAsync(fullPath, ct).ConfigureAwait(false);
             }
             string relPdf = _graphService.NormalizeRelativePath(fullPath);
             _state.RecordTouchedFile(relPdf);
@@ -731,6 +736,43 @@ public sealed class StudioFileToolExecutor
 
     internal static async Task<(bool Ok, string Output)> ExtractPdfTextBoundedAsync(string fullPath, CancellationToken ct)
     {
+        // Primary zero-Python Pillar 23 path: Glacier.Pdf DocumentMarkdownConverter with RequiresImageInput triage
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            DocumentMarkdownResult pdfResult = await Task.Run(
+                () => GlacierDocTreePreviewService.ConvertPdfWithTriage(fullPath),
+                ct).ConfigureAwait(false);
+
+            bool hasImagePages = pdfResult.PagesRequiringImageInput is { Count: > 0 };
+            string markdown = pdfResult.Markdown?.Trim() ?? "";
+            if (!string.IsNullOrWhiteSpace(markdown) || hasImagePages)
+            {
+                var sb = new StringBuilder(markdown.Length + 256);
+                if (hasImagePages)
+                {
+                    sb.AppendLine($"[PDF Triage: RequiresImageInput=true; image_input_pages=[{string.Join(", ", pdfResult.PagesRequiringImageInput)}]; est_token_reduction={pdfResult.EstimatedTokenSavingsPercent:F1}%]");
+                }
+                else
+                {
+                    sb.AppendLine($"[PDF Triage: RequiresImageInput=false; pages={pdfResult.PageCount}; est_token_reduction={pdfResult.EstimatedTokenSavingsPercent:F1}%]");
+                }
+                if (!string.IsNullOrWhiteSpace(markdown))
+                {
+                    sb.Append(markdown);
+                }
+                return (true, sb.ToString().Trim());
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall through to external helpers only if Glacier.Pdf cannot decode the PDF
+        }
+
         static async Task<(int ExitCode, string StdOut, string StdErr)> RunHelperAsync(string exe, string[] args, CancellationToken token)
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);

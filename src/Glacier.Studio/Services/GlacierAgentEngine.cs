@@ -14,6 +14,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Agent;
 using Glacier.Agent.Llm;
 using Glacier.Agent.Tools;
 using Glacier.Studio.Components.Shared;
@@ -23,6 +24,8 @@ namespace Glacier.Studio.Services;
 
 public class GlacierAgentEngine : IDisposable
 {
+    internal static readonly ActivitySource StudioActivitySource = new("Glacier.Studio");
+
     private readonly HttpClient _httpClient;
     private readonly GlacierStudioState _state;
     private readonly GlacierConsoleService _consoleService;
@@ -30,6 +33,7 @@ public class GlacierAgentEngine : IDisposable
     private readonly GlacierMcpManager _mcpManager;
     private readonly GlacierWorkspaceGraphService _graphService;
     private readonly StudioFileToolExecutor _fileToolExecutor;
+    private readonly OtlpHttpTraceExporter? _otlpExporter;
     private GlacierRuntimeLauncherService? _launcherService;
     private readonly SemaphoreSlim _turnLock = new(1, 1);
     private readonly object _ctsLock = new();
@@ -44,6 +48,7 @@ public class GlacierAgentEngine : IDisposable
             : GlacierWorkspaceResolver.ResolveWorkspaceRoot();
 
     public GlacierWorkspaceGraphService GraphService => _graphService;
+    public OtlpHttpTraceExporter? OtlpExporter => _otlpExporter;
     public GlacierRuntimeLauncherService? LauncherService
     {
         get => _launcherService;
@@ -72,6 +77,14 @@ public class GlacierAgentEngine : IDisposable
         _graphService = graphService ?? new GlacierWorkspaceGraphService(ActiveWorkspaceRoot);
         _launcherService = launcherService;
         _fileToolExecutor = fileToolExecutor ?? new StudioFileToolExecutor(_state, _consoleService, _docPreviewService, _graphService);
+        _otlpExporter = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"))
+            ? OtlpHttpTraceExporter.CreateFromEnvironment(
+                new OtlpTraceExporterOptions
+                {
+                    ServiceName = "glacier-studio",
+                    ActivitySources = ["Glacier.Studio", "Glacier.Agent"]
+                })
+            : null;
         if (enableRoutineRunner && _state.EnableRoutines)
         {
             StartRoutineRunnerLoop();
@@ -91,6 +104,7 @@ public class GlacierAgentEngine : IDisposable
             _currentCts?.Dispose();
             _currentCts = null;
         }
+        _otlpExporter?.Dispose();
         _turnLock.Dispose();
     }
 
@@ -1137,6 +1151,7 @@ public class GlacierAgentEngine : IDisposable
         bool isScheduled = false,
         StudioSkillDescriptor? explicitSkill = null)
     {
+        using Activity? turnActivity = StartStudioActivity("studio.agent.turn", session.Id, _state.SelectedModel);
         _state.ActiveTurnStartUtc = DateTime.UtcNow;
         _state.ActiveTurnSessionId = session.Id;
         _state.LastStreamChunkUtc = null;
@@ -2284,6 +2299,20 @@ public class GlacierAgentEngine : IDisposable
         }
         finally
         {
+            // Stop and enqueue the root turn span before flushing OTLP so the full trace ships promptly.
+            turnActivity?.Dispose();
+            if (_otlpExporter is not null && !_disposed && _otlpExporter.QueuedSpanCount > 0)
+            {
+                try
+                {
+                    await _otlpExporter.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort telemetry flush must never disrupt agent turns.
+                }
+            }
+
             _state.IsCancelling = false;
             _state.ActiveTurnSessionId = null;
             _state.ActiveTurnStartUtc = null;
@@ -4632,22 +4661,43 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             maxTokensOverride);
     }
 
-    private async Task<LlmStreamResult> StreamModelEndpointCoreAsync(
-        string endpointUrl,
-        string modelName,
-        string? apiKey,
+    internal static Activity? StartStudioActivity(
+        string spanName,
+        string? sessionId = null,
+        string? model = null,
+        string? adapterId = null,
+        bool strictTools = false)
+    {
+        if (!StudioActivitySource.HasListeners())
+        {
+            return null;
+        }
+
+        Activity? activity = StudioActivitySource.StartActivity(spanName, ActivityKind.Internal);
+        if (activity is { IsAllDataRequested: true })
+        {
+            if (!string.IsNullOrWhiteSpace(sessionId))
+                activity.SetTag("session.id", sessionId);
+            if (!string.IsNullOrWhiteSpace(model))
+                activity.SetTag("gen_ai.request.model", model);
+            if (!string.IsNullOrWhiteSpace(adapterId))
+                activity.SetTag("glacier.adapter_id", adapterId.Trim());
+            if (strictTools)
+                activity.SetTag("glacier.strict_tools", true);
+        }
+        return activity;
+    }
+
+    internal JsonObject BuildChatCompletionPayload(
+        string? modelName,
         List<JsonObject> messages,
         JsonArray tools,
-        Action<string>? onContentDelta,
-        Action<string>? onReasoningDelta,
-        CancellationToken ct,
         float? temperatureOverride = null,
         bool? enableThinkingOverride = null,
         string? reasoningEffortOverride = null,
-        int? maxTokensOverride = null)
+        int? maxTokensOverride = null,
+        StudioRequestExtensionOptions? extensionOverrides = null)
     {
-        string url = NormalizeChatCompletionsUrl(endpointUrl ?? _state.EndpointUrl);
-
         var payload = new JsonObject
         {
             ["model"] = modelName ?? _state.SelectedModel,
@@ -4670,9 +4720,15 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             };
         }
 
+        bool strictTools = extensionOverrides?.StrictTools ?? _state.StrictTools;
         if (_state.IsAgentMode && tools.Count > 0)
         {
-            payload["tools"] = (JsonArray)tools.DeepClone();
+            var clonedTools = (JsonArray)tools.DeepClone();
+            if (strictTools)
+            {
+                ApplyStrictToolSchemas(clonedTools);
+            }
+            payload["tools"] = clonedTools;
             payload["tool_choice"] = "auto";
         }
 
@@ -4693,10 +4749,178 @@ $@"## 🚀 Heterogeneous Agent Team Synthesis
             payload["reasoning_effort"] = effectiveReasoningEffort.Trim();
         }
 
-        string payloadJson = payload.ToJsonString();
+        // Pillar 25: Forward optional strict response_format JSON schema / json_object constraint
+        string? effectiveResponseFormat = extensionOverrides?.ResponseFormatJson ?? _state.ResponseFormatJson;
+        if (!string.IsNullOrWhiteSpace(effectiveResponseFormat))
+        {
+            try
+            {
+                JsonNode? rfNode = JsonNode.Parse(effectiveResponseFormat.Trim());
+                if (rfNode != null)
+                {
+                    payload["response_format"] = rfNode;
+                }
+            }
+            catch (JsonException ex)
+            {
+                Trace.TraceWarning($"[GlacierAgentEngine] Ignoring invalid ResponseFormatJson: {ex.Message}");
+            }
+        }
+
+        // Pillar 26: Forward optional LoRA adapter_id and trimmed repo_commit_sha for Glacier.Serve / OpenAI endpoints
+        string? effectiveAdapterId = extensionOverrides?.AdapterId ?? _state.AdapterId;
+        if (!string.IsNullOrWhiteSpace(effectiveAdapterId))
+        {
+            payload["adapter_id"] = effectiveAdapterId.Trim();
+        }
+
+        string? effectiveCommitSha = extensionOverrides?.RepoCommitSha ?? _state.RepoCommitSha;
+        if (!string.IsNullOrWhiteSpace(effectiveCommitSha))
+        {
+            payload["repo_commit_sha"] = effectiveCommitSha.Trim();
+        }
+
+        return payload;
+    }
+
+    /// <summary>
+    /// Builds an Anthropic <c>/v1/messages</c>-compatible request payload carrying Pillar 25 strict tools /
+    /// <c>response_format</c> and Pillar 26 <c>adapter_id</c> / <c>repo_commit_sha</c> fields.
+    /// </summary>
+    internal JsonObject BuildAnthropicMessagesPayload(
+        string? modelName,
+        List<JsonObject> messages,
+        JsonArray tools,
+        int? maxTokensOverride = null,
+        StudioRequestExtensionOptions? extensionOverrides = null)
+    {
+        var payload = new JsonObject
+        {
+            ["model"] = modelName ?? _state.SelectedModel,
+            ["max_tokens"] = maxTokensOverride ?? _state.MaxTokens,
+            ["stream"] = _state.StreamResponses,
+            ["messages"] = new JsonArray(messages.Select(m => (JsonObject)m.DeepClone()).ToArray())
+        };
+
+        bool strictTools = extensionOverrides?.StrictTools ?? _state.StrictTools;
+        if (_state.IsAgentMode && tools.Count > 0)
+        {
+            var anthropicTools = new JsonArray();
+            foreach (JsonNode? node in tools)
+            {
+                if (node is not JsonObject obj) continue;
+                JsonObject? fn = obj["function"] as JsonObject;
+                string? name = fn?["name"]?.GetValue<string>() ?? obj["name"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                JsonObject schema = fn?["parameters"] is JsonObject pObj
+                    ? (JsonObject)pObj.DeepClone()
+                    : new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() };
+                if (strictTools)
+                {
+                    schema["additionalProperties"] = false;
+                }
+
+                var toolDef = new JsonObject
+                {
+                    ["name"] = name,
+                    ["description"] = fn?["description"]?.GetValue<string>() ?? "",
+                    ["input_schema"] = schema
+                };
+                if (strictTools)
+                {
+                    toolDef["strict"] = true;
+                }
+                anthropicTools.Add(toolDef);
+            }
+            if (anthropicTools.Count > 0)
+            {
+                payload["tools"] = anthropicTools;
+            }
+        }
+
+        string? effectiveResponseFormat = extensionOverrides?.ResponseFormatJson ?? _state.ResponseFormatJson;
+        if (!string.IsNullOrWhiteSpace(effectiveResponseFormat))
+        {
+            try
+            {
+                JsonNode? rfNode = JsonNode.Parse(effectiveResponseFormat.Trim());
+                if (rfNode != null)
+                {
+                    payload["response_format"] = rfNode;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        string? effectiveAdapterId = extensionOverrides?.AdapterId ?? _state.AdapterId;
+        if (!string.IsNullOrWhiteSpace(effectiveAdapterId))
+        {
+            payload["adapter_id"] = effectiveAdapterId.Trim();
+        }
+
+        string? effectiveCommitSha = extensionOverrides?.RepoCommitSha ?? _state.RepoCommitSha;
+        if (!string.IsNullOrWhiteSpace(effectiveCommitSha))
+        {
+            payload["repo_commit_sha"] = effectiveCommitSha.Trim();
+        }
+
+        return payload;
+    }
+
+    private static void ApplyStrictToolSchemas(JsonArray tools)
+    {
+        foreach (JsonNode? item in tools)
+        {
+            if (item is JsonObject toolObj && toolObj["function"] is JsonObject fnObj)
+            {
+                fnObj["strict"] = true;
+                if (fnObj["parameters"] is JsonObject paramObj)
+                {
+                    paramObj["additionalProperties"] = false;
+                }
+            }
+        }
+    }
+
+    private async Task<LlmStreamResult> StreamModelEndpointCoreAsync(
+        string endpointUrl,
+        string modelName,
+        string? apiKey,
+        List<JsonObject> messages,
+        JsonArray tools,
+        Action<string>? onContentDelta,
+        Action<string>? onReasoningDelta,
+        CancellationToken ct,
+        float? temperatureOverride = null,
+        bool? enableThinkingOverride = null,
+        string? reasoningEffortOverride = null,
+        int? maxTokensOverride = null)
+    {
+        string url = NormalizeChatCompletionsUrl(endpointUrl ?? _state.EndpointUrl);
         string stickySessionId = !string.IsNullOrWhiteSpace(_state.ActiveTurnSessionId)
             ? _state.ActiveTurnSessionId
             : _state.ActiveSession.Id;
+
+        using Activity? llmActivity = StartStudioActivity(
+            "studio.llm.request",
+            stickySessionId,
+            modelName ?? _state.SelectedModel,
+            _state.AdapterId,
+            _state.StrictTools);
+
+        JsonObject payload = BuildChatCompletionPayload(
+            modelName,
+            messages,
+            tools,
+            temperatureOverride,
+            enableThinkingOverride,
+            reasoningEffortOverride,
+            maxTokensOverride);
+
+        string payloadJson = payload.ToJsonString();
         string? effectiveKey = ResolveOriginBoundApiKey(url, apiKey);
 
         if (!string.IsNullOrEmpty(apiKey) &&
