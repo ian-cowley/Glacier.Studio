@@ -186,7 +186,8 @@
                                  OnCopyText="HandleCopyAsync"
                                  OnRegenerateTurn="OnRegenerateTurn"
                                  OnEditAndReplay="OnEditAndReplay"
-                                 OnForkTurn="HandleForkTurnAsync" />
+                                 OnForkTurn="HandleForkTurnAsync"
+                                 OnGenUiAction="OnGenUiAction" />
             }
         </div>
     </div>
@@ -219,6 +220,7 @@
     [Parameter] public EventCallback OnRegenerateTurn { get; set; }
     [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
     [Parameter] public EventCallback<string> OnForkTurn { get; set; }
+    [Parameter] public EventCallback<GenUiActionEvent> OnGenUiAction { get; set; }
 
     private ChatComposer? _composer;
     private string? _copiedMessageId;

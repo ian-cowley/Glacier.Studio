@@ -155,6 +155,10 @@ else
                 {
                     @RenderToolCard(block.StandaloneTool)
                 }
+                else if (block.Kind == RenderBlockKind.GenUi && !string.IsNullOrEmpty(block.Text))
+                {
+                    <GenUiSurface RawJson="@block.Text" OnAction="OnGenUiAction" />
+                }
                 else if (block.Kind == RenderBlockKind.Content && !string.IsNullOrEmpty(block.Text))
                 {
                     <div class="gs-message-bubble">
@@ -229,6 +233,7 @@ else
     [Parameter] public EventCallback OnRegenerateTurn { get; set; }
     [Parameter] public EventCallback<(string MessageId, string NewContent)> OnEditAndReplay { get; set; }
     [Parameter] public EventCallback<string> OnForkTurn { get; set; }
+    [Parameter] public EventCallback<GenUiActionEvent> OnGenUiAction { get; set; }
 
     private readonly HashSet<string> _toggledThinkingIds = new();
     private readonly Dictionary<string, bool> _toolExpandedOverrides = new();
@@ -238,7 +243,7 @@ else
 
     private enum StepItemKind { Plan, Tool }
     private readonly record struct CollapsibleStepItem(StepItemKind Kind, ChatMessage Message, AgentToolCallRecord? Tool);
-    private enum RenderBlockKind { StepGroup, Thought, StandaloneTool, Content }
+    private enum RenderBlockKind { StepGroup, Thought, StandaloneTool, Content, GenUi }
     private sealed record TurnRenderBlock(
         RenderBlockKind Kind,
         string Key,
@@ -306,10 +311,25 @@ else
             if (!string.IsNullOrEmpty(cleanContent))
             {
                 FlushGroup();
-                blocks.Add(new TurnRenderBlock(
-                    RenderBlockKind.Content,
-                    $"{msg.Id}:content",
-                    Text: cleanContent));
+                var segments = GenUiSpecParser.SplitContent(cleanContent);
+                for (int sIdx = 0; sIdx < segments.Count; sIdx++)
+                {
+                    var seg = segments[sIdx];
+                    if (seg.Kind == GenUiSegmentKind.GenUiBlock)
+                    {
+                        blocks.Add(new TurnRenderBlock(
+                            RenderBlockKind.GenUi,
+                            $"{msg.Id}:genui:{sIdx}",
+                            Text: seg.Content));
+                    }
+                    else if (!string.IsNullOrWhiteSpace(seg.Content))
+                    {
+                        blocks.Add(new TurnRenderBlock(
+                            RenderBlockKind.Content,
+                            $"{msg.Id}:content:{sIdx}",
+                            Text: seg.Content));
+                    }
+                }
             }
         }
 

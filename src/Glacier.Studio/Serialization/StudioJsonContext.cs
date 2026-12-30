@@ -313,6 +313,44 @@ public sealed class FallbackToolArgumentsDto
 [JsonSerializable(typeof(FallbackToolArgumentsDto))]
 [JsonSerializable(typeof(StudioHeadlessEvent))]
 [JsonSerializable(typeof(JsonElement))]
+[JsonSerializable(typeof(MediaCapabilitiesDto))]
+[JsonSerializable(typeof(MediaDeviceCapabilityDto))]
+[JsonSerializable(typeof(MediaLoadedEnginesDto))]
+[JsonSerializable(typeof(MediaImageGenRequestDto))]
+[JsonSerializable(typeof(MediaImageGenResponseDto))]
+[JsonSerializable(typeof(MediaImageDataDto))]
+[JsonSerializable(typeof(List<MediaImageDataDto>))]
+[JsonSerializable(typeof(MediaVideoGenRequestDto))]
+[JsonSerializable(typeof(MediaVideoGenResponseDto))]
+[JsonSerializable(typeof(MediaSpeechRequestDto))]
+[JsonSerializable(typeof(MediaTranscriptionResponseDto))]
+[JsonSerializable(typeof(MediaVerboseTranscriptionResponseDto))]
+[JsonSerializable(typeof(MediaTranscriptionSegmentDto))]
+[JsonSerializable(typeof(List<MediaTranscriptionSegmentDto>))]
+[JsonSerializable(typeof(VisionChatRequestDto))]
+[JsonSerializable(typeof(VisionChatMessageDto))]
+[JsonSerializable(typeof(List<VisionChatMessageDto>))]
+[JsonSerializable(typeof(VisionContentPartDto))]
+[JsonSerializable(typeof(List<VisionContentPartDto>))]
+[JsonSerializable(typeof(VisionImageUrlDto))]
+[JsonSerializable(typeof(VisionChatResponseDto))]
+[JsonSerializable(typeof(VisionChatChoiceDto))]
+[JsonSerializable(typeof(List<VisionChatChoiceDto>))]
+[JsonSerializable(typeof(VisionChatAssistantMsgDto))]
+[JsonSerializable(typeof(MediaApiErrorEnvelopeDto))]
+[JsonSerializable(typeof(MediaApiErrorDetailDto))]
+[JsonSerializable(typeof(GenUiSpecDto))]
+[JsonSerializable(typeof(GenUiKpiItemDto))]
+[JsonSerializable(typeof(List<GenUiKpiItemDto>))]
+[JsonSerializable(typeof(GenUiBarItemDto))]
+[JsonSerializable(typeof(List<GenUiBarItemDto>))]
+[JsonSerializable(typeof(GenUiMediaDto))]
+[JsonSerializable(typeof(GenUiControlDto))]
+[JsonSerializable(typeof(List<GenUiControlDto>))]
+[JsonSerializable(typeof(GenUiActionDto))]
+[JsonSerializable(typeof(GenUiActionPayloadDto))]
+[JsonSerializable(typeof(Dictionary<string, string?>))]
+[JsonSerializable(typeof(List<List<string>>))]
 public sealed partial class StudioJsonContext : JsonSerializerContext
 {
     public static StudioJsonContext Indented { get; } = new(new JsonSerializerOptions(Default?.Options ?? new JsonSerializerOptions())
@@ -431,4 +469,307 @@ public sealed class StudioHeadlessEvent
     [JsonPropertyName("duration_ms")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? DurationMs { get; set; }
+}
+
+// =========================================================================
+// Multimodal Media API DTOs (Glacier.Serve OpenAI-Compatible Endpoints)
+// =========================================================================
+
+public sealed class MediaApiErrorEnvelopeDto
+{
+    [JsonPropertyName("error")]
+    public MediaApiErrorDetailDto? Error { get; set; }
+}
+
+public sealed class MediaApiErrorDetailDto
+{
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+}
+
+public sealed class MediaCapabilitiesDto
+{
+    [JsonPropertyName("topology")] public string Topology { get; set; } = "";
+    [JsonPropertyName("dit_device")] public string DitDevice { get; set; } = "";
+    [JsonPropertyName("vae_device")] public string VaeDevice { get; set; } = "";
+    [JsonPropertyName("text_encoder_device")] public string TextEncoderDevice { get; set; } = "";
+    [JsonPropertyName("supports_concurrent_stage_overlap")] public bool SupportsConcurrentStageOverlap { get; set; }
+    [JsonPropertyName("requires_dit_eviction_before_vae")] public bool RequiresDitEvictionBeforeVae { get; set; }
+    [JsonPropertyName("recommend_async_block_streaming")] public bool RecommendAsyncBlockStreaming { get; set; }
+    [JsonPropertyName("rationale")] public string Rationale { get; set; } = "";
+    [JsonPropertyName("primary_gpu")] public MediaDeviceCapabilityDto? PrimaryGpu { get; set; }
+    [JsonPropertyName("secondary_gpu")] public MediaDeviceCapabilityDto? SecondaryGpu { get; set; }
+    [JsonPropertyName("engines")] public MediaLoadedEnginesDto Engines { get; set; } = new();
+}
+
+public sealed class MediaDeviceCapabilityDto
+{
+    [JsonPropertyName("backend")] public string Backend { get; set; } = "";
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = "";
+    [JsonPropertyName("arch")] public string Arch { get; set; } = "";
+    [JsonPropertyName("total_vram_bytes")] public ulong TotalVramBytes { get; set; }
+    [JsonPropertyName("safe_available_bytes")] public ulong SafeAvailableBytes { get; set; }
+    [JsonPropertyName("is_integrated_apu")] public bool IsIntegratedApu { get; set; }
+    [JsonPropertyName("wmma_available")] public bool WmmaAvailable { get; set; }
+    [JsonPropertyName("mma_q8_available")] public bool MmaQ8Available { get; set; }
+    [JsonPropertyName("warp_size")] public int WarpSize { get; set; }
+}
+
+public sealed class MediaLoadedEnginesDto
+{
+    [JsonPropertyName("tts_loaded")] public bool TtsLoaded { get; set; }
+    [JsonPropertyName("tts_model")] public string? TtsModel { get; set; }
+    [JsonPropertyName("tts_backend")] public string? TtsBackend { get; set; }
+    [JsonPropertyName("tts_neural")] public bool TtsNeural { get; set; }
+    [JsonPropertyName("tts_sample_rate")] public int? TtsSampleRate { get; set; }
+    [JsonPropertyName("tts_voices")] public List<string>? TtsVoices { get; set; }
+
+    [JsonPropertyName("stt_loaded")] public bool SttLoaded { get; set; }
+    [JsonPropertyName("stt_model")] public string? SttModel { get; set; }
+    [JsonPropertyName("stt_backend")] public string? SttBackend { get; set; }
+    [JsonPropertyName("stt_local")] public bool SttLocal { get; set; }
+
+    [JsonPropertyName("image_loaded")] public bool ImageLoaded { get; set; }
+    [JsonPropertyName("image_model")] public string? ImageModel { get; set; }
+    [JsonPropertyName("image_backend")] public string? ImageBackend { get; set; }
+
+    [JsonPropertyName("video_loaded")] public bool VideoLoaded { get; set; }
+    [JsonPropertyName("video_model")] public string? VideoModel { get; set; }
+    [JsonPropertyName("video_backend")] public string? VideoBackend { get; set; }
+    [JsonPropertyName("video_has_audio")] public bool? VideoHasAudio { get; set; }
+
+    [JsonPropertyName("embeddings_loaded")] public bool EmbeddingsLoaded { get; set; }
+    [JsonPropertyName("embeddings_model")] public string? EmbeddingsModel { get; set; }
+    [JsonPropertyName("embeddings_backend")] public string? EmbeddingsBackend { get; set; }
+    [JsonPropertyName("embeddings_dimensions")] public int? EmbeddingsDimensions { get; set; }
+    [JsonPropertyName("embeddings_supports_images")] public bool EmbeddingsSupportsImages { get; set; }
+    [JsonPropertyName("embeddings_supports_audio")] public bool EmbeddingsSupportsAudio { get; set; }
+}
+
+public sealed class MediaImageGenRequestDto
+{
+    [JsonPropertyName("model")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Model { get; set; }
+    [JsonPropertyName("prompt")] public string Prompt { get; set; } = "";
+    [JsonPropertyName("negative_prompt")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? NegativePrompt { get; set; }
+    [JsonPropertyName("size")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Size { get; set; }
+    [JsonPropertyName("n")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? N { get; set; }
+    [JsonPropertyName("steps")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Steps { get; set; }
+    [JsonPropertyName("cfg_scale")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
+    [JsonPropertyName("seed")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Seed { get; set; }
+    [JsonPropertyName("solver")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Solver { get; set; }
+    [JsonPropertyName("response_format")] public string ResponseFormat { get; set; } = "b64_json";
+}
+
+public sealed class MediaImageGenResponseDto
+{
+    [JsonPropertyName("created")] public long Created { get; set; }
+    [JsonPropertyName("data")] public List<MediaImageDataDto> Data { get; set; } = new();
+}
+
+public sealed class MediaImageDataDto
+{
+    [JsonPropertyName("b64_json")] public string? B64Json { get; set; }
+    [JsonPropertyName("format")] public string? Format { get; set; }
+    [JsonPropertyName("width")] public int? Width { get; set; }
+    [JsonPropertyName("height")] public int? Height { get; set; }
+    [JsonPropertyName("revised_prompt")] public string? RevisedPrompt { get; set; }
+}
+
+public sealed class MediaVideoGenRequestDto
+{
+    [JsonPropertyName("model")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Model { get; set; }
+    [JsonPropertyName("prompt")] public string Prompt { get; set; } = "";
+    [JsonPropertyName("negative_prompt")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? NegativePrompt { get; set; }
+    [JsonPropertyName("width")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Width { get; set; }
+    [JsonPropertyName("height")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Height { get; set; }
+    [JsonPropertyName("num_frames")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? NumFrames { get; set; }
+    [JsonPropertyName("duration_sec")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? DurationSec { get; set; }
+    [JsonPropertyName("fps")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Fps { get; set; }
+    [JsonPropertyName("steps")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Steps { get; set; }
+    [JsonPropertyName("cfg_scale")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
+    [JsonPropertyName("seed")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Seed { get; set; }
+    [JsonPropertyName("format")] public string Format { get; set; } = "mp4";
+    [JsonPropertyName("first_frame_b64")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? FirstFrameB64 { get; set; }
+    [JsonPropertyName("last_frame_b64")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LastFrameB64 { get; set; }
+    [JsonPropertyName("strength")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? Strength { get; set; }
+    [JsonPropertyName("upscale")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Upscale { get; set; }
+    [JsonPropertyName("response_format")] public string ResponseFormat { get; set; } = "b64_json";
+}
+
+public sealed class MediaVideoGenResponseDto
+{
+    [JsonPropertyName("created")] public long Created { get; set; }
+    [JsonPropertyName("format")] public string Format { get; set; } = "mp4";
+    [JsonPropertyName("mime_type")] public string MimeType { get; set; } = "video/mp4";
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("num_frames")] public int NumFrames { get; set; }
+    [JsonPropertyName("fps")] public int Fps { get; set; }
+    [JsonPropertyName("elapsed_ms")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("b64_json")] public string B64Json { get; set; } = "";
+    [JsonPropertyName("has_audio")] public bool? HasAudio { get; set; }
+    [JsonPropertyName("audio_b64")] public string? AudioB64 { get; set; }
+    [JsonPropertyName("audio_sample_rate")] public int? AudioSampleRate { get; set; }
+    [JsonPropertyName("audio_channels")] public int? AudioChannels { get; set; }
+}
+
+public sealed class MediaSpeechRequestDto
+{
+    [JsonPropertyName("model")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Model { get; set; }
+    [JsonPropertyName("input")] public string Input { get; set; } = "";
+    [JsonPropertyName("voice")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Voice { get; set; }
+    [JsonPropertyName("speed")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? Speed { get; set; }
+    [JsonPropertyName("response_format")] public string ResponseFormat { get; set; } = "wav";
+    [JsonPropertyName("instructions")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Instructions { get; set; }
+    [JsonPropertyName("reference_audio_b64")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ReferenceAudioB64 { get; set; }
+    [JsonPropertyName("reference_text")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ReferenceText { get; set; }
+}
+
+public sealed class MediaTranscriptionResponseDto
+{
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+}
+
+public sealed class MediaVerboseTranscriptionResponseDto
+{
+    [JsonPropertyName("task")] public string Task { get; set; } = "transcribe";
+    [JsonPropertyName("language")] public string? Language { get; set; }
+    [JsonPropertyName("duration")] public double? Duration { get; set; }
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("segments")] public List<MediaTranscriptionSegmentDto>? Segments { get; set; }
+}
+
+public sealed class MediaTranscriptionSegmentDto
+{
+    [JsonPropertyName("id")] public int Id { get; set; }
+    [JsonPropertyName("start")] public double Start { get; set; }
+    [JsonPropertyName("end")] public double End { get; set; }
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("confidence")] public float Confidence { get; set; } = 1.0f;
+}
+
+public sealed class VisionChatRequestDto
+{
+    [JsonPropertyName("model")] public string Model { get; set; } = "";
+    [JsonPropertyName("messages")] public List<VisionChatMessageDto> Messages { get; set; } = new();
+    [JsonPropertyName("max_tokens")] public int MaxTokens { get; set; } = 512;
+    [JsonPropertyName("temperature")] public float Temperature { get; set; } = 0.2f;
+    [JsonPropertyName("stream")] public bool Stream { get; set; }
+}
+
+public sealed class VisionChatMessageDto
+{
+    [JsonPropertyName("role")] public string Role { get; set; } = "user";
+    [JsonPropertyName("content")] public List<VisionContentPartDto> Content { get; set; } = new();
+}
+
+public sealed class VisionContentPartDto
+{
+    [JsonPropertyName("type")] public string Type { get; set; } = "text";
+    [JsonPropertyName("text")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Text { get; set; }
+    [JsonPropertyName("image_url")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public VisionImageUrlDto? ImageUrl { get; set; }
+}
+
+public sealed class VisionImageUrlDto
+{
+    [JsonPropertyName("url")] public string Url { get; set; } = "";
+}
+
+public sealed class VisionChatResponseDto
+{
+    [JsonPropertyName("model")] public string? Model { get; set; }
+    [JsonPropertyName("choices")] public List<VisionChatChoiceDto> Choices { get; set; } = new();
+}
+
+public sealed class VisionChatChoiceDto
+{
+    [JsonPropertyName("message")] public VisionChatAssistantMsgDto? Message { get; set; }
+}
+
+public sealed class VisionChatAssistantMsgDto
+{
+    [JsonPropertyName("content")] public string? Content { get; set; }
+}
+
+// =========================================================================
+// Safe Declarative Generative UI (GenUI) DTOs
+// =========================================================================
+
+public sealed class GenUiSpecDto
+{
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("title")] public string? Title { get; set; }
+    [JsonPropertyName("subtitle")] public string? Subtitle { get; set; }
+    [JsonPropertyName("unit")] public string? Unit { get; set; }
+    [JsonPropertyName("orientation")] public string? Orientation { get; set; }
+    [JsonPropertyName("items")] public List<GenUiKpiItemDto>? Items { get; set; }
+    [JsonPropertyName("columns")] public List<string>? Columns { get; set; }
+    [JsonPropertyName("rows")] public List<List<string>>? Rows { get; set; }
+    [JsonPropertyName("bars")] public List<GenUiBarItemDto>? Bars { get; set; }
+    [JsonPropertyName("media")] public GenUiMediaDto? Media { get; set; }
+    [JsonPropertyName("controls")] public List<GenUiControlDto>? Controls { get; set; }
+    [JsonPropertyName("action")] public GenUiActionDto? Action { get; set; }
+}
+
+public sealed class GenUiKpiItemDto
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("value")] public string Value { get; set; } = "";
+    [JsonPropertyName("delta")] public string? Delta { get; set; }
+    [JsonPropertyName("accent")] public string? Accent { get; set; }
+}
+
+public sealed class GenUiBarItemDto
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("value")] public double Value { get; set; }
+    [JsonPropertyName("accent")] public string? Accent { get; set; }
+    [JsonPropertyName("note")] public string? Note { get; set; }
+}
+
+public sealed class GenUiMediaDto
+{
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "image";
+    [JsonPropertyName("mime_type")] public string? MimeType { get; set; }
+    [JsonPropertyName("data_b64")] public string? DataB64 { get; set; }
+    [JsonPropertyName("url")] public string? Url { get; set; }
+    [JsonPropertyName("caption")] public string? Caption { get; set; }
+    [JsonPropertyName("prompt")] public string? Prompt { get; set; }
+    [JsonPropertyName("width")] public int? Width { get; set; }
+    [JsonPropertyName("height")] public int? Height { get; set; }
+    [JsonPropertyName("duration_sec")] public double? DurationSec { get; set; }
+    [JsonPropertyName("latency_ms")] public long? LatencyMs { get; set; }
+}
+
+public sealed class GenUiControlDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("type")] public string Type { get; set; } = "slider";
+    [JsonPropertyName("min")] public double? Min { get; set; }
+    [JsonPropertyName("max")] public double? Max { get; set; }
+    [JsonPropertyName("step")] public double? Step { get; set; }
+    [JsonPropertyName("default_value")] public string? DefaultValue { get; set; }
+    [JsonPropertyName("options")] public List<string>? Options { get; set; }
+    [JsonPropertyName("unit")] public string? Unit { get; set; }
+}
+
+public sealed class GenUiActionDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "apply";
+    [JsonPropertyName("label")] public string Label { get; set; } = "Apply";
+    [JsonPropertyName("target")] public string Target { get; set; } = "chat";
+    [JsonPropertyName("studio_mode")] public string? StudioMode { get; set; }
+    [JsonPropertyName("prompt_template")] public string? PromptTemplate { get; set; }
+}
+
+public sealed class GenUiActionPayloadDto
+{
+    [JsonPropertyName("action_id")] public string ActionId { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "chat";
+    [JsonPropertyName("studio_mode")] public string? StudioMode { get; set; }
+    [JsonPropertyName("values")] public Dictionary<string, string?> Values { get; set; } = new();
 }

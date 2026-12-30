@@ -71,7 +71,7 @@ public class Program
 <head>
     <meta charset=""utf-8"" />
     <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"" />
-    <meta http-equiv=""Content-Security-Policy"" content=""default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"" />
+    <meta http-equiv=""Content-Security-Policy"" content=""default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"" />
     <title>Glacier Studio</title>
     <base href=""/"" />
     <link href=""app.css"" rel=""stylesheet"" />
@@ -95,6 +95,10 @@ public class Program
             {
                 client.Timeout = TimeSpan.FromMinutes(5);
             }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
+            appBuilder.Services.AddHttpClient("GlacierMedia", client =>
+            {
+                client.Timeout = TimeSpan.FromMinutes(15);
+            }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
 
             // Glacier Studio Production Services
             appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
@@ -116,6 +120,10 @@ public class Program
             appBuilder.Services.AddSingleton<GlacierDocTreePreviewService>();
             appBuilder.Services.AddSingleton<GlacierWorkspaceGraphService>();
             appBuilder.Services.AddSingleton<GlacierRuntimeLauncherService>();
+            appBuilder.Services.AddSingleton<StudioMediaClient>(sp =>
+                new StudioMediaClient(
+                    sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierMedia"),
+                    sp.GetRequiredService<GlacierStudioState>()));
             appBuilder.Services.AddSingleton<StudioFileToolExecutor>();
             appBuilder.Services.AddSingleton<GlacierAgentEngine>(sp =>
                 new GlacierAgentEngine(

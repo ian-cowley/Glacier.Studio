@@ -1,0 +1,1036 @@
+@using System.Globalization
+@using System.IO
+@using Microsoft.AspNetCore.Components.Forms
+@using Glacier.Studio.Serialization
+@using Glacier.Studio.Services
+@inject StudioMediaClient MediaClient
+@inject GlacierStudioState StudioState
+@inject IJSRuntime JS
+@implements IDisposable
+
+<div class="gs-media-studio" data-testid="media-studio-tab">
+    <div class="gs-media-cap-bar" data-testid="media-capabilities-bar">
+        <div class="gs-media-cap-left">
+            <span class="gs-status-dot @GetServerDotClass()" aria-hidden="true"></span>
+            <span class="gs-media-server-label" title="@MediaClient.ResolveServerBaseUrl()">
+                @GetServerStatusText()
+            </span>
+        </div>
+        <button type="button"
+                class="gs-media-refresh-btn"
+                data-testid="media-refresh-caps-btn"
+                disabled="@_isRefreshingCaps"
+                @onclick="RefreshCapabilitiesAsync"
+                title="Probe Glacier.Serve /v1/media/capabilities">
+            @(_isRefreshingCaps ? "Probing…" : "Refresh")
+        </button>
+    </div>
+
+    @if (_capabilities != null)
+    {
+        <div class="gs-media-engine-strip" data-testid="media-engine-strip">
+            <span class="gs-media-engine-pill @(_capabilities.Engines.ImageLoaded ? "online" : "")">FLUX</span>
+            <span class="gs-media-engine-pill @(_capabilities.Engines.VideoLoaded ? "online" : "")">
+                LTX-2@(_capabilities.Engines.VideoHasAudio == true ? "+AV" : "")
+            </span>
+            <span class="gs-media-engine-pill @(_capabilities.Engines.TtsLoaded ? "online" : "")">TTS</span>
+            <span class="gs-media-engine-pill @(_capabilities.Engines.SttLoaded ? "online" : "")">STT</span>
+            @if (_capabilities.PrimaryGpu != null && !string.IsNullOrWhiteSpace(_capabilities.PrimaryGpu.DeviceName))
+            {
+                <span class="gs-media-gpu-label" title="@_capabilities.Topology">@_capabilities.PrimaryGpu.DeviceName</span>
+            }
+        </div>
+    }
+
+    <nav class="gs-media-mode-bar" role="tablist" aria-label="Media Studio Modalities">
+        @foreach (var mode in Modes)
+        {
+            <button type="button"
+                    role="tab"
+                    data-testid="media-mode-@mode.Id"
+                    aria-selected="@(_activeMode == mode.Id)"
+                    class="gs-media-mode-btn @(_activeMode == mode.Id ? "active" : "")"
+                    @onclick="() => SetMode(mode.Id)">
+                @mode.Label
+            </button>
+        }
+    </nav>
+
+    @if (!string.IsNullOrWhiteSpace(_errorBanner))
+    {
+        <div class="gs-media-error" data-testid="media-error-banner" role="alert">
+            <span>@_errorBanner</span>
+            <button type="button" class="gs-search-clear-btn" aria-label="Dismiss error" @onclick='() => _errorBanner = null'>×</button>
+        </div>
+    }
+
+    <div class="gs-media-body">
+        @if (_activeMode == "image")
+        {
+            <div class="gs-media-section" data-testid="media-panel-image">
+                <label class="gs-media-label" for="ms-img-prompt">Prompt (FLUX T2I)</label>
+                <textarea id="ms-img-prompt"
+                          class="gs-media-textarea"
+                          data-testid="media-image-prompt"
+                          rows="3"
+                          placeholder="Cinematic alpine glacier observatory at dusk, cyan aurora, volumetric mist…"
+                          @bind="_imgPrompt"></textarea>
+
+                <label class="gs-media-label" for="ms-img-neg">Negative Prompt (optional)</label>
+                <input id="ms-img-neg"
+                       type="text"
+                       class="gs-media-input"
+                       placeholder="blurry, watermark, low contrast"
+                       @bind="_imgNegativePrompt" />
+
+                <div class="gs-media-grid-2">
+                    <div>
+                        <label class="gs-media-label" for="ms-img-size">Resolution</label>
+                        <select id="ms-img-size" class="gs-media-select" @bind="_imgSize">
+                            <option value="512x512">512 × 512</option>
+                            <option value="768x512">768 × 512</option>
+                            <option value="512x768">512 × 768</option>
+                            <option value="768x768">768 × 768</option>
+                            <option value="1024x1024">1024 × 1024</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-img-steps">Steps</label>
+                        <input id="ms-img-steps" type="number" class="gs-media-input" min="1" max="50" @bind="_imgSteps" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-img-cfg">CFG Scale</label>
+                        <input id="ms-img-cfg" type="number" class="gs-media-input" step="0.5" min="0" max="20" @bind="_imgCfgScale" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-img-seed">Seed</label>
+                        <input id="ms-img-seed" type="number" class="gs-media-input" @bind="_imgSeed" />
+                    </div>
+                </div>
+
+                <button type="button"
+                        class="gs-media-primary-btn"
+                        data-testid="media-image-generate-btn"
+                        disabled="@_isBusy"
+                        @onclick="GenerateImageAsync">
+                    @(_isBusy ? "Generating Image…" : "Generate Image (FLUX)")
+                </button>
+
+                @if (_imageResult != null)
+                {
+                    <div class="gs-media-result-card" data-testid="media-image-result">
+                        <img class="gs-media-preview-img"
+                             src="data:image/png;base64,@_imageResult.Base64Png"
+                             alt="Generated FLUX image" />
+                        <div class="gs-media-meta-row">
+                            <span class="gs-genui-meta-pill">@($"{_imageResult.Width}×{_imageResult.Height}")</span>
+                            <span class="gs-genui-meta-pill cyan">@($"{_imageResult.ElapsedMs} ms")</span>
+                        </div>
+                        <div class="gs-media-action-row">
+                            <button type="button"
+                                    class="gs-media-chain-btn"
+                                    data-testid="media-animate-ltx2-btn"
+                                    @onclick="ChainGeneratedImageToLtx2">
+                                Animate in LTX-2 (I2V)
+                            </button>
+                            <button type="button"
+                                    class="gs-media-secondary-btn"
+                                    @onclick='() => DownloadFileAsync("glacier-flux.png", "image/png", _imageResult.Base64Png)'>
+                                Save PNG
+                            </button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+        else if (_activeMode == "video")
+        {
+            <div class="gs-media-section" data-testid="media-panel-video">
+                <div class="gs-media-submode-row" role="group" aria-label="Video generation mode">
+                    @foreach (var sm in new[] { ("t2v", "T2V"), ("i2v", "I2V"), ("flf2v", "FLF2V") })
+                    {
+                        <button type="button"
+                                data-testid="media-video-submode-@sm.Item1"
+                                class="gs-media-submode-btn @(_videoSubMode == sm.Item1 ? "active" : "")"
+                                @onclick="() => _videoSubMode = sm.Item1">
+                            @sm.Item2
+                        </button>
+                    }
+                </div>
+
+                <label class="gs-media-label" for="ms-vid-prompt">Prompt (LTX-2 Audio+Video)</label>
+                <textarea id="ms-vid-prompt"
+                          class="gs-media-textarea"
+                          data-testid="media-video-prompt"
+                          rows="3"
+                          placeholder="Slow aerial pan over glowing ice caverns, ambient crackling echo…"
+                          @bind="_vidPrompt"></textarea>
+
+                @if (_videoSubMode is "i2v" or "flf2v")
+                {
+                    <div class="gs-media-frame-box" data-testid="media-first-frame-box">
+                        <div class="gs-media-frame-header">
+                            <span>First Frame (I2V)</span>
+                            @if (!string.IsNullOrWhiteSpace(_vidFirstFrameB64))
+                            {
+                                <button type="button"
+                                        class="gs-touched-clear-btn"
+                                        data-testid="media-clear-first-frame-btn"
+                                        @onclick="ClearFirstFrame">Clear</button>
+                            }
+                        </div>
+                        @if (!string.IsNullOrWhiteSpace(_vidFirstFrameB64))
+                        {
+                            <div class="gs-media-frame-preview-row">
+                                <img class="gs-media-frame-thumb"
+                                     data-testid="media-first-frame-thumb"
+                                     src="data:image/png;base64,@_vidFirstFrameB64"
+                                     alt="First frame conditioning image" />
+                                <span class="gs-media-frame-label">@(_vidFirstFrameLabel ?? "Conditioned frame ready")</span>
+                            </div>
+                        }
+                        else
+                        {
+                            <InputFile class="gs-media-file-input" accept="image/png,image/jpeg,image/webp" OnChange="OnFirstFrameSelectedAsync" />
+                        }
+                    </div>
+                }
+
+                @if (_videoSubMode == "flf2v")
+                {
+                    <div class="gs-media-frame-box" data-testid="media-last-frame-box">
+                        <div class="gs-media-frame-header">
+                            <span>Last Frame (FLF2V)</span>
+                            @if (!string.IsNullOrWhiteSpace(_vidLastFrameB64))
+                            {
+                                <button type="button" class="gs-touched-clear-btn" @onclick="ClearLastFrame">Clear</button>
+                            }
+                        </div>
+                        @if (!string.IsNullOrWhiteSpace(_vidLastFrameB64))
+                        {
+                            <div class="gs-media-frame-preview-row">
+                                <img class="gs-media-frame-thumb"
+                                     src="data:image/png;base64,@_vidLastFrameB64"
+                                     alt="Last frame conditioning image" />
+                                <span class="gs-media-frame-label">@(_vidLastFrameLabel ?? "End frame ready")</span>
+                            </div>
+                        }
+                        else
+                        {
+                            <InputFile class="gs-media-file-input" accept="image/png,image/jpeg,image/webp" OnChange="OnLastFrameSelectedAsync" />
+                        }
+                    </div>
+                }
+
+                <div class="gs-media-grid-2">
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-size">Resolution</label>
+                        <select id="ms-vid-size" class="gs-media-select" @bind="_vidSize">
+                            <option value="512x320">512 × 320</option>
+                            <option value="640x384">640 × 384</option>
+                            <option value="768x512">768 × 512</option>
+                            <option value="512x512">512 × 512</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-dur">Duration (sec)</label>
+                        <input id="ms-vid-dur" type="number" class="gs-media-input" step="0.5" min="0.5" max="10" @bind="_vidDurationSec" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-fps">FPS</label>
+                        <input id="ms-vid-fps" type="number" class="gs-media-input" min="8" max="48" @bind="_vidFps" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-steps">Steps</label>
+                        <input id="ms-vid-steps" type="number" class="gs-media-input" min="1" max="50" @bind="_vidSteps" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-strength">Strength (@_vidStrength.ToString("F2", CultureInfo.InvariantCulture))</label>
+                        <input id="ms-vid-strength" type="range" class="gs-genui-slider" min="0.1" max="1.0" step="0.05" @bind="_vidStrength" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-vid-seed">Seed</label>
+                        <input id="ms-vid-seed" type="number" class="gs-media-input" @bind="_vidSeed" />
+                    </div>
+                </div>
+
+                <label class="gs-media-checkbox-row">
+                    <input type="checkbox" @bind="_vidUpscale" />
+                    <span>2× Spatial Latent Upscale</span>
+                </label>
+
+                <button type="button"
+                        class="gs-media-primary-btn"
+                        data-testid="media-video-generate-btn"
+                        disabled="@_isBusy"
+                        @onclick="GenerateVideoAsync">
+                    @(_isBusy ? "Rendering Video+Audio…" : $"Generate {_videoSubMode.ToUpperInvariant()} (LTX-2)")
+                </button>
+
+                @if (_videoResult != null)
+                {
+                    <div class="gs-media-result-card" data-testid="media-video-result">
+                        <video class="gs-media-preview-video"
+                               controls
+                               preload="metadata"
+                               src="data:@_videoResult.MimeType;base64,@_videoResult.Base64Video"></video>
+                        @if (!string.IsNullOrWhiteSpace(_videoResult.AudioBase64))
+                        {
+                            <div class="gs-media-synced-audio">
+                                <span class="gs-media-label">Synced Audio (@(_videoResult.AudioSampleRate ?? 24000) Hz WAV)</span>
+                                <audio class="gs-media-preview-audio"
+                                       controls
+                                       src="data:audio/wav;base64,@_videoResult.AudioBase64"></audio>
+                            </div>
+                        }
+                        <div class="gs-media-meta-row">
+                            <span class="gs-genui-meta-pill">@($"{_videoResult.Width}×{_videoResult.Height}")</span>
+                            <span class="gs-genui-meta-pill">@($"{_videoResult.NumFrames}f · {_videoResult.Fps} fps")</span>
+                            <span class="gs-genui-meta-pill cyan">@($"{_videoResult.ElapsedMs} ms")</span>
+                        </div>
+                        <div class="gs-media-action-row">
+                            <button type="button"
+                                    class="gs-media-secondary-btn"
+                                    @onclick='() => DownloadFileAsync("glacier-ltx2.mp4", _videoResult.MimeType, _videoResult.Base64Video)'>
+                                Save MP4
+                            </button>
+                            @if (!string.IsNullOrWhiteSpace(_videoResult.AudioBase64))
+                            {
+                                <button type="button"
+                                        class="gs-media-secondary-btn"
+                                        @onclick='() => DownloadFileAsync("glacier-ltx2-audio.wav", "audio/wav", _videoResult.AudioBase64!)'>
+                                    Save WAV
+                                </button>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+        else if (_activeMode == "speech")
+        {
+            <div class="gs-media-section" data-testid="media-panel-speech">
+                <label class="gs-media-label" for="ms-tts-text">Speech Text (Qwen3-TTS / Kokoro)</label>
+                <textarea id="ms-tts-text"
+                          class="gs-media-textarea"
+                          data-testid="media-speech-text"
+                          rows="3"
+                          placeholder="Welcome to Glacier Studio — native bare-metal multimodal inference."
+                          @bind="_ttsText"></textarea>
+
+                <div class="gs-media-grid-2">
+                    <div>
+                        <label class="gs-media-label" for="ms-tts-voice">Voice</label>
+                        <select id="ms-tts-voice" class="gs-media-select" @bind="_ttsVoice">
+                            @foreach (var voice in GetAvailableVoices())
+                            {
+                                <option value="@voice">@voice</option>
+                            }
+                        </select>
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-tts-speed">Speed (@_ttsSpeed.ToString("F2", CultureInfo.InvariantCulture)×)</label>
+                        <input id="ms-tts-speed" type="range" class="gs-genui-slider" min="0.5" max="2.0" step="0.05" @bind="_ttsSpeed" />
+                    </div>
+                </div>
+
+                <label class="gs-media-label" for="ms-tts-inst">Style / Emotion Instructions (optional)</label>
+                <input id="ms-tts-inst"
+                       type="text"
+                       class="gs-media-input"
+                       placeholder="Calm, clear broadcast narrator"
+                       @bind="_ttsInstructions" />
+
+                <details class="gs-media-clone-details">
+                    <summary>Zero-Shot Voice Clone Reference (optional)</summary>
+                    <div class="gs-media-clone-body">
+                        <InputFile class="gs-media-file-input" accept="audio/wav,audio/x-wav,.wav" OnChange="OnTtsRefAudioSelectedAsync" />
+                        @if (!string.IsNullOrWhiteSpace(_ttsRefFileName))
+                        {
+                            <span class="gs-media-frame-label">@_ttsRefFileName</span>
+                        }
+                        <input type="text"
+                               class="gs-media-input"
+                               placeholder="Reference transcript text"
+                               @bind="_ttsRefText" />
+                    </div>
+                </details>
+
+                <button type="button"
+                        class="gs-media-primary-btn"
+                        data-testid="media-speech-generate-btn"
+                        disabled="@_isBusy"
+                        @onclick="SynthesizeSpeechAsync">
+                    @(_isBusy ? "Synthesizing…" : "Synthesize Speech")
+                </button>
+
+                @if (_speechResult != null)
+                {
+                    <div class="gs-media-result-card" data-testid="media-speech-result">
+                        <audio class="gs-media-preview-audio"
+                               controls
+                               src="data:audio/wav;base64,@_speechResult.Base64Wav"></audio>
+                        <div class="gs-media-meta-row">
+                            <span class="gs-genui-meta-pill">@($"{_speechResult.WavBytes.Length / 1024.0:F1} KB")</span>
+                            <span class="gs-genui-meta-pill cyan">@($"{_speechResult.ElapsedMs} ms")</span>
+                        </div>
+                        <button type="button"
+                                class="gs-media-secondary-btn"
+                                @onclick='() => DownloadFileAsync("glacier-speech.wav", "audio/wav", _speechResult.Base64Wav)'>
+                            Save WAV
+                        </button>
+                    </div>
+                }
+            </div>
+        }
+        else if (_activeMode == "transcribe")
+        {
+            <div class="gs-media-section" data-testid="media-panel-transcribe">
+                <label class="gs-media-label">Audio File (Whisper STT)</label>
+                <InputFile class="gs-media-file-input"
+                           data-testid="media-stt-file"
+                           accept="audio/wav,audio/x-wav,audio/mpeg,audio/ogg,audio/mp4,.wav,.pcm,.mp3,.ogg,.m4a"
+                           OnChange="OnSttFileSelectedAsync" />
+                @if (!string.IsNullOrWhiteSpace(_sttFileName))
+                {
+                    <span class="gs-media-frame-label">Selected: @_sttFileName (@($"{_sttAudioBytes.Length / 1024.0:F1} KB"))</span>
+                }
+
+                <div class="gs-media-grid-2">
+                    <div>
+                        <label class="gs-media-label" for="ms-stt-lang">Language (optional)</label>
+                        <input id="ms-stt-lang" type="text" class="gs-media-input" placeholder="en" @bind="_sttLanguage" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-stt-fmt">Format</label>
+                        <select id="ms-stt-fmt" class="gs-media-select" @bind="_sttFormat">
+                            <option value="verbose_json">Verbose JSON</option>
+                            <option value="json">Plain JSON</option>
+                            <option value="srt">SRT Subtitles</option>
+                            <option value="vtt">WebVTT</option>
+                            <option value="text">Text</option>
+                        </select>
+                    </div>
+                </div>
+
+                <button type="button"
+                        class="gs-media-primary-btn"
+                        data-testid="media-stt-transcribe-btn"
+                        disabled="@(_isBusy || _sttAudioBytes.Length == 0)"
+                        @onclick="TranscribeAsync">
+                    @(_isBusy ? "Transcribing…" : "Transcribe Audio")
+                </button>
+
+                @if (_sttResult != null)
+                {
+                    <div class="gs-media-result-card" data-testid="media-stt-result">
+                        <div class="gs-media-meta-row">
+                            @if (!string.IsNullOrWhiteSpace(_sttResult.Language))
+                            {
+                                <span class="gs-genui-meta-pill">@_sttResult.Language</span>
+                            }
+                            @if (_sttResult.DurationSec is > 0)
+                            {
+                                <span class="gs-genui-meta-pill">@($"{_sttResult.DurationSec.Value:F1}s")</span>
+                            }
+                            <span class="gs-genui-meta-pill cyan">@($"{_sttResult.ElapsedMs} ms")</span>
+                        </div>
+                        <pre class="gs-media-text-output">@_sttResult.Text</pre>
+                        @if (_sttResult.Segments.Count > 0)
+                        {
+                            <div class="gs-media-segments">
+                                @foreach (var seg in _sttResult.Segments)
+                                {
+                                    <div class="gs-media-segment-row">
+                                        <span class="gs-media-seg-time">@($"{seg.Start:F1}s–{seg.End:F1}s")</span>
+                                        <span>@seg.Text</span>
+                                    </div>
+                                }
+                            </div>
+                        }
+                        <div class="gs-media-action-row">
+                            <button type="button" class="gs-media-secondary-btn" @onclick="() => SendTextToChat(_sttResult.Text)">Send to Chat</button>
+                            <button type="button" class="gs-media-secondary-btn" @onclick="() => CopyTextAsync(_sttResult.Text)">Copy</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+        else if (_activeMode == "vision")
+        {
+            <div class="gs-media-section" data-testid="media-panel-vision">
+                <div class="gs-media-frame-box">
+                    <div class="gs-media-frame-header">
+                        <span>Image / Frame (I2T · V2T)</span>
+                        @if (!string.IsNullOrWhiteSpace(MediaClient.LastGeneratedImageBase64))
+                        {
+                            <button type="button"
+                                    class="gs-touched-clear-btn"
+                                    data-testid="media-vision-use-flux-btn"
+                                    @onclick="UseLastFluxImageForVision">Use Last FLUX</button>
+                        }
+                    </div>
+                    @if (!string.IsNullOrWhiteSpace(_visionImageB64))
+                    {
+                        <img class="gs-media-preview-img"
+                             src="data:@_visionMimeType;base64,@_visionImageB64"
+                             alt="Vision input preview" />
+                    }
+                    <InputFile class="gs-media-file-input"
+                               accept="image/png,image/jpeg,image/webp,image/gif"
+                               OnChange="OnVisionImageSelectedAsync" />
+                </div>
+
+                <label class="gs-media-label" for="ms-vis-prompt">Prompt</label>
+                <textarea id="ms-vis-prompt"
+                          class="gs-media-textarea"
+                          data-testid="media-vision-prompt"
+                          rows="2"
+                          placeholder="Analyze composition, lighting, text, and technical artifacts."
+                          @bind="_visionPrompt"></textarea>
+
+                <button type="button"
+                        class="gs-media-primary-btn"
+                        data-testid="media-vision-analyze-btn"
+                        disabled="@(_isBusy || string.IsNullOrWhiteSpace(_visionImageB64))"
+                        @onclick="AnalyzeVisionAsync">
+                    @(_isBusy ? "Analyzing…" : "Analyze Image")
+                </button>
+
+                @if (_visionResult != null)
+                {
+                    <div class="gs-media-result-card" data-testid="media-vision-result">
+                        <div class="gs-media-meta-row">
+                            @if (!string.IsNullOrWhiteSpace(_visionResult.Model))
+                            {
+                                <span class="gs-genui-meta-pill">@_visionResult.Model</span>
+                            }
+                            <span class="gs-genui-meta-pill cyan">@($"{_visionResult.ElapsedMs} ms")</span>
+                        </div>
+                        <pre class="gs-media-text-output">@_visionResult.Text</pre>
+                        <div class="gs-media-action-row">
+                            <button type="button" class="gs-media-secondary-btn" @onclick="() => SendTextToChat(_visionResult.Text)">Send to Chat</button>
+                            <button type="button" class="gs-media-secondary-btn" @onclick="() => CopyTextAsync(_visionResult.Text)">Copy</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter] public EventCallback<string> OnSendTextToChat { get; set; }
+
+    private static readonly (string Id, string Label)[] Modes =
+    {
+        ("image", "Image"),
+        ("video", "Video+AV"),
+        ("speech", "Speech"),
+        ("transcribe", "STT"),
+        ("vision", "Vision")
+    };
+
+    private string _activeMode = "image";
+    private string _videoSubMode = "t2v";
+    private bool _isBusy;
+    private bool _isRefreshingCaps;
+    private string? _errorBanner;
+    private MediaCapabilitiesDto? _capabilities;
+
+    // Image (FLUX T2I)
+    private string _imgPrompt = "";
+    private string _imgNegativePrompt = "";
+    private string _imgSize = "512x512";
+    private int _imgSteps = 4;
+    private float _imgCfgScale = 3.5f;
+    private int _imgSeed = 42;
+    private StudioImageGenResult? _imageResult;
+
+    // Video+Audio (LTX-2 T2V / I2V / FLF2V)
+    private string _vidPrompt = "";
+    private string _vidSize = "512x320";
+    private float _vidDurationSec = 2.0f;
+    private int _vidFps = 24;
+    private int _vidSteps = 8;
+    private float _vidStrength = 0.75f;
+    private int _vidSeed = 42;
+    private bool _vidUpscale;
+    private string? _vidFirstFrameB64;
+    private string? _vidFirstFrameLabel;
+    private string? _vidLastFrameB64;
+    private string? _vidLastFrameLabel;
+    private StudioVideoGenResult? _videoResult;
+
+    // Speech (TTS)
+    private string _ttsText = "";
+    private string _ttsVoice = "bella";
+    private float _ttsSpeed = 1.0f;
+    private string _ttsInstructions = "";
+    private string? _ttsRefAudioB64;
+    private string? _ttsRefFileName;
+    private string _ttsRefText = "";
+    private StudioSpeechResult? _speechResult;
+
+    // Transcribe (STT)
+    private byte[] _sttAudioBytes = Array.Empty<byte>();
+    private string? _sttFileName;
+    private string _sttContentType = "audio/wav";
+    private string _sttLanguage = "en";
+    private string _sttFormat = "verbose_json";
+    private StudioTranscriptionResult? _sttResult;
+
+    // Vision (I2T / V2T)
+    private string? _visionImageB64;
+    private string _visionMimeType = "image/png";
+    private string _visionPrompt = "Describe this image in detail.";
+    private StudioVisionResult? _visionResult;
+
+    protected override async Task OnInitializedAsync()
+    {
+        MediaClient.OnMediaStateChanged += HandleMediaStateChanged;
+        _capabilities = MediaClient.LastCapabilities;
+        ApplyPendingChain();
+        await RefreshCapabilitiesAsync();
+    }
+
+    private void HandleMediaStateChanged()
+    {
+        _ = InvokeAsync(() =>
+        {
+            _capabilities = MediaClient.LastCapabilities;
+            ApplyPendingChain();
+            StateHasChanged();
+        });
+    }
+
+    private void ApplyPendingChain()
+    {
+        var chain = MediaClient.ConsumePendingChain();
+        if (chain == null)
+            return;
+
+        _activeMode = chain.TargetMode switch
+        {
+            "video" or "speech" or "transcribe" or "vision" => chain.TargetMode,
+            _ => "image"
+        };
+
+        if (chain.TargetMode == "video")
+        {
+            if (!string.IsNullOrWhiteSpace(chain.Base64Data))
+            {
+                _vidFirstFrameB64 = StudioMediaClient.StripDataUriPrefix(chain.Base64Data);
+                _vidFirstFrameLabel = chain.Label ?? "Chained from FLUX";
+                _videoSubMode = "i2v";
+            }
+            if (!string.IsNullOrWhiteSpace(chain.PromptHint))
+                _vidPrompt = chain.PromptHint;
+            if (chain.DurationSec is > 0)
+                _vidDurationSec = chain.DurationSec.Value;
+            if (chain.Fps is > 0)
+                _vidFps = chain.Fps.Value;
+            if (chain.Steps is > 0)
+                _vidSteps = chain.Steps.Value;
+            if (chain.Strength is > 0)
+                _vidStrength = chain.Strength.Value;
+            if (chain.Upscale.HasValue)
+                _vidUpscale = chain.Upscale.Value;
+        }
+        else if (chain.TargetMode == "image")
+        {
+            if (!string.IsNullOrWhiteSpace(chain.PromptHint))
+                _imgPrompt = chain.PromptHint;
+            if (chain.Steps is > 0)
+                _imgSteps = chain.Steps.Value;
+            if (chain.Width is > 0 && chain.Height is > 0)
+                _imgSize = $"{chain.Width}x{chain.Height}";
+        }
+        else if (chain.TargetMode == "speech")
+        {
+            if (!string.IsNullOrWhiteSpace(chain.PromptHint))
+                _ttsText = chain.PromptHint;
+            if (!string.IsNullOrWhiteSpace(chain.Voice))
+                _ttsVoice = chain.Voice;
+        }
+        else if (chain.TargetMode == "vision")
+        {
+            if (!string.IsNullOrWhiteSpace(chain.Base64Data))
+            {
+                _visionImageB64 = StudioMediaClient.StripDataUriPrefix(chain.Base64Data);
+                _visionMimeType = string.IsNullOrWhiteSpace(chain.MimeType) ? "image/png" : chain.MimeType;
+            }
+            if (!string.IsNullOrWhiteSpace(chain.PromptHint))
+                _visionPrompt = chain.PromptHint;
+        }
+    }
+
+    private void SetMode(string mode)
+    {
+        _activeMode = mode;
+        _errorBanner = null;
+    }
+
+    private async Task RefreshCapabilitiesAsync()
+    {
+        if (_isRefreshingCaps) return;
+        _isRefreshingCaps = true;
+        try
+        {
+            var res = await MediaClient.GetCapabilitiesAsync();
+            if (res.IsSuccess && res.Data != null)
+            {
+                _capabilities = res.Data;
+                _errorBanner = null;
+            }
+            else if (!res.IsOffline)
+            {
+                _errorBanner = res.ErrorMessage;
+            }
+        }
+        finally
+        {
+            _isRefreshingCaps = false;
+        }
+    }
+
+    private async Task GenerateImageAsync()
+    {
+        _errorBanner = null;
+        if (string.IsNullOrWhiteSpace(_imgPrompt))
+        {
+            _errorBanner = "Enter a prompt to generate an image.";
+            return;
+        }
+
+        ParseSize(_imgSize, out int w, out int h, 512, 512);
+        _isBusy = true;
+        try
+        {
+            var res = await MediaClient.GenerateImageAsync(new StudioImageGenRequest
+            {
+                Prompt = _imgPrompt,
+                NegativePrompt = _imgNegativePrompt,
+                Width = w,
+                Height = h,
+                Steps = _imgSteps,
+                CfgScale = _imgCfgScale,
+                Seed = _imgSeed
+            });
+            if (res.IsSuccess && res.Data != null)
+            {
+                _imageResult = res.Data;
+            }
+            else
+            {
+                _errorBanner = res.ErrorMessage ?? "Image generation failed.";
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private void ChainGeneratedImageToLtx2()
+    {
+        if (_imageResult == null) return;
+        _vidFirstFrameB64 = _imageResult.Base64Png;
+        _vidFirstFrameLabel = $"FLUX {_imageResult.Width}×{_imageResult.Height}";
+        if (string.IsNullOrWhiteSpace(_vidPrompt) && !string.IsNullOrWhiteSpace(_imgPrompt))
+            _vidPrompt = _imgPrompt;
+        _videoSubMode = "i2v";
+        _activeMode = "video";
+        _errorBanner = null;
+    }
+
+    private async Task GenerateVideoAsync()
+    {
+        _errorBanner = null;
+        if (string.IsNullOrWhiteSpace(_vidPrompt))
+        {
+            _errorBanner = "Enter a prompt to generate video.";
+            return;
+        }
+
+        ParseSize(_vidSize, out int w, out int h, 512, 320);
+        _isBusy = true;
+        try
+        {
+            var res = await MediaClient.GenerateVideoAsync(new StudioVideoGenRequest
+            {
+                Prompt = _vidPrompt,
+                Width = w,
+                Height = h,
+                DurationSec = _vidDurationSec,
+                Fps = _vidFps,
+                Steps = _vidSteps,
+                Seed = _vidSeed,
+                Upscale = _vidUpscale,
+                Strength = _vidStrength,
+                FirstFrameBase64 = _videoSubMode is "i2v" or "flf2v" ? _vidFirstFrameB64 : null,
+                LastFrameBase64 = _videoSubMode == "flf2v" ? _vidLastFrameB64 : null
+            });
+            if (res.IsSuccess && res.Data != null)
+            {
+                _videoResult = res.Data;
+            }
+            else
+            {
+                _errorBanner = res.ErrorMessage ?? "Video generation failed.";
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task SynthesizeSpeechAsync()
+    {
+        _errorBanner = null;
+        if (string.IsNullOrWhiteSpace(_ttsText))
+        {
+            _errorBanner = "Enter text to synthesize speech.";
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            var res = await MediaClient.SynthesizeSpeechAsync(new StudioSpeechRequest
+            {
+                Text = _ttsText,
+                Voice = _ttsVoice,
+                Speed = _ttsSpeed,
+                Instructions = _ttsInstructions,
+                ReferenceAudioBase64 = _ttsRefAudioB64,
+                ReferenceText = _ttsRefText
+            });
+            if (res.IsSuccess && res.Data != null)
+            {
+                _speechResult = res.Data;
+            }
+            else
+            {
+                _errorBanner = res.ErrorMessage ?? "Speech synthesis failed.";
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task TranscribeAsync()
+    {
+        _errorBanner = null;
+        if (_sttAudioBytes.Length == 0)
+        {
+            _errorBanner = "Select an audio file to transcribe.";
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            var res = await MediaClient.TranscribeAudioAsync(new StudioTranscriptionRequest
+            {
+                AudioBytes = _sttAudioBytes,
+                FileName = _sttFileName ?? "audio.wav",
+                ContentType = _sttContentType,
+                Language = _sttLanguage,
+                ResponseFormat = _sttFormat
+            });
+            if (res.IsSuccess && res.Data != null)
+            {
+                _sttResult = res.Data;
+            }
+            else
+            {
+                _errorBanner = res.ErrorMessage ?? "Transcription failed.";
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task AnalyzeVisionAsync()
+    {
+        _errorBanner = null;
+        if (string.IsNullOrWhiteSpace(_visionImageB64))
+        {
+            _errorBanner = "Upload an image or use the last FLUX image first.";
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            var res = await MediaClient.AnalyzeVisionAsync(new StudioVisionRequest
+            {
+                Prompt = _visionPrompt,
+                ImageBase64 = _visionImageB64,
+                MimeType = _visionMimeType
+            });
+            if (res.IsSuccess && res.Data != null)
+            {
+                _visionResult = res.Data;
+            }
+            else
+            {
+                _errorBanner = res.ErrorMessage ?? "Vision analysis failed.";
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private void ClearFirstFrame()
+    {
+        _vidFirstFrameB64 = null;
+        _vidFirstFrameLabel = null;
+    }
+
+    private void ClearLastFrame()
+    {
+        _vidLastFrameB64 = null;
+        _vidLastFrameLabel = null;
+    }
+
+    private void UseLastFluxImageForVision()
+    {
+        if (string.IsNullOrWhiteSpace(MediaClient.LastGeneratedImageBase64))
+            return;
+        _visionImageB64 = MediaClient.LastGeneratedImageBase64;
+        _visionMimeType = "image/png";
+    }
+
+    private async Task OnFirstFrameSelectedAsync(InputFileChangeEventArgs e)
+    {
+        var (bytes, mime, name) = await ReadUploadedFileAsync(e.File, 20 * 1024 * 1024);
+        if (bytes != null)
+        {
+            _vidFirstFrameB64 = Convert.ToBase64String(bytes);
+            _vidFirstFrameLabel = name;
+        }
+    }
+
+    private async Task OnLastFrameSelectedAsync(InputFileChangeEventArgs e)
+    {
+        var (bytes, mime, name) = await ReadUploadedFileAsync(e.File, 20 * 1024 * 1024);
+        if (bytes != null)
+        {
+            _vidLastFrameB64 = Convert.ToBase64String(bytes);
+            _vidLastFrameLabel = name;
+        }
+    }
+
+    private async Task OnTtsRefAudioSelectedAsync(InputFileChangeEventArgs e)
+    {
+        var (bytes, _, name) = await ReadUploadedFileAsync(e.File, 20 * 1024 * 1024);
+        if (bytes != null)
+        {
+            _ttsRefAudioB64 = Convert.ToBase64String(bytes);
+            _ttsRefFileName = name;
+        }
+    }
+
+    private async Task OnSttFileSelectedAsync(InputFileChangeEventArgs e)
+    {
+        var (bytes, mime, name) = await ReadUploadedFileAsync(e.File, 50 * 1024 * 1024);
+        if (bytes != null)
+        {
+            _sttAudioBytes = bytes;
+            _sttContentType = string.IsNullOrWhiteSpace(mime) ? "audio/wav" : mime;
+            _sttFileName = name;
+        }
+    }
+
+    private async Task OnVisionImageSelectedAsync(InputFileChangeEventArgs e)
+    {
+        var (bytes, mime, _) = await ReadUploadedFileAsync(e.File, 20 * 1024 * 1024);
+        if (bytes != null)
+        {
+            _visionImageB64 = Convert.ToBase64String(bytes);
+            _visionMimeType = string.IsNullOrWhiteSpace(mime) ? "image/png" : mime;
+        }
+    }
+
+    private async Task<(byte[]? Bytes, string Mime, string Name)> ReadUploadedFileAsync(IBrowserFile file, long maxBytes)
+    {
+        try
+        {
+            using var stream = file.OpenReadStream(maxBytes);
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms);
+            return (ms.ToArray(), file.ContentType, Path.GetFileName(file.Name));
+        }
+        catch (Exception ex)
+        {
+            _errorBanner = $"Could not read file '{file.Name}': {ex.Message}";
+            return (null, "", file.Name);
+        }
+    }
+
+    private IReadOnlyList<string> GetAvailableVoices()
+    {
+        if (_capabilities?.Engines.TtsVoices is { Count: > 0 } voices)
+            return voices;
+        return new[] { "bella", "adam", "serena", "onyx", "nova" };
+    }
+
+    private string GetServerDotClass() => MediaClient.IsServerReachable switch
+    {
+        true => "online",
+        false => "offline",
+        _ => "starting"
+    };
+
+    private string GetServerStatusText() => MediaClient.IsServerReachable switch
+    {
+        true => "Glacier.Serve Connected",
+        false => "Glacier.Serve Offline",
+        _ => "Checking Glacier.Serve…"
+    };
+
+    private async Task SendTextToChat(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        await OnSendTextToChat.InvokeAsync(text);
+    }
+
+    private async Task CopyTextAsync(string text)
+    {
+        try { await JS.InvokeAsync<bool>("glacierStudio.copyText", text); } catch { }
+    }
+
+    private async Task DownloadFileAsync(string filename, string mimeType, string base64)
+    {
+        try { await JS.InvokeVoidAsync("glacierStudio.downloadBase64File", filename, mimeType, base64); } catch { }
+    }
+
+    private static void ParseSize(string raw, out int width, out int height, int defW, int defH)
+    {
+        width = defW;
+        height = defH;
+        string[] parts = (raw ?? "").Split('x', 'X');
+        if (parts.Length == 2 &&
+            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) &&
+            int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) &&
+            w > 0 && h > 0)
+        {
+            width = w;
+            height = h;
+        }
+    }
+
+    public void Dispose()
+    {
+        MediaClient.OnMediaStateChanged -= HandleMediaStateChanged;
+    }
+}

@@ -1,0 +1,544 @@
+@using System.Globalization
+@using System.Text.Json
+@using Glacier.Studio.Serialization
+@using Glacier.Studio.Services
+
+@{
+    var parse = GetParseResult();
+}
+
+@if (!parse.IsSuccess || parse.Spec == null)
+{
+    @if (parse.IsStreamingIncomplete)
+    {
+        <div class="gs-genui-card gs-genui-loading" data-testid="genui-loading">
+            <span class="gs-typing-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+            </span>
+            <span>Rendering interactive widget…</span>
+        </div>
+    }
+    else
+    {
+        <div class="gs-genui-card gs-genui-fallback" data-testid="genui-fallback" role="alert">
+            <div class="gs-genui-fallback-header">
+                <span class="gs-genui-badge rose">GenUI Fallback</span>
+                <span>@(parse.ErrorMessage ?? "Invalid generative UI block.")</span>
+            </div>
+            @if (!string.IsNullOrWhiteSpace(parse.RawJson))
+            {
+                <details class="gs-genui-raw-details">
+                    <summary>Show raw payload</summary>
+                    <pre class="gs-genui-raw-pre"><code>@TruncateRaw(parse.RawJson)</code></pre>
+                </details>
+            }
+        </div>
+    }
+}
+else
+{
+    var spec = parse.Spec;
+    <section class="gs-genui-card gs-genui-kind-@spec.Kind" data-testid="genui-@spec.Kind" aria-label="@(spec.Title ?? spec.Kind)">
+        @if (!string.IsNullOrWhiteSpace(spec.Title) || !string.IsNullOrWhiteSpace(spec.Subtitle))
+        {
+            <header class="gs-genui-header">
+                <div class="gs-genui-header-text">
+                    @if (!string.IsNullOrWhiteSpace(spec.Title))
+                    {
+                        <div class="gs-genui-title">@spec.Title</div>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(spec.Subtitle))
+                    {
+                        <div class="gs-genui-subtitle">@spec.Subtitle</div>
+                    }
+                </div>
+                <span class="gs-genui-kind-pill">@FormatKindLabel(spec.Kind)</span>
+            </header>
+        }
+
+        @switch (spec.Kind)
+        {
+            case "kpi-grid":
+                @RenderKpiGrid(spec)
+                break;
+
+            case "comparison-table":
+                @RenderComparisonTable(spec)
+                break;
+
+            case "bar-chart":
+                @RenderBarChart(spec)
+                break;
+
+            case "media-card":
+                @RenderMediaCard(spec)
+                break;
+
+            case "param-controls":
+                @RenderParamControls(spec)
+                break;
+        }
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public string RawJson { get; set; } = "";
+    [Parameter] public EventCallback<GenUiActionEvent> OnAction { get; set; }
+
+    private string? _lastRawJson;
+    private GenUiParseResult? _cachedParse;
+
+    private int? _sortColumnIndex;
+    private bool _sortAscending = true;
+    private readonly Dictionary<string, string?> _controlValues = new(StringComparer.OrdinalIgnoreCase);
+    private bool _controlsInitialized;
+    private string? _lastActionStatus;
+
+    private GenUiParseResult GetParseResult()
+    {
+        if (_cachedParse == null || !string.Equals(_lastRawJson, RawJson, StringComparison.Ordinal))
+        {
+            _lastRawJson = RawJson;
+            _cachedParse = GenUiSpecParser.Parse(RawJson);
+            _sortColumnIndex = null;
+            _sortAscending = true;
+            _controlsInitialized = false;
+            _controlValues.Clear();
+            _lastActionStatus = null;
+        }
+
+        if (!_controlsInitialized && _cachedParse.IsSuccess && _cachedParse.Spec?.Kind == "param-controls" && _cachedParse.Spec.Controls != null)
+        {
+            InitializeControlValues(_cachedParse.Spec.Controls);
+            _controlsInitialized = true;
+        }
+
+        return _cachedParse;
+    }
+
+    private void InitializeControlValues(List<GenUiControlDto> controls)
+    {
+        foreach (var ctrl in controls)
+        {
+            string id = string.IsNullOrWhiteSpace(ctrl.Id) ? ctrl.Label : ctrl.Id.Trim();
+            if (!string.IsNullOrWhiteSpace(ctrl.DefaultValue))
+            {
+                _controlValues[id] = ctrl.DefaultValue;
+            }
+            else if (string.Equals(ctrl.Type, "toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                _controlValues[id] = "false";
+            }
+            else if (string.Equals(ctrl.Type, "select", StringComparison.OrdinalIgnoreCase))
+            {
+                _controlValues[id] = ctrl.Options is { Count: > 0 } ? ctrl.Options[0] : "";
+            }
+            else
+            {
+                double minVal = ctrl.Min ?? 0;
+                _controlValues[id] = minVal.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+    }
+
+    private RenderFragment RenderKpiGrid(GenUiSpecDto spec) => __builder =>
+    {
+        <div class="gs-genui-kpi-grid" data-testid="genui-kpi-grid-items">
+            @foreach (var item in spec.Items ?? new List<GenUiKpiItemDto>())
+            {
+                string accent = GenUiSpecParser.SanitizeAccent(item.Accent);
+                <div class="gs-genui-kpi-tile accent-@accent">
+                    <div class="gs-genui-kpi-label">@item.Label</div>
+                    <div class="gs-genui-kpi-value">@item.Value</div>
+                    @if (!string.IsNullOrWhiteSpace(item.Delta))
+                    {
+                        <span class="gs-genui-badge @accent">@item.Delta</span>
+                    }
+                </div>
+            }
+        </div>
+    };
+
+    private RenderFragment RenderComparisonTable(GenUiSpecDto spec) => __builder =>
+    {
+        var cols = spec.Columns ?? new List<string>();
+        var rows = GetSortedRows(spec.Rows ?? new List<List<string>>());
+        <div class="gs-genui-table-wrap">
+            <table class="gs-genui-table" data-testid="genui-table">
+                <thead>
+                    <tr>
+                        @for (int c = 0; c < cols.Count; c++)
+                        {
+                            int colIdx = c;
+                            bool isSorted = _sortColumnIndex == colIdx;
+                            <th scope="col">
+                                <button type="button"
+                                        class="gs-genui-sort-btn @(isSorted ? "active" : "")"
+                                        data-testid="genui-sort-col-@colIdx"
+                                        @onclick="() => ToggleSortColumn(colIdx)">
+                                    <span>@cols[colIdx]</span>
+                                    <span class="gs-genui-sort-indicator" aria-hidden="true">
+                                        @(isSorted ? (_sortAscending ? "▲" : "▼") : "↕")
+                                    </span>
+                                </button>
+                            </th>
+                        }
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var row in rows)
+                    {
+                        <tr>
+                            @for (int c = 0; c < cols.Count; c++)
+                            {
+                                <td>@(c < row.Count ? row[c] : "")</td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    };
+
+    private RenderFragment RenderBarChart(GenUiSpecDto spec) => __builder =>
+    {
+        var bars = spec.Bars ?? new List<GenUiBarItemDto>();
+        double maxVal = bars.Count > 0 ? Math.Max(bars.Max(b => Math.Abs(b.Value)), 0.0001) : 1.0;
+        bool isVertical = string.Equals(spec.Orientation, "vertical", StringComparison.OrdinalIgnoreCase);
+        string unit = spec.Unit ?? "";
+
+        if (isVertical)
+        {
+            int count = Math.Max(bars.Count, 1);
+            int width = Math.Max(320, count * 76);
+            int height = 190;
+            int plotTop = 24;
+            int plotBottom = 148;
+            int plotHeight = plotBottom - plotTop;
+            double slotW = (double)(width - 24) / count;
+            double barW = Math.Min(42, slotW * 0.62);
+
+            <div class="gs-genui-chart-wrap">
+                <svg class="gs-genui-svg-chart" viewBox="0 0 @width @height" role="img" aria-label="@(spec.Title ?? "Bar chart")">
+                    <line x1="12" y1="@plotBottom" x2="@(width - 12)" y2="@plotBottom" stroke="var(--border-default)" stroke-width="1" />
+                    @for (int i = 0; i < bars.Count; i++)
+                    {
+                        var bar = bars[i];
+                        double ratio = Math.Clamp(Math.Abs(bar.Value) / maxVal, 0.0, 1.0);
+                        double bh = Math.Max(3, ratio * plotHeight);
+                        double cx = 12 + slotW * i + slotW / 2.0;
+                        double x = cx - barW / 2.0;
+                        double y = plotBottom - bh;
+                        string color = GenUiSpecParser.AccentHex(bar.Accent);
+                        string valText = FormatBarValue(bar.Value, unit);
+
+                        <g class="gs-genui-bar-group">
+                            <rect x="@FmtNum(x)" y="@FmtNum(y)" width="@FmtNum(barW)" height="@FmtNum(bh)" rx="4" fill="@color" />
+                            <text x="@FmtNum(cx)" y="@FmtNum(y - 6)" text-anchor="middle" class="gs-genui-chart-val">@valText</text>
+                            <text x="@FmtNum(cx)" y="@(plotBottom + 16)" text-anchor="middle" class="gs-genui-chart-label">@TruncateLabel(bar.Label, 12)</text>
+                        </g>
+                    }
+                </svg>
+            </div>
+        }
+        else
+        {
+            int rowH = 34;
+            int height = Math.Max(46, bars.Count * rowH + 12);
+            int width = 460;
+            int labelW = 132;
+            int valueW = 78;
+            int trackX = labelW + 8;
+            int trackW = width - trackX - valueW - 8;
+
+            <div class="gs-genui-chart-wrap">
+                <svg class="gs-genui-svg-chart" viewBox="0 0 @width @height" role="img" aria-label="@(spec.Title ?? "Bar chart")">
+                    @for (int i = 0; i < bars.Count; i++)
+                    {
+                        var bar = bars[i];
+                        double y = 8 + i * rowH;
+                        double ratio = Math.Clamp(Math.Abs(bar.Value) / maxVal, 0.0, 1.0);
+                        double bw = Math.Max(4, ratio * trackW);
+                        string color = GenUiSpecParser.AccentHex(bar.Accent);
+                        string valText = FormatBarValue(bar.Value, unit);
+
+                        <g class="gs-genui-bar-group">
+                            <text x="@labelW" y="@FmtNum(y + 17)" text-anchor="end" class="gs-genui-chart-label">@TruncateLabel(bar.Label, 19)</text>
+                            <rect x="@trackX" y="@FmtNum(y + 5)" width="@trackW" height="18" rx="4" fill="var(--bg-code)" />
+                            <rect x="@trackX" y="@FmtNum(y + 5)" width="@FmtNum(bw)" height="18" rx="4" fill="@color" />
+                            <text x="@(trackX + trackW + 8)" y="@FmtNum(y + 17)" text-anchor="start" class="gs-genui-chart-val">@valText</text>
+                        </g>
+                    }
+                </svg>
+            </div>
+        }
+    };
+
+    private RenderFragment RenderMediaCard(GenUiSpecDto spec) => __builder =>
+    {
+        var media = spec.Media!;
+        string? safeSrc = GenUiSpecParser.ResolveSafeMediaSource(media);
+        string kind = (media.Kind ?? "image").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(safeSrc))
+        {
+            <div class="gs-genui-fallback-header">Media source rejected by security policy.</div>
+            return;
+        }
+
+        <div class="gs-genui-media-body">
+            @if (kind == "video")
+            {
+                <video class="gs-genui-media-el" controls preload="metadata" src="@safeSrc"></video>
+            }
+            else if (kind == "audio")
+            {
+                <audio class="gs-genui-audio-el" controls preload="metadata" src="@safeSrc"></audio>
+            }
+            else
+            {
+                <img class="gs-genui-media-el" src="@safeSrc" alt="@(media.Caption ?? spec.Title ?? "Generated image")" />
+            }
+
+            <div class="gs-genui-media-meta">
+                @if (!string.IsNullOrWhiteSpace(media.Caption))
+                {
+                    <div class="gs-genui-media-caption">@media.Caption</div>
+                }
+                <div class="gs-genui-media-pills">
+                    @if (media.Width is > 0 && media.Height is > 0)
+                    {
+                        <span class="gs-genui-meta-pill">@($"{media.Width}x{media.Height}")</span>
+                    }
+                    @if (media.DurationSec is > 0)
+                    {
+                        <span class="gs-genui-meta-pill">@($"{media.DurationSec.Value:F1}s")</span>
+                    }
+                    @if (media.LatencyMs is > 0)
+                    {
+                        <span class="gs-genui-meta-pill cyan">@($"{media.LatencyMs.Value} ms")</span>
+                    }
+                </div>
+            </div>
+
+            <div class="gs-genui-media-actions">
+                @if (kind == "image")
+                {
+                    <button type="button"
+                            class="gs-genui-action-btn primary"
+                            data-testid="genui-animate-ltx2-btn"
+                            @onclick='() => DispatchMediaActionAsync(media, "animate-i2v", "video", safeSrc)'>
+                        Animate in LTX-2 (I2V)
+                    </button>
+                }
+                <button type="button"
+                        class="gs-genui-action-btn"
+                        data-testid="genui-send-studio-btn"
+                        @onclick='() => DispatchMediaActionAsync(media, "send-to-studio", MapMediaKindToStudioMode(kind), safeSrc)'>
+                    Send to Studio
+                </button>
+            </div>
+        </div>
+    };
+
+    private RenderFragment RenderParamControls(GenUiSpecDto spec) => __builder =>
+    {
+        var controls = spec.Controls ?? new List<GenUiControlDto>();
+        var action = spec.Action ?? new GenUiActionDto();
+
+        <div class="gs-genui-controls">
+            @foreach (var ctrl in controls)
+            {
+                string id = string.IsNullOrWhiteSpace(ctrl.Id) ? ctrl.Label : ctrl.Id.Trim();
+                string type = (ctrl.Type ?? "slider").Trim().ToLowerInvariant();
+                string currentVal = _controlValues.TryGetValue(id, out string? v) ? (v ?? "") : "";
+
+                <div class="gs-genui-control-row" data-testid="genui-control-@id">
+                    <div class="gs-genui-control-label-row">
+                        <label for="genui-ctrl-@id">@ctrl.Label</label>
+                        @if (type != "toggle")
+                        {
+                            <span class="gs-genui-control-value">@currentVal@(string.IsNullOrEmpty(ctrl.Unit) ? "" : $" {ctrl.Unit}")</span>
+                        }
+                    </div>
+
+                    @if (type == "toggle")
+                    {
+                        bool isChecked = string.Equals(currentVal, "true", StringComparison.OrdinalIgnoreCase);
+                        <label class="gs-genui-toggle-wrap">
+                            <input id="genui-ctrl-@id"
+                                   type="checkbox"
+                                   checked="@isChecked"
+                                   @onchange='(e) => _controlValues[id] = (e.Value is bool b && b) ? "true" : "false"' />
+                            <span>@(isChecked ? "Enabled" : "Disabled")</span>
+                        </label>
+                    }
+                    else if (type == "select")
+                    {
+                        <select id="genui-ctrl-@id"
+                                class="gs-genui-select"
+                                value="@currentVal"
+                                @onchange='(e) => _controlValues[id] = e.Value?.ToString() ?? ""'>
+                            @foreach (var opt in ctrl.Options ?? new List<string>())
+                            {
+                                <option value="@opt">@opt</option>
+                            }
+                        </select>
+                    }
+                    else
+                    {
+                        double min = ctrl.Min ?? 0;
+                        double max = ctrl.Max ?? 100;
+                        double step = ctrl.Step is > 0 ? ctrl.Step.Value : 1;
+                        <input id="genui-ctrl-@id"
+                               type="range"
+                               class="gs-genui-slider"
+                               min="@FmtNum(min)"
+                               max="@FmtNum(max)"
+                               step="@FmtNum(step)"
+                               value="@currentVal"
+                               @oninput="(e) => _controlValues[id] = e.Value?.ToString() ?? currentVal" />
+                    }
+                </div>
+            }
+
+            <div class="gs-genui-controls-footer">
+                <button type="button"
+                        class="gs-genui-action-btn primary"
+                        data-testid="genui-controls-apply-btn"
+                        @onclick="() => DispatchControlActionAsync(action)">
+                    @(string.IsNullOrWhiteSpace(action.Label) ? "Apply Parameters" : action.Label)
+                </button>
+                @if (!string.IsNullOrEmpty(_lastActionStatus))
+                {
+                    <span class="gs-genui-action-status">@_lastActionStatus</span>
+                }
+            </div>
+        </div>
+    };
+
+    private void ToggleSortColumn(int colIdx)
+    {
+        if (_sortColumnIndex == colIdx)
+        {
+            _sortAscending = !_sortAscending;
+        }
+        else
+        {
+            _sortColumnIndex = colIdx;
+            _sortAscending = true;
+        }
+    }
+
+    private List<List<string>> GetSortedRows(List<List<string>> rows)
+    {
+        if (_sortColumnIndex is not int idx)
+            return rows;
+
+        IEnumerable<List<string>> ordered = _sortAscending
+            ? rows.OrderBy(r => GetSortKey(r, idx), GenUiCellComparer.Instance)
+            : rows.OrderByDescending(r => GetSortKey(r, idx), GenUiCellComparer.Instance);
+        return ordered.ToList();
+    }
+
+    private static string GetSortKey(List<string> row, int colIdx) =>
+        colIdx >= 0 && colIdx < row.Count ? (row[colIdx] ?? "") : "";
+
+    private sealed class GenUiCellComparer : IComparer<string>
+    {
+        public static readonly GenUiCellComparer Instance = new();
+
+        public int Compare(string? x, string? y)
+        {
+            string sx = (x ?? "").Trim();
+            string sy = (y ?? "").Trim();
+            if (TryParseLeadingNumber(sx, out double nx) && TryParseLeadingNumber(sy, out double ny))
+            {
+                return nx.CompareTo(ny);
+            }
+            return string.Compare(sx, sy, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryParseLeadingNumber(string s, out double val)
+        {
+            val = 0;
+            if (string.IsNullOrEmpty(s)) return false;
+            int end = 0;
+            while (end < s.Length && (char.IsDigit(s[end]) || s[end] is '.' or '-' or '+' or ','))
+            {
+                end++;
+            }
+            if (end == 0) return false;
+            string numPart = s[..end].Replace(",", "", StringComparison.Ordinal);
+            return double.TryParse(numPart, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+        }
+    }
+
+    private async Task DispatchMediaActionAsync(GenUiMediaDto media, string actionId, string studioMode, string safeSrc)
+    {
+        var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["media_kind"] = media.Kind,
+            ["mime_type"] = media.MimeType ?? "",
+            ["prompt"] = media.Prompt ?? media.Caption ?? "",
+            ["data_b64"] = !string.IsNullOrWhiteSpace(media.DataB64) ? media.DataB64 : safeSrc
+        };
+
+        var payload = new GenUiActionPayloadDto
+        {
+            ActionId = actionId,
+            Target = "studio",
+            StudioMode = studioMode,
+            Values = values
+        };
+        string json = JsonSerializer.Serialize(payload, StudioJsonContext.Default.GenUiActionPayloadDto);
+        await OnAction.InvokeAsync(new GenUiActionEvent(actionId, "studio", studioMode, json, media.Prompt, values));
+    }
+
+    private async Task DispatchControlActionAsync(GenUiActionDto action)
+    {
+        var snapshot = new Dictionary<string, string?>(_controlValues, StringComparer.OrdinalIgnoreCase);
+        string target = string.Equals(action.Target, "studio", StringComparison.OrdinalIgnoreCase) ? "studio" : "chat";
+        var payload = new GenUiActionPayloadDto
+        {
+            ActionId = string.IsNullOrWhiteSpace(action.Id) ? "apply" : action.Id,
+            Target = target,
+            StudioMode = action.StudioMode,
+            Values = snapshot
+        };
+        string json = JsonSerializer.Serialize(payload, StudioJsonContext.Default.GenUiActionPayloadDto);
+        string prompt = GenUiSpecParser.ApplyPromptTemplate(action.PromptTemplate, snapshot);
+        _lastActionStatus = target == "studio" ? "Sent to Media Studio" : "Applied to chat";
+        await OnAction.InvokeAsync(new GenUiActionEvent(payload.ActionId, target, action.StudioMode, json, prompt, snapshot));
+    }
+
+    private static string MapMediaKindToStudioMode(string kind) => kind switch
+    {
+        "video" => "video",
+        "audio" => "speech",
+        _ => "image"
+    };
+
+    private static string FormatKindLabel(string kind) => kind switch
+    {
+        "kpi-grid" => "KPI",
+        "comparison-table" => "Table",
+        "bar-chart" => "Chart",
+        "media-card" => "Media",
+        "param-controls" => "Controls",
+        _ => kind
+    };
+
+    private static string FormatBarValue(double v, string unit)
+    {
+        string num = Math.Abs(v) >= 100 ? v.ToString("F0", CultureInfo.InvariantCulture) : v.ToString("F1", CultureInfo.InvariantCulture);
+        return string.IsNullOrWhiteSpace(unit) ? num : $"{num}{unit}";
+    }
+
+    private static string FmtNum(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private static string TruncateLabel(string s, int max) =>
+        string.IsNullOrEmpty(s) ? "" : (s.Length > max ? s[..(max - 1)] + "…" : s);
+
+    private static string TruncateRaw(string s) =>
+        s.Length > 1200 ? s[..1197] + "…" : s;
+}

@@ -56,6 +56,15 @@
             {
                 <button type="button"
                         role="tab"
+                        data-tab="media"
+                        aria-selected="@(StudioState.ActiveRightTab == "media")"
+                        class="gs-aux-tab gs-aux-tab-secondary @(StudioState.ActiveRightTab == "media" ? "active" : "")"
+                        @onclick='() => SelectTab("media")'>
+                    <span>Media</span>
+                </button>
+
+                <button type="button"
+                        role="tab"
                         data-tab="graph"
                         aria-selected="@(StudioState.ActiveRightTab == "graph")"
                         class="gs-aux-tab gs-aux-tab-secondary @(StudioState.ActiveRightTab == "graph" ? "active" : "")"
@@ -153,6 +162,10 @@
         {
             <TerminalTab />
         }
+        else if (StudioState.ActiveRightTab == "media")
+        {
+            <MediaStudioTab OnSendTextToChat="OnSendTextToChat" />
+        }
         else if (StudioState.ActiveRightTab == "graph")
         {
             <KnowledgeGraphTab />
@@ -178,10 +191,11 @@
     [Parameter] public EventCallback<string> OnOpenSettings { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnCancelExecution { get; set; }
+    [Parameter] public EventCallback<string> OnSendTextToChat { get; set; }
 
     private bool IsAdvancedTabsVisible() =>
         StudioState.ShowAdvancedDrawerTabs ||
-        StudioState.ActiveRightTab is "graph" or "telemetry";
+        StudioState.ActiveRightTab is "media" or "graph" or "telemetry";
 
     private void SelectTab(string tab)
     {
@@ -193,7 +207,7 @@
     {
         bool next = !StudioState.ShowAdvancedDrawerTabs;
         StudioState.ShowAdvancedDrawerTabs = next;
-        if (!next && StudioState.ActiveRightTab is "graph" or "telemetry")
+        if (!next && StudioState.ActiveRightTab is "media" or "graph" or "telemetry")
         {
             StudioState.ActiveRightTab = "agents";
             StudioState.NotifyStateChanged();

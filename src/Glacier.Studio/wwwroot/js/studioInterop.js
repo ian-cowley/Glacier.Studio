@@ -137,10 +137,41 @@ window.glacierStudio = (() => {
         }
     }
 
+    function downloadBase64File(filename, mimeType, base64) {
+        if (!base64 || !filename) return false;
+        const allowedMimes = new Set([
+            "image/png", "image/jpeg", "image/webp", "image/gif",
+            "video/mp4", "video/webm",
+            "audio/wav", "audio/x-wav", "audio/mpeg", "audio/ogg"
+        ]);
+        const safeMime = allowedMimes.has((mimeType || "").toLowerCase()) ? mimeType : "application/octet-stream";
+        const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+        try {
+            const binary = atob(base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+            const blob = new Blob([bytes], { type: safeMime });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = safeName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     return {
         setZoom,
         applyAppearance,
         copyText,
+        downloadBase64File,
         scrollToHeading,
         scrollToBottom,
         isScrolledNearBottom,
