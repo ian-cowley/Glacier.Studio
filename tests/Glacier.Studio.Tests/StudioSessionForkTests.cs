@@ -350,13 +350,13 @@ public sealed class StudioSessionForkTests : IDisposable
     }
 
     [Fact]
-    public void GlacierStudioMain_ClickingForkButtonOnEarlierTurn_CreatesLinkedForkSession()
+    public async Task GlacierStudioMain_ClickingForkButtonOnEarlierTurn_CreatesLinkedForkSession()
     {
         var (ctx, state) = CreateUiContext();
         using var bunit = ctx;
         var source = SeedMultiTurnSession(state, "Main Thread");
 
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Turns: [0]=msg-u1, [1]=msg-a1, [2]=msg-u2, [3]=msg-a2
         var forkButtons = cut.FindAll("[data-testid='fork-turn-btn']");

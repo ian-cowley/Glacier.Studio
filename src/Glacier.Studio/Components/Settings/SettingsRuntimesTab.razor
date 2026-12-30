@@ -21,7 +21,7 @@
             }
             @foreach (var m in RuntimeLauncher.AvailableModels)
             {
-                <option value="@m.FullPath">@m.DisplayName</option>
+                <option @key="m.FullPath" value="@m.FullPath">@m.DisplayName</option>
             }
         </select>
     </div>
@@ -40,7 +40,7 @@
                     <option value="auto">auto (Fastest GPU)</option>
                     @foreach (var d in Devices.Where(d => !d.IsNpu))
                     {
-                        <option value="@d.Id">@d.Id (@d.DedicatedVramGb.ToString("F1") GB)</option>
+                        <option @key="d.Id" value="@d.Id">@d.Id (@d.DedicatedVramGb.ToString("F1") GB)</option>
                     }
                     <option value="cpu">cpu</option>
                 </select>
