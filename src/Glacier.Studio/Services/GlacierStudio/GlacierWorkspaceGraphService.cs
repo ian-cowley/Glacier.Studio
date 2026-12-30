@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Graph.CodeGraph;
 using Glacier.Graph.Storage;
 using Glacier.Graph.Traversal;
 using Glacier.Inference.Hardware;
@@ -81,6 +82,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
 
     private GraphStore _graph;
     private string _workspaceRoot;
+    private CodeGraphIndexStats? _lastCodeGraphStats;
     private readonly WorkspaceRagOptions _options;
     private readonly ConcurrentDictionary<string, DateTime> _indexedFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _indexedFileHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -129,6 +131,7 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
     public GraphStore Store { get { lock (_graphLock) return _graph; } }
     public int NodeCount { get { lock (_graphLock) return _graph.NodeCount; } }
     public int EdgeCount { get { lock (_graphLock) return _graph.EdgeCount; } }
+    public CodeGraphIndexStats? LastCodeGraphStats => Volatile.Read(ref _lastCodeGraphStats);
     public string WorkspaceRoot { get { lock (_BootstrapLock) return _workspaceRoot; } }
     public bool IsIndexing => Volatile.Read(ref _indexingCount) > 0;
     public event Action? OnIndexingStateChanged;
@@ -1007,10 +1010,100 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Incrementally refreshes the workspace structural <see cref="CodeGraphIndexer"/> index using
+    /// Pillar 23 SHA-256 + <c>git diff</c> delta detection and cross-repo <c>.csproj</c> manifest scanning
+    /// (with no 250-file structural cap; semantic vector chunking remains bounded by <see cref="WorkspaceRagOptions.MaxWorkspaceFilesToIndex"/>).
+    /// </summary>
+    public CodeGraphIndexStats RefreshCodeGraphIncremental(string? semanticOverlayPath = null)
+    {
+        EnsureBootstrapped();
+        string rootSnapshot = WorkspaceRoot;
+        var opts = new CodeGraphIndexOptions
+        {
+            Incremental = true,
+            IncludeWorkspaceManifest = true,
+            MaxFiles = int.MaxValue,
+            SemanticOverlayPath = semanticOverlayPath
+        };
+
+        CodeGraphIndexStats stats;
+        lock (_graphLock)
+        {
+            stats = CodeGraphIndexer.IndexDirectoryIncremental(rootSnapshot, _graph, opts);
+        }
+        Volatile.Write(ref _lastCodeGraphStats, stats);
+        return stats;
+    }
+
+    /// <summary>
+    /// Computes cross-repo reverse-dependency blast radius via Pillar 23 <see cref="CodeGraphQuery.FindImpact"/>,
+    /// including <c>depends_on_repo</c> / <c>depended_on_by_repo</c> edges from <c>WorkspaceManifestScanner</c>.
+    /// </summary>
+    public CodeImpactReport QueryCodeImpact(string target, int maxDepth = 3, int limit = 30)
+    {
+        EnsureBootstrapped();
+        lock (_graphLock)
+        {
+            return CodeGraphQuery.FindImpact(_graph, target, maxDepth, limit);
+        }
+    }
+
+    /// <summary>
+    /// Finds callers, referrers, and implementors via Pillar 23 <see cref="CodeGraphQuery.FindCallers"/>,
+    /// preserving <c>semantic</c> vs <c>heuristic</c> edge confidence metadata.
+    /// </summary>
+    public (List<CodeSymbolInfo> Roots, List<CodeCallerHit> Callers) FindCodeCallers(
+        string symbolQuery,
+        int maxDepth = 2,
+        int limit = 20)
+    {
+        EnsureBootstrapped();
+        lock (_graphLock)
+        {
+            return CodeGraphQuery.FindCallers(_graph, symbolQuery, maxDepth, limit);
+        }
+    }
+
     private void BootstrapWorkspaceTopology(GraphStore graph, string workspaceRoot, CancellationToken ct)
     {
         if (!Directory.Exists(workspaceRoot)) return;
 
+        // 1. Pillar 23 CodeGraph v2: full/incremental workspace structural index + cross-repo .csproj manifest
+        //    (no 250-file structural cap; preserves semantic vs heuristic edge confidence).
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var cgOpts = new CodeGraphIndexOptions
+            {
+                Incremental = true,
+                IncludeWorkspaceManifest = true,
+                MaxFiles = int.MaxValue
+            };
+            CodeGraphIndexStats cgStats;
+            if (ReferenceEquals(graph, _graph))
+            {
+                lock (_graphLock)
+                {
+                    cgStats = CodeGraphIndexer.IndexDirectoryIncremental(workspaceRoot, graph, cgOpts);
+                }
+            }
+            else
+            {
+                cgStats = CodeGraphIndexer.IndexDirectoryIncremental(workspaceRoot, graph, cgOpts);
+            }
+            Volatile.Write(ref _lastCodeGraphStats, cgStats);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[GlacierWorkspaceGraphService] CodeGraph v2 bootstrap warning: {ex.Message}");
+        }
+
+        // 2. Preserve top-level Workspace -> project_dir / documentation topology edges for existing Studio UI & queries.
         lock (_graphLock)
         {
             graph.AddNode("Workspace", $"root:{workspaceRoot}");
@@ -1086,28 +1179,6 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                                 {
                                     graph.AddNode(refProjName, "kind:assembly");
                                     graph.AddEdge(projName, refProjName, "DEPENDS_ON");
-                                }
-                            }
-                        }
-                    }
-
-                    string? csprojDir = Path.GetDirectoryName(csproj);
-                    if (!string.IsNullOrEmpty(csprojDir) && Directory.Exists(csprojDir))
-                    {
-                        foreach (var csFile in EnumerateFilesPruned(csprojDir, f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase), 80, ct))
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            string relCs = NormalizeRelativePath(csFile);
-                            string fileStem = Path.GetFileNameWithoutExtension(csFile);
-                            lock (_graphLock)
-                            {
-                                graph.AddNode(relCs, $"kind:source_file|stem:{fileStem}");
-                                graph.AddEdge(projName, relCs, "CONTAINS_SOURCE");
-
-                                if (!fileStem.Contains('.'))
-                                {
-                                    graph.AddNode(fileStem, $"kind:symbol|file:{relCs}");
-                                    graph.AddEdge(fileStem, relCs, "DEFINED_IN");
                                 }
                             }
                         }
@@ -1414,6 +1485,17 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
                 foreach (var fact in projectTypeFacts)
                 {
                     sb.AppendLine(fact);
+                }
+            }
+
+            // Pillar 23 CodeGraph v2: surface cross-repo impact & semantic/heuristic callers when available
+            var impact = CodeGraphQuery.FindImpact(_graph, targetQuery, maxDepth: 2, limit: 12);
+            if (impact.AffectedSymbols.Count > 0)
+            {
+                sb.AppendLine($"- **CodeGraph v2 Impact (`{targetQuery}`)**:");
+                foreach (var hit in impact.AffectedSymbols.Take(8))
+                {
+                    sb.AppendLine($"  - `{hit.Symbol.QualifiedName}` ({hit.Symbol.Kind}, `{hit.Relation}`, conf=`{hit.Confidence}`, depth={hit.Depth})");
                 }
             }
 
@@ -2256,10 +2338,19 @@ public sealed class GlacierWorkspaceGraphService : IDisposable
             return;
 
         try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+        Task? pendingBootstrap;
         lock (_BootstrapLock)
         {
             try { _workspaceCts.Cancel(); } catch (ObjectDisposedException) { }
             try { _workspaceCts.Dispose(); } catch (ObjectDisposedException) { }
+            pendingBootstrap = _bootstrapTask;
+        }
+
+        // Wait briefly for any in-flight background bootstrap to release OS file handles
+        // (e.g. CodeGraphIndexer reading .cs files) before callers delete temp workspaces.
+        if (pendingBootstrap is { IsCompleted: false })
+        {
+            try { pendingBootstrap.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
         }
 
         lock (_indexLock)

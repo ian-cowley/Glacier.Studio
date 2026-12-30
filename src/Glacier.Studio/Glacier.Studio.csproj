@@ -65,6 +65,9 @@
 
     <ProjectReference Include="../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj" Condition="Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
     <PackageReference Include="Glacier.MemEx" Condition="!Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Pdf/src/Glacier.Pdf/Glacier.Pdf.csproj" Condition="Exists('../../../Glacier.Pdf/src/Glacier.Pdf/Glacier.Pdf.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Pdf" Condition="!Exists('../../../Glacier.Pdf/src/Glacier.Pdf/Glacier.Pdf.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
   </ItemGroup>
 
   <ItemGroup>

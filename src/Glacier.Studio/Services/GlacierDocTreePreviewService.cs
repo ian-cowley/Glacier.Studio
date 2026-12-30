@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Glacier.DocTree.Core;
 using Glacier.DocTree.Parser;
+using Glacier.Pdf.Markdown;
 
 namespace Glacier.Studio.Services;
 
@@ -193,8 +194,16 @@ public class GlacierDocTreePreviewService
             if (!File.Exists(candidate))
                 return;
 
-            var (content, isBinary, isTruncated) = ReadBoundedTextFile(candidate);
             string title = Path.GetFileName(candidate);
+            if (Path.GetExtension(candidate).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                var pdfPreview = BuildPdfPreviewModel(title, candidate);
+                Volatile.Write(ref _activeDocument, pdfPreview);
+                OnDocumentChanged?.Invoke();
+                return;
+            }
+
+            var (content, isBinary, isTruncated) = ReadBoundedTextFile(candidate);
             if (isBinary)
             {
                 SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate, isTruncated: false, isBinary: true);
@@ -227,10 +236,19 @@ public class GlacierDocTreePreviewService
             if (!File.Exists(candidate))
                 return;
 
+            string title = Path.GetFileName(candidate);
+            if (Path.GetExtension(candidate).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            {
+                var pdfPreview = await Task.Run(() => BuildPdfPreviewModel(title, candidate), ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                Volatile.Write(ref _activeDocument, pdfPreview);
+                OnDocumentChanged?.Invoke();
+                return;
+            }
+
             var (content, isBinary, isTruncated) = await ReadBoundedTextFileAsync(candidate, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
-            string title = Path.GetFileName(candidate);
             if (isBinary)
             {
                 SetDocument(title, $"> **Binary file preview suppressed** (`{title}` contains non-text binary bytes).", candidate, isTruncated: false, isBinary: true);
@@ -368,6 +386,55 @@ public class GlacierDocTreePreviewService
         // 3. Render formatted HTML with heading anchors and resolved workspace images
         preview.FormattedHtml = RenderFormattedDocument(safeContent, preview.Outline, filePath);
         return preview;
+    }
+
+    /// <summary>
+    /// Converts a PDF file using Pillar 23 <see cref="DocumentMarkdownConverter"/> (zero-Python),
+    /// surfacing low-token Markdown along with <see cref="DocumentPreviewModel.RequiresImageInput"/>
+    /// triage flags for scanned or chart-heavy pages.
+    /// </summary>
+    public static DocumentMarkdownResult ConvertPdfWithTriage(string fullPath)
+    {
+        return DocumentMarkdownConverter.ConvertFile(fullPath, new DocumentMarkdownOptions
+        {
+            IncludeFrontmatter = true,
+            IncludePageHeaders = true
+        });
+    }
+
+    private DocumentPreviewModel BuildPdfPreviewModel(string title, string candidate)
+    {
+        try
+        {
+            DocumentMarkdownResult result = ConvertPdfWithTriage(candidate);
+            List<int> imagePages = result.PagesRequiringImageInput?.ToList() ?? new List<int>();
+            bool requiresImage = imagePages.Count > 0;
+            string? summary = requiresImage
+                ? $"RequiresImageInput: pages [{string.Join(", ", imagePages)}] flagged as scanned/chart-heavy; inspect visually as images."
+                : $"Pure text/table PDF converted to low-token Markdown ({result.EstimatedTokenSavingsPercent:F1}% est. token reduction).";
+
+            string markdown = result.Markdown ?? "";
+            if (requiresImage && !markdown.Contains("RequiresImageInput", StringComparison.OrdinalIgnoreCase))
+            {
+                markdown = $"> **PDF Visual Triage (`RequiresImageInput: true`)**: Pages `[{string.Join(", ", imagePages)}]` contain scanned images or dense vector charts and should be reviewed as page images.\n\n" + markdown;
+            }
+
+            var preview = BuildPreviewModel(title, markdown, candidate, isTruncated: false, isBinary: false);
+            preview.RequiresImageInput = requiresImage;
+            preview.PagesRequiringImageInput = imagePages;
+            preview.PdfTokenReductionPercent = result.EstimatedTokenSavingsPercent;
+            preview.PdfTriageSummary = summary;
+            return preview;
+        }
+        catch (Exception ex)
+        {
+            return BuildPreviewModel(
+                title,
+                $"> **PDF conversion fallback**: Failed to extract Markdown from `{title}` ({ex.Message}).",
+                candidate,
+                isTruncated: false,
+                isBinary: true);
+        }
     }
 
     public List<string> GetWorkspaceAvailableFiles()
