@@ -107,14 +107,6 @@ public sealed class StudioUpgradesUiTests : IDisposable
         return (ctx, state, docPreview, engine);
     }
 
-    private static async Task<IRenderedComponent<GlacierStudioMain>> RenderSettledStudioAsync(TestContext bunit)
-    {
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
-        await cut.Instance.WaitForStartupTasksAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        await cut.InvokeAsync(() => { });
-        return cut;
-    }
-
     [Fact]
     public async Task Composer_QuickControls_TargetPopover_ApprovalPill_ContextPill_Mentions_And_SkillSlashWork()
     {
@@ -136,7 +128,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
 
         var (ctx, state, _, _) = CreateContext();
         using var bunit = ctx;
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Minimal-focus negative contracts preserved
         Assert.Empty(cut.FindAll("select.gs-composer-model-select"));
@@ -189,7 +181,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
     public async Task GlacierStudioMain_ConcurrentBackgroundStateBursts_DoNotDropTargetPopoverClickOrThrowOnDispose()
     {
         var (ctx, state, _, _) = CreateContext();
-        var cut = await RenderSettledStudioAsync(ctx);
+        var cut = await ctx.RenderSettledStudioAsync();
 
         using var burstCts = new CancellationTokenSource();
         Task burstTask = Task.Run(async () =>
@@ -238,7 +230,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
         state.RecordTouchedFile("src/Demo.cs");
         state.OpenRightPanel("doc");
 
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Default: Outline visible, Tree collapsed
         Assert.NotEmpty(cut.FindAll(".gs-doc-outline"));
@@ -281,7 +273,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
         state.Sessions[0].Messages.Add(new ChatMessage { Role = "user", Content = "Optimize Span parser" });
 
         state.OpenMemoryModal("curated");
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         Assert.NotEmpty(cut.FindAll("[data-testid='memory-modal']"));
         cut.Find("[data-testid='user-memory-textarea']").Input("Always use TreatWarningsAsErrors.");
@@ -324,7 +316,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
     {
         var (ctx, state, _, _) = CreateContext();
         using var bunit = ctx;
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Compact HUD mode adds .compact-hud class and auto-collapses sidebar
         Assert.DoesNotContain("compact-hud", cut.Find(".gs-container").ClassName);
@@ -353,7 +345,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
     {
         var (ctx, _, _, _) = CreateContext();
         using var bunit = ctx;
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         Assert.NotNull(cut.Find(".gs-brand-mark svg.gs-crest"));
         Assert.Equal("Glacier Studio", cut.Find(".gs-brand-title").TextContent.Trim());
@@ -392,7 +384,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
         using var bunit = ctx;
         await docPreview.LoadFileAsync("src/Tracked.cs");
         state.OpenRightPanel("doc");
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         await cut.InvokeAsync(() => cut.Find("[data-testid='doc-diff-toggle']").Click());
         cut.WaitForAssertion(() =>
@@ -429,7 +421,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
 
         await state.MemoryService.RememberAsync("Use StudioJsonContext for AOT serialization.", ["StudioJsonContext"], ["AOT"]);
         state.OpenMemoryModal("traces");
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Consolidate traces -> stages into MEMORY.md draft & switches to curated
         cut.Find("[data-testid='consolidate-traces-btn']").Click();
@@ -473,7 +465,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
         var (ctx, state, _, _) = CreateContext();
         using var bunit = ctx;
         state.OpenSettingsModal("runtimes");
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         await cut.InvokeAsync(() => cut.Find("[data-testid='npu-memory-embeddings-toggle']").Change(true));
         Assert.True(state.EnableNpuMemoryEmbeddings);
@@ -556,7 +548,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
             // Switch active back to Today session so Yesterday & OtherRepo start collapsed
             state.SwitchSession(activeToday.Id);
 
-            var cut = await RenderSettledStudioAsync(bunit);
+            var cut = await bunit.RenderSettledStudioAsync();
 
             var projectHeaders = cut.FindAll("[data-testid='history-project-toggle']");
             Assert.Equal(2, projectHeaders.Count);
@@ -604,7 +596,7 @@ public sealed class StudioUpgradesUiTests : IDisposable
         old3.UpdatedAt = DateTime.Now.AddDays(-1);
         state.SwitchSession(keep.Id);
 
-        var cut = await RenderSettledStudioAsync(bunit);
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Enter selection mode and filter by "Scratch"
         cut.Find("[data-testid='history-select-mode-btn']").Click();

@@ -151,11 +151,11 @@ public sealed class GlacierStudioWorkspaceAndZoomTests : IDisposable
     }
 
     [Fact]
-    public void Ui_ProjectsSwitcherAndZoomControls_UpdateStateAndDom()
+    public async Task Ui_ProjectsSwitcherAndZoomControls_UpdateStateAndDom()
     {
         var state = new GlacierStudioState(_projectA);
         using var ctx = CreateTestContext(state);
-        var cut = ctx.RenderComponent<GlacierStudioMain>();
+        var cut = await ctx.RenderSettledStudioAsync();
 
         // Workspace picker lives in the top-left of the middle chat header (not sidebar footer)
         Assert.NotEmpty(cut.FindAll(".gs-chat-header .gs-workspace-pill"));
@@ -181,14 +181,14 @@ public sealed class GlacierStudioWorkspaceAndZoomTests : IDisposable
     }
 
     [Fact]
-    public void Ui_NativeFolderPicker_SwitchesProjectDirectlyOnClick()
+    public async Task Ui_NativeFolderPicker_SwitchesProjectDirectlyOnClick()
     {
         var state = new GlacierStudioState(_projectA);
         var picker = new GlacierFolderPickerService();
         picker.SetNativePicker(_ => _projectB);
 
         using var ctx = CreateTestContext(state, picker);
-        var cut = ctx.RenderComponent<GlacierStudioMain>();
+        var cut = await ctx.RenderSettledStudioAsync();
 
         cut.Find(".gs-project-add-btn").Click();
 

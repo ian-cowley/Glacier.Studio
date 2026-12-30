@@ -12,6 +12,7 @@ using Glacier.Studio.Components;
 using Glacier.Studio.Components.Chat;
 using Glacier.Studio.Components.Shared;
 using Glacier.Studio.Services;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -200,11 +201,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void Sidebar_NewThread_Search_Select_And_Delete_Work()
+    public async Task Sidebar_NewThread_Search_Select_And_Delete_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         Assert.Single(state.Sessions);
 
@@ -228,11 +229,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void Header_And_Composer_MinimalistDefaults_TeamPill_InspectorToggle_And_SlashCommands_Work()
+    public async Task Header_And_Composer_MinimalistDefaults_TeamPill_InspectorToggle_And_SlashCommands_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Minimalist default: right drawer collapsed, zero provider/setup clutter in chat header/composer
         Assert.False(state.IsRightPanelOpen);
@@ -266,11 +267,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void RightDrawer_DefaultCollapsed_ExpandsToThreePrimaryTabs_AndOverflowRevealsGraphAndSystem()
+    public async Task RightDrawer_DefaultCollapsed_ExpandsToThreePrimaryTabs_AndOverflowRevealsGraphAndSystem()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Default collapsed
         Assert.False(state.IsRightPanelOpen);
@@ -318,7 +319,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void TelemetryTab_SleepMemory_Checkbox_Checkpoint_Refresh_And_Trigger_Work()
+    public async Task TelemetryTab_SleepMemory_Checkbox_Checkpoint_Refresh_And_Trigger_Work()
     {
         bool sleepEndpointEnabled = false;
         var (ctx, state, launcher) = CreateStudioTestContext(req =>
@@ -348,7 +349,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         });
         using var bunit = ctx;
         state.OpenRightPanel("telemetry");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Initially SleepEnabled is false, so Trigger Sleep is disabled
         var triggerBtn = cut.FindAll("button").First(b => b.TextContent.Contains("Trigger Sleep"));
@@ -385,12 +386,12 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void TelemetryTab_DistributedCoordinatorAndWorkerRoles_And_NodeValidation_Work()
+    public async Task TelemetryTab_DistributedCoordinatorAndWorkerRoles_And_NodeValidation_Work()
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenRightPanel("telemetry");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Deep-link from Cluster Cockpit card opens Settings -> Cluster & Strix Team
         cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
@@ -430,11 +431,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void SettingsModal_AllSixTabs_Fields_EndpointValidation_And_Close_Work()
+    public async Task SettingsModal_AllSixTabs_Fields_EndpointValidation_And_Close_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         cut.Find("button.gs-settings-trigger-btn").Click();
         Assert.Contains("Settings", cut.Markup);
@@ -499,11 +500,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void Sidebar_SwitchSession_SearchFiltersDom_And_DeleteLastSessionKeepsOneActive()
+    public async Task Sidebar_SwitchSession_SearchFiltersDom_And_DeleteLastSessionKeepsOneActive()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         state.Sessions[0].Title = "Alpha Unique Thread";
         state.Sessions[0].Messages.Add(new ChatMessage { Role = "user", Content = "Alpha prompt" });
@@ -548,7 +549,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenSettingsModal("models");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         await cut.InvokeAsync(() => cut.Find("#gsProviderSelect").Change(provider.ToString()));
         Assert.Equal(provider, state.Provider);
@@ -574,7 +575,7 @@ public class GlacierStudioUiComponentTests : IDisposable
             }
         });
 
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Toggle inspector panel on and off via header button & Ctrl+B shortcut
         Assert.Empty(cut.FindAll("button.gs-aux-tab"));
@@ -607,7 +608,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void DocTab_TouchedFiles_Outline_FormattedRawToggle_And_FilePicker_Work()
+    public async Task DocTab_TouchedFiles_Outline_FormattedRawToggle_And_FilePicker_Work()
     {
         var mdPath = Path.Combine(_tempDir, "README.md");
         File.WriteAllText(mdPath, "# Glacier Studio\n\n## Architecture\nDetails here.\n");
@@ -616,7 +617,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         using var bunit = ctx;
         state.RecordTouchedFile(mdPath);
         state.OpenRightPanel("doc");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Session touched files bar shows README.md chip and clears cleanly
         var touchedChip = cut.Find("button.gs-touched-file-chip");
@@ -640,14 +641,14 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void ConsoleTab_InputValidation_Run_And_Clear_Work()
+    public async Task ConsoleTab_InputValidation_Run_And_Clear_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         var console = bunit.Services.GetRequiredService<GlacierConsoleService>();
         console.AddLog("SYSTEM", "Seeded log line");
         state.OpenRightPanel("console");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         Assert.Contains("Seeded log line", cut.Markup);
 
@@ -665,7 +666,7 @@ public class GlacierStudioUiComponentTests : IDisposable
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenRightPanel("graph");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         cut.Find("input[placeholder*='Filter project or symbol']").Input("Glacier.Tune");
 
@@ -679,37 +680,38 @@ public class GlacierStudioUiComponentTests : IDisposable
     [InlineData("8192")]
     [InlineData("16384")]
     [InlineData("32768")]
-    public void TelemetryTab_InferenceParameters_BindAllContextSizes_Port_Device_And_Engine(string ctxSize)
+    public async Task TelemetryTab_InferenceParameters_BindAllContextSizes_Port_Device_And_Engine(string ctxSize)
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenSettingsModal("runtimes");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
-        cut.FindAll("div.gs-runtime-param-grid select.gs-select")[0].Change("cpu");
+        await cut.InvokeAsync(() => cut.FindAll("div.gs-runtime-param-grid select.gs-select")[0].Change("cpu"));
         Assert.Equal("cpu", launcher.InferenceDevice);
 
-        cut.FindAll("div.gs-runtime-param-grid select.gs-select")[1].Change("vulkan");
+        await cut.InvokeAsync(() => cut.FindAll("div.gs-runtime-param-grid select.gs-select")[1].Change("vulkan"));
         Assert.Equal("vulkan", launcher.InferenceEngine);
 
-        cut.FindAll("div.gs-runtime-param-grid select.gs-select")[2].Change(ctxSize);
+        await cut.InvokeAsync(() => cut.FindAll("div.gs-runtime-param-grid select.gs-select")[2].Change(ctxSize));
         Assert.Equal(int.Parse(ctxSize), launcher.InferenceContextSize);
 
-        cut.Find("div.gs-runtime-param-grid input[type='number']").Change("5060");
+        await cut.InvokeAsync(() => cut.Find("div.gs-runtime-param-grid input[type='number']").Change("5060"));
         Assert.Equal(5060, launcher.InferencePort);
     }
 
     [Fact]
-    public void TelemetryTab_DistributedPresets_Fields_CheckStatus_And_HardwareRefresh_Work()
+    public async Task TelemetryTab_DistributedPresets_Fields_CheckStatus_And_HardwareRefresh_Work()
     {
         var (ctx, state, launcher) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenRightPanel("telemetry");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Check Status & Hardware Refresh buttons in Right Drawer Cockpit
-        cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("Check Status")).Click();
-        cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Trim() == "Refresh").Click();
+        await cut.InvokeAsync(() => cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Contains("Check Status")).ClickAsync(new MouseEventArgs()));
+        await cut.InvokeAsync(() => cut.FindAll("button.gs-btn-export").First(b => b.TextContent.Trim() == "Refresh").ClickAsync(new MouseEventArgs()));
+        await cut.InvokeAsync(() => { });
 
         // Deep-link into Settings -> Cluster & Strix Team
         cut.FindAll("button.gs-configure-link").First(b => b.TextContent.Contains("Configure Cluster")).Click();
@@ -781,7 +783,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         await cut.InvokeAsync(() => cut.Instance.OnGlobalShortcut("command-palette"));
         Assert.NotEmpty(cut.FindAll("div.gs-palette-card"));
@@ -794,12 +796,12 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void RemoteNodeProfiles_Add_Use_Remove_WorkAcrossSettingsAndCockpit()
+    public async Task RemoteNodeProfiles_Add_Use_Remove_WorkAcrossSettingsAndCockpit()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenSettingsModal("cluster");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         cut.Find("[data-testid='legacy-cluster-toggle']").Click();
         cut.Find("input[placeholder*='Node name']").Change("Lab Node 1");
@@ -821,7 +823,7 @@ public class GlacierStudioUiComponentTests : IDisposable
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         var approvalTask = state.RequestToolApprovalAsync("write_file", "path: foo.cs", "+ new line", CancellationToken.None);
         cut.WaitForAssertion(() => Assert.NotEmpty(cut.FindAll("div.gs-approval-banner")));
@@ -832,11 +834,11 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void SettingsModal_RemoteApiKeyVisibility_ModelPreset_TestConnection200_BackdropAndStopPropagation_Work()
+    public async Task SettingsModal_RemoteApiKeyVisibility_ModelPreset_TestConnection200_BackdropAndStopPropagation_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         cut.Find("button.gs-settings-trigger-btn").Click();
         cut.FindAll("button.gs-modal-nav-item")[1].Click();
@@ -943,7 +945,7 @@ public class GlacierStudioUiComponentTests : IDisposable
 
         using var bunit = ctx;
         state.OpenRightPanel("agents");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         cut.WaitForAssertion(() =>
         {
@@ -998,12 +1000,12 @@ public class GlacierStudioUiComponentTests : IDisposable
     }
 
     [Fact]
-    public void SettingsClusterTab_StrixTeamSettings_Probe_Reload_And_LegacyCollapse_Work()
+    public async Task SettingsClusterTab_StrixTeamSettings_Probe_Reload_And_LegacyCollapse_Work()
     {
         var (ctx, state, _) = CreateStudioTestContext();
         using var bunit = ctx;
         state.OpenSettingsModal("cluster");
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // Primary Strix Team section visible; legacy section collapsed by default
         Assert.NotNull(cut.Find("[data-testid='strix-settings-section']"));

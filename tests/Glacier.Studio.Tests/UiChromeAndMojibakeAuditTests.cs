@@ -263,7 +263,7 @@ public sealed class UiChromeAndMojibakeAuditTests : IDisposable
             DefaultModel = "qwen3-8b"
         });
 
-        var cut = bunit.RenderComponent<GlacierStudioMain>();
+        var cut = await bunit.RenderSettledStudioAsync();
 
         // 1. Landmarks in main layout
         var aside = cut.Find("aside.gs-sidebar");

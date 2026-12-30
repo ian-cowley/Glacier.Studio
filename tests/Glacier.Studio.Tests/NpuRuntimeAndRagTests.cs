@@ -335,7 +335,7 @@ public sealed class NpuRuntimeAndRagTests
     }
 
     [Fact]
-    public void GlacierStudioMain_RendersNpuSidecarCardAndProviderOption()
+    public async Task GlacierStudioMain_RendersNpuSidecarCardAndProviderOption()
     {
         using var ctx = new TestContext();
         ctx.JSInterop.Mode = JSRuntimeMode.Loose;
@@ -387,7 +387,7 @@ public sealed class NpuRuntimeAndRagTests
             ctx.Services.AddSingleton<IGlacierFolderPicker>(new GlacierFolderPickerService());
             ctx.Services.AddHttpClient();
 
-            var cut = ctx.RenderComponent<GlacierStudioMain>();
+            var cut = await ctx.RenderSettledStudioAsync();
             cut.WaitForAssertion(() =>
             {
                 string markup = cut.Markup;
