@@ -236,6 +236,54 @@ public sealed class StudioMediaClient
         }
     }
 
+    public async Task<StudioMediaResult<IReadOnlyList<string>>> ListModelsAsync(CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        string url = $"{ResolveServerBaseUrl()}/v1/models";
+        try
+        {
+            using var req = CreateRequest(HttpMethod.Get, url);
+            using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            sw.Stop();
+            string body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return StudioMediaResult<IReadOnlyList<string>>.Fail(
+                    ExtractErrorMessage(body, res.StatusCode), (int)res.StatusCode, sw.ElapsedMilliseconds);
+            }
+
+            var parsed = JsonSerializer.Deserialize(body, StudioJsonContext.Default.OpenAiModelsListResponseDto);
+            var ids = new List<string>();
+            if (parsed?.Data != null)
+            {
+                foreach (var item in parsed.Data)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.Id) && !ids.Contains(item.Id, StringComparer.OrdinalIgnoreCase))
+                        ids.Add(item.Id.Trim());
+                }
+            }
+            IsServerReachable = true;
+            return StudioMediaResult<IReadOnlyList<string>>.Ok(ids, (int)res.StatusCode, sw.ElapsedMilliseconds);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            sw.Stop();
+            IsServerReachable = false;
+            return StudioMediaResult<IReadOnlyList<string>>.Fail(
+                $"Models endpoint unreachable at {url}. ({ex.Message})", 0, sw.ElapsedMilliseconds, isOffline: true);
+        }
+        catch (JsonException ex)
+        {
+            sw.Stop();
+            return StudioMediaResult<IReadOnlyList<string>>.Fail(
+                $"Invalid JSON from /v1/models: {ex.Message}", 0, sw.ElapsedMilliseconds);
+        }
+    }
+
     public async Task<StudioMediaResult<MediaCapabilitiesDto>> GetCapabilitiesAsync(CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();

@@ -4,6 +4,7 @@
 @using Microsoft.AspNetCore.Components.Forms
 @using Glacier.Studio.Services
 @inject GlacierStudioState StudioState
+@inject IServiceProvider Services
 
 @if (StudioState.IsMemoryModalOpen)
 {
@@ -56,10 +57,90 @@
                             @onclick='() => SelectTab("skills")'>
                         <span>Skills (@StudioState.SkillsService.AllSkills.Count)</span>
                     </button>
+                    <button type="button"
+                            data-testid="memory-tab-sync"
+                            class="gs-modal-nav-item @(StudioState.ActiveMemoryModalTab == "sync" ? "active" : "")"
+                            @onclick='() => SelectTab("sync")'>
+                        <span>Multi-Machine Sync</span>
+                    </button>
                 </nav>
 
                 <div class="gs-modal-content">
-                    @if (StudioState.ActiveMemoryModalTab == "skills")
+                    @if (StudioState.ActiveMemoryModalTab == "sync")
+                    {
+                        var syncSvc = GetSyncService();
+                        <div class="gs-settings-section gs-settings-stack" data-testid="memory-sync-panel">
+                            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                                <div>
+                                    <div class="gs-settings-section-title">Shared Glacier.MemEx Sync</div>
+                                    <div class="gs-settings-section-desc">
+                                        Strictly opt-in multi-machine memory snapshot sync with a Sovereign Vault / HTTP endpoint. Secrets are redacted before upload; bearer tokens stay in memory or <code>GLACIER_MEMEX_SYNC_TOKEN</code>.
+                                    </div>
+                                </div>
+                                <span class="gs-genui-badge @GetSyncBadgeAccent(syncSvc?.State ?? MemExSyncState.Disabled)" data-testid="memex-sync-state-badge">
+                                    @(syncSvc?.State.ToString() ?? "Disabled")
+                                </span>
+                            </div>
+
+                            @if (syncSvc == null)
+                            {
+                                <div class="gs-setting-card" style="font-size: 0.78rem; color: var(--text-muted);">
+                                    MemEx sync service is not registered in this host.
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="gs-setting-card gs-settings-stack" style="gap: 8px;">
+                                    <label class="gs-media-checkbox-row">
+                                        <input type="checkbox"
+                                               data-testid="memex-sync-enable-toggle"
+                                               checked="@syncSvc.IsEnabled"
+                                               @onchange='(e) => syncSvc.IsEnabled = e.Value is bool b && b' />
+                                        <span>Enable opt-in multi-machine MemEx sync</span>
+                                    </label>
+                                    <div>
+                                        <label class="gs-media-label" for="memex-sync-url">Vault / Sync Endpoint URL</label>
+                                        <input id="memex-sync-url"
+                                               type="url"
+                                               class="gs-media-input"
+                                               data-testid="memex-sync-url-input"
+                                               placeholder="http://127.0.0.1:8090 (or GLACIER_MEMEX_SYNC_URL)"
+                                               @bind="syncSvc.EndpointUrl" />
+                                    </div>
+                                    <div class="gs-media-grid-2">
+                                        <div>
+                                            <label class="gs-media-label" for="memex-sync-agent">Agent Identity</label>
+                                            <input id="memex-sync-agent"
+                                                   type="text"
+                                                   class="gs-media-input"
+                                                   data-testid="memex-sync-agent-input"
+                                                   @bind="syncSvc.AgentIdentity" />
+                                        </div>
+                                        <div>
+                                            <label class="gs-media-label" for="memex-sync-token">Session Token (optional, never saved)</label>
+                                            <input id="memex-sync-token"
+                                                   type="password"
+                                                   class="gs-media-input"
+                                                   placeholder="Reads GLACIER_MEMEX_SYNC_TOKEN if blank"
+                                                   @bind="syncSvc.SessionBearerToken" />
+                                        </div>
+                                    </div>
+                                    <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                                        <span style="font-size: 0.74rem; color: var(--text-secondary);" data-testid="memex-sync-status-text">@syncSvc.StatusMessage</span>
+                                        <button type="button"
+                                                class="gs-btn-send"
+                                                data-testid="memex-sync-now-btn"
+                                                disabled="@_isSyncingMemEx"
+                                                style="height: 28px; padding: 2px 14px; font-size: 0.74rem;"
+                                                @onclick="() => RunMemExSyncAsync(syncSvc)">
+                                            @(_isSyncingMemEx ? "Syncing…" : "Sync Now")
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                    else if (StudioState.ActiveMemoryModalTab == "skills")
                     {
                         var allSkills = StudioState.SkillsService.AllSkills;
                         <div class="gs-settings-section gs-settings-stack">
@@ -681,6 +762,35 @@
         await OnInsertComposerText.InvokeAsync($"/skill:{skillName} ");
         Close();
     }
+
+    private bool _isSyncingMemEx;
+
+    private StudioMemExSyncService? GetSyncService() =>
+        Services.GetService(typeof(StudioMemExSyncService)) as StudioMemExSyncService;
+
+    private async Task RunMemExSyncAsync(StudioMemExSyncService syncSvc)
+    {
+        if (_isSyncingMemEx) return;
+        _isSyncingMemEx = true;
+        try
+        {
+            string wsKey = Path.GetFileName((StudioState.ActiveWorkspaceRoot ?? "default").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            await syncSvc.SyncNowAsync(string.IsNullOrWhiteSpace(wsKey) ? "default" : wsKey);
+        }
+        finally
+        {
+            _isSyncingMemEx = false;
+        }
+    }
+
+    private static string GetSyncBadgeAccent(MemExSyncState state) => state switch
+    {
+        MemExSyncState.Synced => "emerald",
+        MemExSyncState.Syncing => "cyan",
+        MemExSyncState.Offline => "amber",
+        MemExSyncState.Error => "rose",
+        _ => "slate"
+    };
 
     private static int EstimateTokens(string text) => string.IsNullOrEmpty(text) ? 0 : (int)Math.Ceiling(text.Length / 4.0);
 

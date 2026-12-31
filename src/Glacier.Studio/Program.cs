@@ -99,6 +99,10 @@ public class Program
             {
                 client.Timeout = TimeSpan.FromMinutes(15);
             }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
+            appBuilder.Services.AddHttpClient("GlacierMemExSync", client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(30);
+            }).ConfigurePrimaryHttpMessageHandler(GlacierStudioHttpClientFactory.CreateHandler);
 
             // Glacier Studio Production Services
             appBuilder.Services.AddSingleton<GlacierFolderPickerService>();
@@ -124,6 +128,12 @@ public class Program
                 new StudioMediaClient(
                     sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierMedia"),
                     sp.GetRequiredService<GlacierStudioState>()));
+            appBuilder.Services.AddSingleton<StudioSessionRecoveryService>(sp =>
+                new StudioSessionRecoveryService(sp.GetRequiredService<GlacierStudioState>().ActiveWorkspaceRoot));
+            appBuilder.Services.AddSingleton<StudioMemExSyncService>(sp =>
+                new StudioMemExSyncService(
+                    sp.GetRequiredService<IHttpClientFactory>().CreateClient("GlacierMemExSync"),
+                    sp.GetRequiredService<StudioMemoryService>()));
             appBuilder.Services.AddSingleton<StudioFileToolExecutor>();
             appBuilder.Services.AddSingleton<GlacierAgentEngine>(sp =>
                 new GlacierAgentEngine(

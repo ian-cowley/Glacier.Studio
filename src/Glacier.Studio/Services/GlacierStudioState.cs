@@ -114,7 +114,7 @@ public class GlacierStudioState : IDisposable
         set
         {
             string norm = string.IsNullOrWhiteSpace(value) ? "curated" : value.Trim().ToLowerInvariant();
-            if (norm is not ("curated" or "traces" or "sessions" or "skills")) norm = "curated";
+            if (norm is not ("curated" or "traces" or "sessions" or "skills" or "sync")) norm = "curated";
             if (_activeMemoryModalTab == norm) return;
             _activeMemoryModalTab = norm;
             NotifyStateChanged();
@@ -1345,7 +1345,7 @@ public class GlacierStudioState : IDisposable
     public void OpenMemoryModal(string tab = "curated")
     {
         string norm = string.IsNullOrWhiteSpace(tab) ? "curated" : tab.Trim().ToLowerInvariant();
-        if (norm is not ("curated" or "traces" or "sessions" or "skills")) norm = "curated";
+        if (norm is not ("curated" or "traces" or "sessions" or "skills" or "sync")) norm = "curated";
         _activeMemoryModalTab = norm;
         IsMemoryModalOpen = true;
         NotifyStateChanged();
