@@ -5664,3 +5664,167 @@ input, textarea, select, button {
     overflow-x: auto;
     color: var(--text-secondary);
 }
+
+/* ==========================================================================
+   Track 3A: Quick Model Switcher, Push-to-Talk HUD, Recovery & Storyboard
+   ========================================================================== */
+.gs-model-switcher-wrap {
+    position: relative;
+}
+
+.gs-header-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.gs-header-pill-btn:hover,
+.gs-header-pill-btn.active {
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+}
+
+.gs-model-switcher-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 220px;
+    max-height: 280px;
+    overflow-y: auto;
+    z-index: 90;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 6px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
+.gs-ptt-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 0.71rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.gs-ptt-toggle-btn.armed {
+    border-color: rgba(239, 68, 68, 0.65);
+    background: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+}
+
+.gs-ptt-hud-bar,
+.gs-ptt-audio-bar,
+.gs-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 14px;
+    font-size: 0.74rem;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+}
+
+.gs-ptt-hud-bar.armed {
+    background: rgba(239, 68, 68, 0.12);
+    border-bottom-color: rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+}
+
+.gs-ptt-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.gs-ptt-dot.armed {
+    background: #ef4444;
+    box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.25);
+}
+
+.gs-recovery-banner {
+    background: var(--accent-subtle);
+    border-bottom-color: var(--accent-border);
+    color: var(--text-primary);
+}
+
+.gs-inline-hint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    font-size: 0.71rem;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-code) 70%, transparent);
+}
+
+.gs-inline-hint > span:first-child {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--accent-subtle);
+    color: var(--accent-text);
+    white-space: nowrap;
+}
+
+.gs-storyboard-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.gs-storyboard-shot {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+}
+
+.gs-storyboard-shot-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.gs-sb-title-inline {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 6px;
+    font-size: 0.74rem;
+    font-weight: 600;
+}
+
+.gs-sb-prompt {
+    min-height: 44px;
+}
+
+.gs-sb-meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.2fr 0.7fr;
+    gap: 6px;
+}

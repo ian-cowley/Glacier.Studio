@@ -275,7 +275,7 @@
     }
 
     [JSInvokable]
-    public Task OnGlobalShortcut(string action)
+    public async Task OnGlobalShortcut(string action)
     {
         switch (action)
         {
@@ -287,6 +287,12 @@
                 break;
             case "toggle-right-panel":
                 StudioState.ToggleRightPanel();
+                break;
+            case "quick-model-switcher":
+                if (_chatPanel != null)
+                {
+                    await _chatPanel.ToggleQuickModelSwitcherAsync();
+                }
                 break;
             case "toggle-compact-hud":
                 ToggleCompactHud();
@@ -313,7 +319,7 @@
                 }
                 break;
         }
-        return InvokeAsync(StateHasChanged);
+        await InvokeAsync(StateHasChanged);
     }
 
     private string GetActiveTurnElapsedText()

@@ -456,6 +456,150 @@
                 }
             </div>
         }
+        else if (_activeMode == "storyboard")
+        {
+            <div class="gs-media-section" data-testid="media-panel-storyboard">
+                <label class="gs-media-label" for="ms-sb-concept">Concept / Narrative Prompt (6-Shot Director)</label>
+                <textarea id="ms-sb-concept"
+                          class="gs-media-textarea"
+                          data-testid="storyboard-concept-input"
+                          rows="2"
+                          placeholder="Glacier 2026: Pure .NET 10 video synthesis across NVIDIA, AMD, and Apple M6"
+                          @bind="_sbConcept"></textarea>
+
+                <div class="gs-media-grid-2">
+                    <div>
+                        <label class="gs-media-label" for="ms-sb-title">Episode Title</label>
+                        <input id="ms-sb-title"
+                               type="text"
+                               class="gs-media-input"
+                               data-testid="storyboard-title-input"
+                               placeholder="Glacier Storyboard"
+                               @bind="_sbTitle" />
+                    </div>
+                    <div>
+                        <label class="gs-media-label" for="ms-sb-aspect">Aspect Ratio</label>
+                        <select id="ms-sb-aspect" class="gs-media-select" @bind="_sbAspectRatio">
+                            <option value="16:9">16:9 Landscape</option>
+                            <option value="9:16">9:16 Short</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="gs-media-action-row">
+                    <button type="button"
+                            class="gs-media-chain-btn"
+                            data-testid="storyboard-expand-btn"
+                            @onclick="ExpandStoryboardConcept">
+                        Expand 6 Shots
+                    </button>
+                    <button type="button"
+                            class="gs-media-secondary-btn"
+                            data-testid="storyboard-add-shot-btn"
+                            disabled="@(_sbShots.Count >= StoryboardDirector.MaxShots)"
+                            @onclick="AddStoryboardShot">
+                        + Shot
+                    </button>
+                </div>
+
+                @if (_sbShots.Count > 0)
+                {
+                    <div class="gs-storyboard-list" data-testid="storyboard-shot-list">
+                        @for (int i = 0; i < _sbShots.Count; i++)
+                        {
+                            var shot = _sbShots[i];
+                            int shotIdx = i;
+                            <div class="gs-storyboard-shot" data-testid="storyboard-shot-@shotIdx">
+                                <div class="gs-storyboard-shot-head">
+                                    <span class="gs-genui-meta-pill cyan">#@shot.Index</span>
+                                    <input type="text"
+                                           class="gs-media-input gs-sb-title-inline"
+                                           aria-label="Shot @shot.Index title"
+                                           @bind="shot.Title" />
+                                    <span class="gs-genui-badge @GetShotStatusAccent(shot.Status)" data-testid="storyboard-shot-status-@shotIdx">@shot.Status</span>
+                                    <button type="button"
+                                            class="gs-touched-clear-btn"
+                                            aria-label="Remove shot @shot.Index"
+                                            @onclick="() => RemoveStoryboardShot(shotIdx)">×</button>
+                                </div>
+                                <textarea class="gs-media-textarea gs-sb-prompt"
+                                          rows="2"
+                                          aria-label="Shot @shot.Index prompt"
+                                          @bind="shot.Prompt"></textarea>
+                                <div class="gs-sb-meta-grid">
+                                    <select class="gs-media-select" aria-label="Shot @shot.Index backend" @bind="shot.Backend">
+                                        @foreach (var b in StoryboardDirector.SupportedBackends)
+                                        {
+                                            <option value="@b">@b</option>
+                                        }
+                                    </select>
+                                    <select class="gs-media-select" aria-label="Shot @shot.Index camera move" @bind="shot.CameraMove">
+                                        @foreach (var cm in StoryboardDirector.CameraMoves)
+                                        {
+                                            <option value="@cm">@cm</option>
+                                        }
+                                    </select>
+                                    <input type="number"
+                                           class="gs-media-input"
+                                           step="0.5"
+                                           min="0.5"
+                                           max="15"
+                                           aria-label="Shot @shot.Index duration seconds"
+                                           @bind="shot.DurationSec" />
+                                </div>
+                                <input type="text"
+                                       class="gs-media-input"
+                                       placeholder="Audio cue (e.g. synth swell, mechanical click)"
+                                       aria-label="Shot @shot.Index audio cue"
+                                       @bind="shot.AudioCue" />
+                                @if (!string.IsNullOrWhiteSpace(shot.StatusMessage))
+                                {
+                                    <div class="gs-media-frame-label">@shot.StatusMessage</div>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(shot.PreviewBase64))
+                                {
+                                    @if ((shot.PreviewMimeType ?? "").StartsWith("video/", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        <video class="gs-media-preview-video" controls preload="metadata" src="data:@shot.PreviewMimeType;base64,@shot.PreviewBase64"></video>
+                                    }
+                                    else
+                                    {
+                                        <img class="gs-media-preview-img" src="data:@(shot.PreviewMimeType ?? "image/png");base64,@shot.PreviewBase64" alt="Shot @shot.Index preview" />
+                                    }
+                                }
+                            </div>
+                        }
+                    </div>
+
+                    <div class="gs-media-action-row">
+                        <button type="button"
+                                class="gs-media-primary-btn"
+                                data-testid="storyboard-generate-all-btn"
+                                disabled="@_isBusy"
+                                @onclick="GenerateAllStoryboardShotsAsync">
+                            @(_isBusy ? "Generating Shots…" : $"Generate All ({_sbShots.Count})")
+                        </button>
+                        <button type="button"
+                                class="gs-media-secondary-btn"
+                                data-testid="storyboard-export-json-btn"
+                                @onclick="ExportStoryboardEpisodeJsonAsync">
+                            Export Glacier.Video JSON
+                        </button>
+                    </div>
+                }
+
+                @if (!string.IsNullOrWhiteSpace(_sbExportedJson))
+                {
+                    <div class="gs-media-result-card" data-testid="storyboard-export-preview">
+                        <div class="gs-media-frame-header">
+                            <span>Glacier.Video Episode Spec</span>
+                            <button type="button" class="gs-touched-clear-btn" @onclick="() => CopyTextAsync(_sbExportedJson!)">Copy JSON</button>
+                        </div>
+                        <pre class="gs-media-text-output">@_sbExportedJson</pre>
+                    </div>
+                }
+            </div>
+        }
         else if (_activeMode == "vision")
         {
             <div class="gs-media-section" data-testid="media-panel-vision">
@@ -528,7 +672,8 @@
         ("video", "Video+AV"),
         ("speech", "Speech"),
         ("transcribe", "STT"),
-        ("vision", "Vision")
+        ("vision", "Vision"),
+        ("storyboard", "Board")
     };
 
     private string _activeMode = "image";
@@ -586,6 +731,13 @@
     private string _visionPrompt = "Describe this image in detail.";
     private StudioVisionResult? _visionResult;
 
+    // Storyboard Director (6-shot -> Glacier.Video episode JSON)
+    private string _sbConcept = "";
+    private string _sbTitle = "Glacier Studio Storyboard";
+    private string _sbAspectRatio = "16:9";
+    private List<StoryboardShot> _sbShots = new();
+    private string? _sbExportedJson;
+
     protected override async Task OnInitializedAsync()
     {
         MediaClient.OnMediaStateChanged += HandleMediaStateChanged;
@@ -612,7 +764,7 @@
 
         _activeMode = chain.TargetMode switch
         {
-            "video" or "speech" or "transcribe" or "vision" => chain.TargetMode,
+            "video" or "speech" or "transcribe" or "vision" or "storyboard" => chain.TargetMode,
             _ => "image"
         };
 
@@ -889,6 +1041,146 @@
             _isBusy = false;
         }
     }
+
+    private void ExpandStoryboardConcept()
+    {
+        _errorBanner = null;
+        _sbExportedJson = null;
+        if (string.IsNullOrWhiteSpace(_sbTitle) || _sbTitle == "Glacier Studio Storyboard")
+        {
+            if (!string.IsNullOrWhiteSpace(_sbConcept))
+            {
+                string trimmed = _sbConcept.Trim();
+                _sbTitle = trimmed.Length > 40 ? trimmed[..37] + "…" : trimmed;
+            }
+        }
+        _sbShots = StoryboardDirector.ExpandConcept(_sbConcept, StoryboardDirector.MaxShots);
+    }
+
+    private void AddStoryboardShot()
+    {
+        if (_sbShots.Count >= StoryboardDirector.MaxShots) return;
+        _sbShots.Add(new StoryboardShot
+        {
+            Index = _sbShots.Count + 1,
+            Title = $"Shot {_sbShots.Count + 1}",
+            Prompt = _sbConcept.Trim(),
+            Backend = "LTX-2",
+            CameraMove = "Push In",
+            DurationSec = 3.0f
+        });
+    }
+
+    private void RemoveStoryboardShot(int index)
+    {
+        if (index < 0 || index >= _sbShots.Count) return;
+        _sbShots.RemoveAt(index);
+        for (int i = 0; i < _sbShots.Count; i++)
+            _sbShots[i].Index = i + 1;
+    }
+
+    private async Task GenerateAllStoryboardShotsAsync()
+    {
+        _errorBanner = null;
+        if (_sbShots.Count == 0) return;
+        _isBusy = true;
+        foreach (var shot in _sbShots)
+        {
+            shot.Status = StoryboardShotStatus.Queued;
+            shot.StatusMessage = null;
+        }
+        StateHasChanged();
+
+        try
+        {
+            foreach (var shot in _sbShots)
+            {
+                shot.Status = StoryboardShotStatus.Generating;
+                StateHasChanged();
+
+                if (string.Equals(shot.Backend, "Sculta", StringComparison.OrdinalIgnoreCase))
+                {
+                    shot.Status = StoryboardShotStatus.Done;
+                    shot.StatusMessage = "Ready for Sculta 3D export (glacier-video produce).";
+                    continue;
+                }
+
+                if (string.Equals(shot.Backend, "FLUX", StringComparison.OrdinalIgnoreCase))
+                {
+                    var imgRes = await MediaClient.GenerateImageAsync(new StudioImageGenRequest
+                    {
+                        Prompt = shot.Prompt,
+                        Width = _sbAspectRatio == "9:16" ? 512 : 768,
+                        Height = _sbAspectRatio == "9:16" ? 768 : 512,
+                        Steps = 4
+                    });
+                    if (imgRes.IsSuccess && imgRes.Data != null)
+                    {
+                        shot.PreviewBase64 = imgRes.Data.Base64Png;
+                        shot.PreviewMimeType = "image/png";
+                        shot.Status = StoryboardShotStatus.Done;
+                        shot.StatusMessage = $"FLUX {imgRes.Data.Width}×{imgRes.Data.Height} · {imgRes.Data.ElapsedMs} ms";
+                    }
+                    else
+                    {
+                        shot.Status = StoryboardShotStatus.Error;
+                        shot.StatusMessage = imgRes.ErrorMessage ?? "FLUX failed.";
+                    }
+                }
+                else
+                {
+                    var vidRes = await MediaClient.GenerateVideoAsync(new StudioVideoGenRequest
+                    {
+                        Prompt = shot.Prompt,
+                        Width = _sbAspectRatio == "9:16" ? 320 : 512,
+                        Height = _sbAspectRatio == "9:16" ? 512 : 320,
+                        DurationSec = shot.DurationSec,
+                        Fps = 24,
+                        Steps = 8
+                    });
+                    if (vidRes.IsSuccess && vidRes.Data != null)
+                    {
+                        shot.PreviewBase64 = vidRes.Data.Base64Video;
+                        shot.PreviewMimeType = vidRes.Data.MimeType;
+                        shot.Status = StoryboardShotStatus.Done;
+                        shot.StatusMessage = $"LTX-2 {vidRes.Data.NumFrames}f · {vidRes.Data.ElapsedMs} ms";
+                    }
+                    else
+                    {
+                        shot.Status = StoryboardShotStatus.Error;
+                        shot.StatusMessage = vidRes.ErrorMessage ?? "LTX-2 failed.";
+                    }
+                }
+                StateHasChanged();
+            }
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task ExportStoryboardEpisodeJsonAsync()
+    {
+        if (_sbShots.Count == 0)
+        {
+            _errorBanner = "Expand or add at least one shot before exporting.";
+            return;
+        }
+        _sbExportedJson = StoryboardDirector.ExportToGlacierVideoEpisodeJson(_sbTitle, _sbShots, _sbAspectRatio);
+        string slug = StoryboardDirector.BuildSlug(_sbTitle);
+        string b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(_sbExportedJson));
+        await DownloadFileAsync($"{slug}.json", "application/json", b64);
+    }
+
+    private static string GetShotStatusAccent(StoryboardShotStatus status) => status switch
+    {
+        StoryboardShotStatus.Done => "emerald",
+        StoryboardShotStatus.Generating => "cyan",
+        StoryboardShotStatus.Error => "rose",
+        StoryboardShotStatus.Queued => "amber",
+        _ => "slate"
+    };
 
     private void ClearFirstFrame()
     {

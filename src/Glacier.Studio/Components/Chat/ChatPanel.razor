@@ -1,10 +1,13 @@
 @using System.IO
+@using Glacier.Studio.Serialization
 @using Glacier.Studio.Services
 @using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
 @inject GlacierConsoleService ConsoleService
 @inject IGlacierFolderPicker FolderPicker
+@inject IServiceProvider Services
 @inject IJSRuntime JS
+@implements IDisposable
 
 <main class="gs-chat-panel">
     <header class="gs-chat-header">
@@ -58,6 +61,60 @@
         </div>
 
         <div class="gs-chat-header-right">
+            <div class="gs-model-switcher-wrap">
+                <button type="button"
+                        class="gs-header-pill-btn @(_isQuickModelOpen ? "active" : "")"
+                        data-testid="quick-model-switcher-btn"
+                        aria-expanded="@_isQuickModelOpen.ToString().ToLowerInvariant()"
+                        @onclick="ToggleQuickModelSwitcherAsync"
+                        title="Quick Model Switcher (Ctrl+M)">
+                    <span class="text-truncate" style="max-width: 120px;">@GetHeaderModelLabel()</span>
+                    <span aria-hidden="true">▾</span>
+                </button>
+                @if (_isQuickModelOpen)
+                {
+                    <div class="gs-model-switcher-popover" data-testid="quick-model-switcher-popover" role="listbox" aria-label="Available Models">
+                        <div class="gs-workspace-popover-header">
+                            <span>Switch Model (Ctrl+M)</span>
+                            <button type="button" class="gs-search-clear-btn" @onclick="() => _isQuickModelOpen = false" aria-label="Close model switcher">×</button>
+                        </div>
+                        @if (_isLoadingModels)
+                        {
+                            <div class="gs-no-sessions" style="padding: 8px;">Querying /v1/models…</div>
+                        }
+                        else
+                        {
+                            @foreach (var modelId in GetQuickModelOptions())
+                            {
+                                bool isActiveModel = string.Equals(StudioState.SelectedModel, modelId, StringComparison.OrdinalIgnoreCase);
+                                <button type="button"
+                                        role="option"
+                                        aria-selected="@isActiveModel"
+                                        class="gs-target-option @(isActiveModel ? "active" : "")"
+                                        data-testid="quick-model-option"
+                                        @onclick="() => SelectQuickModel(modelId)">
+                                    <span class="gs-status-dot @(isActiveModel ? "online" : "idle")"></span>
+                                    <span class="text-truncate">@modelId</span>
+                                </button>
+                            }
+                        }
+                    </div>
+                }
+            </div>
+
+            <button type="button"
+                    class="gs-ptt-toggle-btn @(_isVoiceArmed ? "armed" : "")"
+                    data-testid="ptt-toggle-btn"
+                    aria-pressed="@_isVoiceArmed.ToString().ToLowerInvariant()"
+                    @onclick="TogglePushToTalkAsync"
+                    title="@(_isVoiceArmed ? "Stop & transcribe (click to disarm mic)" : "Push-to-Talk Voice Chat (default OFF, auto-mutes after 30s idle)")">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="6" y="2" width="4" height="7" rx="2" />
+                    <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M6 14.5h4" />
+                </svg>
+                <span>@(_isVoiceArmed ? "Send Voice" : "PTT")</span>
+            </button>
+
             @if (StudioState.StrixTeamEnabled)
             {
                 <button type="button"
@@ -169,6 +226,58 @@
         }
     </header>
 
+    @if (_isVoiceArmed || !string.IsNullOrEmpty(_pttStatusText))
+    {
+        <div class="gs-ptt-hud-bar @(_isVoiceArmed ? "armed" : "")" data-testid="ptt-hud-indicator" role="status" aria-live="polite">
+            <span class="gs-ptt-dot @(_isVoiceArmed ? "armed" : "")" aria-hidden="true"></span>
+            <span class="gs-ptt-hud-label">
+                @(_isVoiceArmed ? $"MIC ARMED · Auto-mute in {_pttRemainingSec}s (VAD ≥ 0.015 RMS)" : _pttStatusText)
+            </span>
+            @if (_isVoiceArmed)
+            {
+                <button type="button"
+                        class="gs-touched-clear-btn"
+                        data-testid="ptt-mute-btn"
+                        @onclick="DisarmPushToTalkAsync">
+                    Mute
+                </button>
+            }
+            else
+            {
+                <button type="button" class="gs-search-clear-btn" @onclick='() => _pttStatusText = null' aria-label="Dismiss voice status">×</button>
+            }
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_pttTtsAudioB64))
+    {
+        <div class="gs-ptt-audio-bar" data-testid="ptt-tts-playback">
+            <audio class="gs-media-preview-audio" controls autoplay src="data:audio/wav;base64,@_pttTtsAudioB64"></audio>
+            <button type="button" class="gs-search-clear-btn" @onclick='() => _pttTtsAudioB64 = null' aria-label="Close voice playback">×</button>
+        </div>
+    }
+
+    @if (GetActiveCheckpoint() is { } checkpoint)
+    {
+        <div class="gs-recovery-banner" data-testid="session-recovery-banner" role="alert">
+            <span>Interrupted stream saved (@checkpoint.PartialContent.Length chars). Resume where Glacier.Serve disconnected?</span>
+            <div class="d-flex align-items-center gap-2">
+                <button type="button"
+                        class="gs-genui-action-btn primary"
+                        data-testid="session-resume-btn"
+                        @onclick="() => ResumeFromCheckpointAsync(checkpoint)">
+                    Resume Stream
+                </button>
+                <button type="button"
+                        class="gs-touched-clear-btn"
+                        data-testid="session-recovery-dismiss-btn"
+                        @onclick="DismissCheckpoint">
+                    Dismiss
+                </button>
+            </div>
+        </div>
+    }
+
     <div class="gs-chat-messages" id="messagesContainer">
         <div class="gs-chat-column">
             @{
@@ -229,6 +338,27 @@
     private bool ShowAddProjectInput { get; set; }
     private string NewProjectPath { get; set; } = "";
     private string ProjectSwitchError { get; set; } = "";
+
+    private bool _isQuickModelOpen;
+    private bool _isLoadingModels;
+    private readonly List<string> _availableModels = new();
+
+    private bool _isVoiceArmed;
+    private int _pttRemainingSec = 30;
+    private string? _pttStatusText;
+    private string? _pttTtsAudioB64;
+    private System.Timers.Timer? _pttIdleTimer;
+    private const double PttMinRmsThreshold = 0.015;
+    private const int PttAutoMuteSeconds = 30;
+
+    private sealed class PttJsResult
+    {
+        public bool Ok { get; set; }
+        public bool Silent { get; set; }
+        public string? WavB64 { get; set; }
+        public string? Error { get; set; }
+        public double PeakRms { get; set; }
+    }
 
     private static string GetFolderLabel(string? path)
     {
@@ -332,6 +462,236 @@
     public void RefreshSlashCommands() => _composer?.RefreshSlashCommands();
 
     public void SetComposerInput(string text) => _composer?.SetInput(text);
+
+    public async Task ToggleQuickModelSwitcherAsync()
+    {
+        _isQuickModelOpen = !_isQuickModelOpen;
+        if (!_isQuickModelOpen)
+        {
+            StateHasChanged();
+            return;
+        }
+
+        _isLoadingModels = true;
+        StateHasChanged();
+        try
+        {
+            if (Services.GetService(typeof(StudioMediaClient)) is StudioMediaClient mediaClient)
+            {
+                var res = await mediaClient.ListModelsAsync();
+                if (res.IsSuccess && res.Data is { Count: > 0 })
+                {
+                    _availableModels.Clear();
+                    _availableModels.AddRange(res.Data);
+                }
+            }
+        }
+        finally
+        {
+            _isLoadingModels = false;
+            StateHasChanged();
+        }
+    }
+
+    private IReadOnlyList<string> GetQuickModelOptions()
+    {
+        var list = new List<string>();
+        foreach (var m in _availableModels)
+        {
+            if (!list.Contains(m, StringComparer.OrdinalIgnoreCase))
+                list.Add(m);
+        }
+        if (!string.IsNullOrWhiteSpace(StudioState.SelectedModel) &&
+            !list.Contains(StudioState.SelectedModel, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Insert(0, StudioState.SelectedModel.Trim());
+        }
+        foreach (var node in StudioState.RemoteNodes)
+        {
+            if (!string.IsNullOrWhiteSpace(node.DefaultModel) &&
+                !list.Contains(node.DefaultModel, StringComparer.OrdinalIgnoreCase))
+            {
+                list.Add(node.DefaultModel.Trim());
+            }
+        }
+        if (list.Count == 0)
+            list.Add("default");
+        return list;
+    }
+
+    private void SelectQuickModel(string modelId)
+    {
+        StudioState.SelectedModel = modelId;
+        _isQuickModelOpen = false;
+        StudioState.NotifyStateChanged();
+    }
+
+    private string GetHeaderModelLabel()
+    {
+        string m = string.IsNullOrWhiteSpace(StudioState.SelectedModel) ? "Model" : StudioState.SelectedModel.Trim();
+        return m.Length > 18 ? m[..16] + "…" : m;
+    }
+
+    private async Task TogglePushToTalkAsync()
+    {
+        if (!_isVoiceArmed)
+        {
+            await ArmPushToTalkAsync();
+        }
+        else
+        {
+            await StopAndTranscribePushToTalkAsync();
+        }
+    }
+
+    private async Task ArmPushToTalkAsync()
+    {
+        _pttStatusText = null;
+        try
+        {
+            var start = await JS.InvokeAsync<PttJsResult>("glacierStudio.startPttCapture");
+            if (start is { Ok: false })
+            {
+                _pttStatusText = start.Error ?? "Microphone unavailable.";
+                _isVoiceArmed = false;
+                return;
+            }
+        }
+        catch
+        {
+            // Keep armed state testable in headless/bUnit without WebAudio
+        }
+
+        _isVoiceArmed = true;
+        _pttRemainingSec = PttAutoMuteSeconds;
+        StartPttIdleTimer();
+    }
+
+    private void StartPttIdleTimer()
+    {
+        StopPttIdleTimer();
+        _pttIdleTimer = new System.Timers.Timer(1000);
+        _pttIdleTimer.Elapsed += (_, _) =>
+        {
+            _ = InvokeAsync(async () =>
+            {
+                if (!_isVoiceArmed) return;
+                _pttRemainingSec--;
+                if (_pttRemainingSec <= 0)
+                {
+                    _pttStatusText = "Mic auto-muted after 30s idle.";
+                    await DisarmPushToTalkAsync();
+                }
+                StateHasChanged();
+            });
+        };
+        _pttIdleTimer.Start();
+    }
+
+    private void StopPttIdleTimer()
+    {
+        if (_pttIdleTimer != null)
+        {
+            _pttIdleTimer.Stop();
+            _pttIdleTimer.Dispose();
+            _pttIdleTimer = null;
+        }
+    }
+
+    private async Task DisarmPushToTalkAsync()
+    {
+        StopPttIdleTimer();
+        _isVoiceArmed = false;
+        try
+        {
+            _ = await JS.InvokeAsync<PttJsResult>("glacierStudio.stopPttCapture", PttMinRmsThreshold);
+        }
+        catch { }
+    }
+
+    private async Task StopAndTranscribePushToTalkAsync()
+    {
+        StopPttIdleTimer();
+        _isVoiceArmed = false;
+        PttJsResult? res = null;
+        try
+        {
+            res = await JS.InvokeAsync<PttJsResult>("glacierStudio.stopPttCapture", PttMinRmsThreshold);
+        }
+        catch { }
+
+        if (res == null || res.Silent)
+        {
+            _pttStatusText = "No speech detected (below VAD threshold).";
+            return;
+        }
+        if (!res.Ok || string.IsNullOrWhiteSpace(res.WavB64))
+        {
+            _pttStatusText = res.Error ?? "Voice capture failed.";
+            return;
+        }
+
+        if (Services.GetService(typeof(StudioMediaClient)) is not StudioMediaClient mediaClient)
+        {
+            _pttStatusText = "Media client unavailable for Whisper STT.";
+            return;
+        }
+
+        _pttStatusText = "Transcribing with Whisper STT…";
+        StateHasChanged();
+        byte[] wavBytes = Convert.FromBase64String(res.WavB64);
+        var stt = await mediaClient.TranscribeAudioAsync(new StudioTranscriptionRequest
+        {
+            AudioBytes = wavBytes,
+            FileName = "ptt.wav",
+            ContentType = "audio/wav",
+            ResponseFormat = "json"
+        });
+        if (!stt.IsSuccess || string.IsNullOrWhiteSpace(stt.Data?.Text))
+        {
+            _pttStatusText = stt.ErrorMessage ?? "STT returned empty transcript.";
+            return;
+        }
+
+        _pttStatusText = null;
+        await OnSendPrompt.InvokeAsync(stt.Data.Text);
+
+        // Optional low-latency TTS reply playback
+        var tts = await mediaClient.SynthesizeSpeechAsync(new StudioSpeechRequest { Text = stt.Data.Text });
+        if (tts.IsSuccess && tts.Data != null)
+        {
+            _pttTtsAudioB64 = tts.Data.Base64Wav;
+        }
+    }
+
+    private SessionStreamCheckpointDto? GetActiveCheckpoint()
+    {
+        if (Services.GetService(typeof(StudioSessionRecoveryService)) is StudioSessionRecoveryService rec)
+        {
+            return rec.LoadCheckpoint(StudioState.ActiveSession.Id);
+        }
+        return null;
+    }
+
+    private async Task ResumeFromCheckpointAsync(SessionStreamCheckpointDto checkpoint)
+    {
+        string resumePrompt = StudioSessionRecoveryService.BuildResumePrompt(checkpoint);
+        DismissCheckpoint();
+        await OnSendPrompt.InvokeAsync(resumePrompt);
+    }
+
+    private void DismissCheckpoint()
+    {
+        if (Services.GetService(typeof(StudioSessionRecoveryService)) is StudioSessionRecoveryService rec)
+        {
+            rec.ClearCheckpoint(StudioState.ActiveSession.Id);
+        }
+    }
+
+    public void Dispose()
+    {
+        StopPttIdleTimer();
+    }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {

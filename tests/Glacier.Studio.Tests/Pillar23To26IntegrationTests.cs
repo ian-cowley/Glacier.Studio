@@ -333,12 +333,18 @@ public sealed class Pillar23To26IntegrationTests : IDisposable
             Assert.Equal(0L, allocated);
 
             // When a listener is active, correlated parent/child spans and tags are emitted cleanly
-            var captured = new List<Activity>();
+            var captured = new System.Collections.Concurrent.ConcurrentQueue<Activity>();
             using var listener = new ActivityListener
             {
                 ShouldListenTo = src => src.Name == "Glacier.Studio",
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-                ActivityStopped = a => captured.Add(a)
+                ActivityStopped = a =>
+                {
+                    if (string.Equals(a.GetTagItem("session.id") as string, "sess-42", StringComparison.Ordinal))
+                    {
+                        captured.Enqueue(a);
+                    }
+                }
             };
             ActivitySource.AddActivityListener(listener);
 
@@ -351,8 +357,9 @@ public sealed class Pillar23To26IntegrationTests : IDisposable
                 Assert.Equal(turn.SpanId, llm.ParentSpanId);
             }
 
-            Assert.Equal(2, captured.Count);
-            Activity llmSpan = captured.Single(a => a.OperationName == "studio.llm.request");
+            Activity[] sess42Spans = captured.ToArray();
+            Assert.Equal(2, sess42Spans.Length);
+            Activity llmSpan = sess42Spans.Single(a => a.OperationName == "studio.llm.request");
             Assert.Equal("sess-42", llmSpan.GetTagItem("session.id"));
             Assert.Equal("lora-repo", llmSpan.GetTagItem("glacier.adapter_id"));
             Assert.Equal(true, llmSpan.GetTagItem("glacier.strict_tools"));

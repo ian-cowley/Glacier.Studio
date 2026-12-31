@@ -4,6 +4,7 @@
 @using Glacier.Studio.Components.Shared
 @inject GlacierStudioState StudioState
 @inject GlacierMcpManager McpManager
+@inject IServiceProvider Services
 
 <div class="gs-chat-input-bar">
     <div class="gs-chat-column">
@@ -131,8 +132,15 @@
             }
 
             <div class="gs-composer-box">
+                @if (!string.IsNullOrEmpty(_inlineTemplateSuggestion))
+                {
+                    <div class="gs-inline-hint" data-testid="composer-inline-suggestion" role="status">
+                        <span>Tab ↹</span>
+                        <span class="text-truncate">@_inlineTemplateSuggestion</span>
+                    </div>
+                }
                 <textarea class="gs-textarea"
-                          placeholder="Message Glacier… (/ commands, @@ files)"
+                          placeholder="Message Glacier… (/ commands, @@ files, Tab templates)"
                           aria-label="Message prompt"
                           @bind="CurrentInput"
                           @bind:event="oninput"
@@ -186,6 +194,21 @@
                                     title="@(StudioState.EnableThinkingMode ? "Thinking enabled for deep reasoning (click for Fast non-thinking mode)" : "Fast mode: skips long thinking traces (click to enable Thinking)")">
                                 @(StudioState.EnableThinkingMode ? "Think" : "Fast")
                             </button>
+                        }
+
+                        @if (GetRecoveryService() is { } recSvc && recSvc.CompactionState != BackgroundCompactionState.Idle)
+                        {
+                            <span class="gs-composer-chip @(recSvc.CompactionState == BackgroundCompactionState.Running ? "active" : (recSvc.CompactionState == BackgroundCompactionState.Failed ? "warn" : ""))"
+                                  data-testid="composer-compaction-status-pill"
+                                  title="@(recSvc.LastCompactionSummary ?? "Background context compaction")">
+                                @(recSvc.CompactionState switch
+                                {
+                                    BackgroundCompactionState.Running => "Compacting…",
+                                    BackgroundCompactionState.Completed => "Compacted",
+                                    BackgroundCompactionState.Failed => "Compact err",
+                                    _ => ""
+                                })
+                            </span>
                         }
 
                         @if (StudioState.ActiveContextTokens > 0)
@@ -273,6 +296,17 @@
 
     private bool _isTargetPopoverOpen;
     private string _lastSkillSignature = "";
+    private string? _inlineTemplateSuggestion;
+
+    private static readonly string[] PromptTemplates =
+    [
+        "Review git diff for bugs, security risks, and missing tests.",
+        "Write comprehensive bUnit and xUnit tests covering edge cases for ",
+        "Optimize the hot CUDA/HIP kernel and verify parity against CPU baseline.",
+        "Summarize the benchmark results in a ```glacier-genui comparison table and KPI grid.",
+        "Storyboard a 6-shot launch video showcasing ",
+        "Debug Native AOT trim and JSON source-gen warnings in "
+    ];
 
     private string CurrentInput
     {
@@ -369,6 +403,7 @@
         {
             _isSlashMenuOpen = false;
             _isMentionMenuOpen = false;
+            _inlineTemplateSuggestion = null;
             return;
         }
 
@@ -377,6 +412,7 @@
 
         bool useMention = mentionMatch.Success && (!slashMatch.Success || mentionMatch.Index >= slashMatch.Index);
         bool useSlash = slashMatch.Success && !useMention;
+        _inlineTemplateSuggestion = (!useMention && !useSlash) ? FindInlineTemplateMatch(_currentInput) : null;
 
         if (useMention)
         {
@@ -492,6 +528,13 @@
             }
         }
 
+        if (e.Key == "Tab" && !string.IsNullOrEmpty(_inlineTemplateSuggestion))
+        {
+            _currentInput = _inlineTemplateSuggestion;
+            _inlineTemplateSuggestion = null;
+            return;
+        }
+
         if (e.Key == "Escape" && _isTargetPopoverOpen)
         {
             _isTargetPopoverOpen = false;
@@ -512,7 +555,27 @@
         _isSlashMenuOpen = false;
         _isMentionMenuOpen = false;
         _isTargetPopoverOpen = false;
+        _inlineTemplateSuggestion = null;
         await OnSendPrompt.InvokeAsync(prompt);
+    }
+
+    private StudioSessionRecoveryService? GetRecoveryService() =>
+        Services.GetService(typeof(StudioSessionRecoveryService)) as StudioSessionRecoveryService;
+
+    private static string? FindInlineTemplateMatch(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input) || input.Length < 3 || input.Contains('\n'))
+            return null;
+
+        string trimmed = input.TrimStart();
+        foreach (string tpl in PromptTemplates)
+        {
+            if (tpl.Length > trimmed.Length && tpl.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return tpl;
+            }
+        }
+        return null;
     }
 
     private void ToggleTargetPopover()

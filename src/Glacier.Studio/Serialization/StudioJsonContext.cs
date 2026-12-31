@@ -351,6 +351,22 @@ public sealed class FallbackToolArgumentsDto
 [JsonSerializable(typeof(GenUiActionPayloadDto))]
 [JsonSerializable(typeof(Dictionary<string, string?>))]
 [JsonSerializable(typeof(List<List<string>>))]
+[JsonSerializable(typeof(SessionStreamCheckpointDto))]
+[JsonSerializable(typeof(OpenAiModelsListResponseDto))]
+[JsonSerializable(typeof(OpenAiModelItemDto))]
+[JsonSerializable(typeof(List<OpenAiModelItemDto>))]
+[JsonSerializable(typeof(GlacierVideoEpisodeDto))]
+[JsonSerializable(typeof(GlacierVideoUnitDto))]
+[JsonSerializable(typeof(List<GlacierVideoUnitDto>))]
+[JsonSerializable(typeof(GlacierVideoThumbnailDto))]
+[JsonSerializable(typeof(GlacierVideoMediaSlotDto))]
+[JsonSerializable(typeof(List<GlacierVideoMediaSlotDto>))]
+[JsonSerializable(typeof(GlacierVideoSceneDto))]
+[JsonSerializable(typeof(List<GlacierVideoSceneDto>))]
+[JsonSerializable(typeof(MemExSyncSnapshotDto))]
+[JsonSerializable(typeof(MemExSyncTraceDto))]
+[JsonSerializable(typeof(List<MemExSyncTraceDto>))]
+[JsonSerializable(typeof(MemExSyncResponseDto))]
 public sealed partial class StudioJsonContext : JsonSerializerContext
 {
     public static StudioJsonContext Indented { get; } = new(new JsonSerializerOptions(Default?.Options ?? new JsonSerializerOptions())
@@ -772,4 +788,124 @@ public sealed class GenUiActionPayloadDto
     [JsonPropertyName("target")] public string Target { get; set; } = "chat";
     [JsonPropertyName("studio_mode")] public string? StudioMode { get; set; }
     [JsonPropertyName("values")] public Dictionary<string, string?> Values { get; set; } = new();
+}
+
+// =========================================================================
+// Session Recovery, Models List, Storyboard Export & MemEx Sync DTOs
+// =========================================================================
+
+public sealed class SessionStreamCheckpointDto
+{
+    [JsonPropertyName("session_id")] public string SessionId { get; set; } = "";
+    [JsonPropertyName("user_prompt")] public string UserPrompt { get; set; } = "";
+    [JsonPropertyName("partial_content")] public string PartialContent { get; set; } = "";
+    [JsonPropertyName("partial_thinking")] public string PartialThinking { get; set; } = "";
+    [JsonPropertyName("model")] public string Model { get; set; } = "";
+    [JsonPropertyName("endpoint_url")] public string EndpointUrl { get; set; } = "";
+    [JsonPropertyName("disconnect_reason")] public string DisconnectReason { get; set; } = "";
+    [JsonPropertyName("prompt_tokens")] public int PromptTokens { get; set; }
+    [JsonPropertyName("updated_utc")] public string UpdatedUtc { get; set; } = "";
+}
+
+public sealed class OpenAiModelsListResponseDto
+{
+    [JsonPropertyName("data")] public List<OpenAiModelItemDto> Data { get; set; } = new();
+}
+
+public sealed class OpenAiModelItemDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("owned_by")] public string? OwnedBy { get; set; }
+}
+
+public sealed class GlacierVideoEpisodeDto
+{
+    [JsonPropertyName("episodeKey")] public string EpisodeKey { get; set; } = "";
+    [JsonPropertyName("units")] public List<GlacierVideoUnitDto> Units { get; set; } = new();
+}
+
+public sealed class GlacierVideoUnitDto
+{
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "long";
+    [JsonPropertyName("skillId")] public string SkillId { get; set; } = "glacier-storyboard";
+    [JsonPropertyName("aspectRatio")] public string AspectRatio { get; set; } = "16:9";
+    [JsonPropertyName("episodeId")] public string EpisodeId { get; set; } = "";
+    [JsonPropertyName("title")] public string Title { get; set; } = "";
+    [JsonPropertyName("episodeSlug")] public string EpisodeSlug { get; set; } = "";
+    [JsonPropertyName("manifestFile")] public string ManifestFile { get; set; } = "";
+    [JsonPropertyName("outFile")] public string OutFile { get; set; } = "";
+    [JsonPropertyName("rate")] public string Rate { get; set; } = "+0%";
+    [JsonPropertyName("thumbnail")] public GlacierVideoThumbnailDto Thumbnail { get; set; } = new();
+    [JsonPropertyName("mediaSlots")] public List<GlacierVideoMediaSlotDto> MediaSlots { get; set; } = new();
+    [JsonPropertyName("scenes")] public List<GlacierVideoSceneDto> Scenes { get; set; } = new();
+}
+
+public sealed class GlacierVideoThumbnailDto
+{
+    [JsonPropertyName("episodeBadge")] public string EpisodeBadge { get; set; } = "STUDIO";
+    [JsonPropertyName("episodeAccent")] public string EpisodeAccent { get; set; } = "#06B6D4";
+    [JsonPropertyName("headlineTop")] public string HeadlineTop { get; set; } = "";
+    [JsonPropertyName("headlineAccent")] public string HeadlineAccent { get; set; } = "GLACIER";
+    [JsonPropertyName("heroLabel")] public string HeroLabel { get; set; } = "STORYBOARD";
+    [JsonPropertyName("heroValue")] public string HeroValue { get; set; } = "6 SHOTS";
+    [JsonPropertyName("heroDelta")] public string HeroDelta { get; set; } = "PURE .NET 10";
+    [JsonPropertyName("footerPill")] public string FooterPill { get; set; } = "GLACIER STUDIO";
+}
+
+public sealed class GlacierVideoMediaSlotDto
+{
+    [JsonPropertyName("slotId")] public string SlotId { get; set; } = "";
+    [JsonPropertyName("sceneId")] public string SceneId { get; set; } = "";
+    [JsonPropertyName("backend")] public string Backend { get; set; } = "ltx2_av";
+    [JsonPropertyName("width")] public int Width { get; set; } = 1024;
+    [JsonPropertyName("height")] public int Height { get; set; } = 640;
+    [JsonPropertyName("prompt")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Prompt { get; set; }
+    [JsonPropertyName("motion")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Motion { get; set; }
+    [JsonPropertyName("durationSec")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? DurationSec { get; set; }
+    [JsonPropertyName("caption")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Caption { get; set; }
+    [JsonPropertyName("script")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Script { get; set; }
+    [JsonPropertyName("view")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? View { get; set; }
+}
+
+public sealed class GlacierVideoSceneDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("depthTier")] public string DepthTier { get; set; } = "CORE";
+    [JsonPropertyName("chapterTitle")] public string ChapterTitle { get; set; } = "";
+    [JsonPropertyName("visualSlotId")] public string VisualSlotId { get; set; } = "";
+    [JsonPropertyName("beatLabel")] public string BeatLabel { get; set; } = "";
+    [JsonPropertyName("headline")] public string Headline { get; set; } = "";
+    [JsonPropertyName("subheadline")] public string Subheadline { get; set; } = "";
+    [JsonPropertyName("style")] public string Style { get; set; } = "Clear narrator";
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("audioCue")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? AudioCue { get; set; }
+    [JsonPropertyName("padSec")] public float PadSec { get; set; } = 0.35f;
+}
+
+public sealed class MemExSyncSnapshotDto
+{
+    [JsonPropertyName("agent_id")] public string AgentId { get; set; } = "";
+    [JsonPropertyName("workspace_key")] public string WorkspaceKey { get; set; } = "";
+    [JsonPropertyName("sent_utc")] public string SentUtc { get; set; } = "";
+    [JsonPropertyName("since_utc")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SinceUtc { get; set; }
+    [JsonPropertyName("traces")] public List<MemExSyncTraceDto> Traces { get; set; } = new();
+}
+
+public sealed class MemExSyncTraceDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "raw";
+    [JsonPropertyName("content")] public string Content { get; set; } = "";
+    [JsonPropertyName("timestamp_us")] public long TimestampUs { get; set; }
+    [JsonPropertyName("origin_agent")] public string OriginAgent { get; set; } = "";
+    [JsonPropertyName("entities")] public List<string> Entities { get; set; } = new();
+    [JsonPropertyName("base_importance")] public float BaseImportance { get; set; } = 1.5f;
+}
+
+public sealed class MemExSyncResponseDto
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("server_utc")] public string? ServerUtc { get; set; }
+    [JsonPropertyName("accepted_count")] public int AcceptedCount { get; set; }
+    [JsonPropertyName("traces")] public List<MemExSyncTraceDto> Traces { get; set; } = new();
 }
