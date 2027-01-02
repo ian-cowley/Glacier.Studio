@@ -63,6 +63,30 @@ public sealed class StudioVideoGenRequest
     public string? LastFrameBase64 { get; set; }
     public float Strength { get; set; } = 0.75f;
     public string? Model { get; set; }
+    public string? Preset { get; set; }
+    public float? Shift { get; set; }
+    public int? MotionFrames { get; set; }
+    public string? LightVaePath { get; set; }
+
+    /// <summary>Creates a request pre-populated with the verified fast preset (<c>steps=4, shift=5.0, motion=5</c>).</summary>
+    public static StudioVideoGenRequest CreateFastPreset(string prompt) => new()
+    {
+        Prompt = prompt,
+        Preset = "fast",
+        Steps = 4,
+        Shift = 5.0f,
+        MotionFrames = 5
+    };
+
+    /// <summary>Creates a request pre-populated with the verified hero preset (<c>steps=5, shift=7.0, motion=5</c>).</summary>
+    public static StudioVideoGenRequest CreateHeroPreset(string prompt) => new()
+    {
+        Prompt = prompt,
+        Preset = "hero",
+        Steps = 5,
+        Shift = 7.0f,
+        MotionFrames = 5
+    };
 }
 
 public sealed record StudioVideoGenResult(
@@ -431,6 +455,10 @@ public sealed class StudioMediaClient
             CfgScale = Math.Clamp(request.CfgScale, 0f, 30f),
             Seed = request.Seed,
             Upscale = request.Upscale,
+            Preset = string.IsNullOrWhiteSpace(request.Preset) ? null : request.Preset.Trim(),
+            Shift = request.Shift,
+            MotionFrames = request.MotionFrames,
+            LightVaePath = string.IsNullOrWhiteSpace(request.LightVaePath) ? null : request.LightVaePath.Trim(),
             FirstFrameB64 = string.IsNullOrWhiteSpace(request.FirstFrameBase64) ? null : StripDataUriPrefix(request.FirstFrameBase64),
             LastFrameB64 = string.IsNullOrWhiteSpace(request.LastFrameBase64) ? null : StripDataUriPrefix(request.LastFrameBase64),
             Strength = Math.Clamp(request.Strength, 0f, 1f),

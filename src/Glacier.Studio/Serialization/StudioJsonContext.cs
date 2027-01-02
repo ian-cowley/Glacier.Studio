@@ -612,6 +612,10 @@ public sealed class MediaVideoGenRequestDto
     [JsonPropertyName("last_frame_b64")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LastFrameB64 { get; set; }
     [JsonPropertyName("strength")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? Strength { get; set; }
     [JsonPropertyName("upscale")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Upscale { get; set; }
+    [JsonPropertyName("preset")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Preset { get; set; }
+    [JsonPropertyName("shift")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? Shift { get; set; }
+    [JsonPropertyName("motion_frames")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MotionFrames { get; set; }
+    [JsonPropertyName("light_vae_path")][JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LightVaePath { get; set; }
     [JsonPropertyName("response_format")] public string ResponseFormat { get; set; } = "b64_json";
 }
 
