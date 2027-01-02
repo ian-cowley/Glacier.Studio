@@ -7,8 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.5.1</Version>
-    <PackageReleaseNotes>v1.5.1: Aligned Glacier.Gpu and Glacier.Vector package dependencies to 2.0.0.</PackageReleaseNotes>
+    <Version>1.5.2</Version>
+    <PackageReleaseNotes>v1.5.2: Added CreateFastPreset and CreateHeroPreset helpers and optional preset, shift, motion_frames, and light_vae_path DTO fields in StudioJsonContext and StudioMediaClient.
+v1.5.1: Aligned Glacier.Gpu and Glacier.Vector package dependencies to 2.0.0.</PackageReleaseNotes>
     <ApplicationTitle>Glacier Studio</ApplicationTitle>
     <ApplicationIcon>wwwroot\app.ico</ApplicationIcon>
     <Authors>Ian Cowley</Authors>
