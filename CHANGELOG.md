@@ -2,6 +2,16 @@
 
 All notable changes to `Glacier.Studio` are documented here.
 
+## 2026-12-31 (`PR #45`)
+
+- Added Hermes-class recovery, 6-shot storyboard workflow, push-to-talk (PTT) voice controls, `MemEx` sync, and UI test flake fixes.
+
+## 2026-12-30 (`PR #37`, `PR #39`, `PR #41`, `PR #43`)
+
+- Added multimodal Media Studio tab and safe AI-driven GenUI canvas (`PR #43`).
+- Wired Pillar 23 CodeGraph v2, `Glacier.Pdf` triage & OTLP tracing, Pillar 25 strict tools/schemas, and Pillar 26 `adapter_id` routing into `Glacier.Studio` (`PR #41`).
+- Hardened `GlacierStudioMain` startup/state dispatch and settled startup tasks across bUnit tests (`PR #37`, `PR #39`).
+
 ## v1.5.1 (2026-12-15)
 
 - **Dependency Alignment:** Aligned `Glacier.Gpu` and `Glacier.Vector` package dependencies to `2.0.0`.
