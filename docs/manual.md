@@ -1,4 +1,4 @@
-# Glacier Studio User Manual (`v1.5.0`)
+# Glacier Studio User Manual (`v1.5.2`)
 
 `Glacier Studio` (**Glacier Software**) is a native desktop coding IDE and inference control panel arranged into three main panes: **History Sidebar** (`StudioSidebar`), **Agent & Chat Canvas** (`ChatPanel`), and the collapsible **3+2 Inspector Drawer** (`RightInspectorDrawer`), backed by **Command Palette** (`Ctrl+K`), **Memory & Skills** (`MemoryModal`), **Routines & Schedules** (`RoutinesModal`), and a **6-tab Settings modal** (`Ctrl+,`).
 
@@ -111,3 +111,13 @@ Collapsed by default for minimal-focus chat; expand via **Inspector** (`Ctrl+B`)
 4. **Cluster & Distributed (`SettingsClusterTab`):** Configure **Strix Team** (`coordinator` URL, Neuralese mode, synthesizer, straggler hedge) and expand legacy `glacier-cluster` / `RemoteNodeProfile` controls.
 5. **Tools & MCP (`SettingsMcpTab`):** Inspect and rescan stdio MCP servers from `~/.gemini/config/mcp_config.json`.
 6. **Security & Keys (`SettingsSecurityTab`):** Save or clear encrypted API keys in `<workspace>/.glacier/studio/secrets.enc.json` via `StudioSecretProtector` (Windows DPAPI or AES-256-GCM V3 `"GST\x03"` backed by a `0600` keyfile; reads `GEMINI_API_KEY` and `OPENAI_API_KEY` from process environment when no vault key is stored).
+
+---
+
+## 5. Video Generation Presets & `LightVAE` DTO Fields (`v1.5.2`)
+
+`StudioMediaClient` forwards optional InfiniteTalk/Wan parameters in `StudioVideoGenRequest` (`StudioJsonContext.cs`, omitted when null for backward compatibility with older `Glacier.Serve` hosts):
+
+- `StudioVideoGenRequest.CreateFastPreset(prompt)` — `preset = "fast"`, `steps = 4`, `shift = 5.0f`, `motion_frames = 5`.
+- `StudioVideoGenRequest.CreateHeroPreset(prompt)` — `preset = "hero"`, `steps = 5`, `shift = 7.0f`, `motion_frames = 5`.
+- `LightVaePath` (`light_vae_path`) — optional path to a `lightx2v/LightVAE` Pro or Lite `.safetensors` decoder forwarded to `/v1/videos/generations`.

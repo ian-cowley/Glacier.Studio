@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.Studio` are documented here.
 
+## v1.5.2 (2027-01-02)
+
+- Added `StudioVideoGenRequest.CreateFastPreset(prompt)` (`preset="fast", steps=4, shift=5.0, motion=5`) and `StudioVideoGenRequest.CreateHeroPreset(prompt)` (`preset="hero", steps=5, shift=7.0, motion=5`) plus optional `Preset`, `Shift`, `MotionFrames`, and `LightVaePath` DTO fields in `StudioMediaClient.cs` and `StudioJsonContext.cs` (`PR #49`). Null values are omitted during AOT JSON serialization so older `Glacier.Serve` hosts keep working unchanged.
+- **Verification:** `Glacier.Studio.Tests` (`StudioMedia|MediaClient|Video`, Release): `16/16` passed (`0` warnings); `security_check.py`: `110` files / `0` secrets.
+
 ## 2026-12-31 (`PR #45`)
 
 - Added Hermes-class recovery, 6-shot storyboard workflow, push-to-talk (PTT) voice controls, `MemEx` sync, and UI test flake fixes.
